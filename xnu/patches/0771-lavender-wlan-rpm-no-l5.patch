@@ -1,0 +1,45 @@
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index 2f4d6c1..66b399e 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3468,20 +3468,16 @@ wlan_rails_on(void)
+ 	 * requests are dropped harmlessly.
+ 	 */
+ 	/*
+-	 * 0764: the Xiaomi 4.4 icnss driver (lavender-q-oss) votes these
+-	 * exact values: 800000 / 1800000 / 1304000 / 3312000 uV, rails
+-	 * first and cxo_ref_clk_pin after them. pcen 2 is the enabled
+-	 * pin-ctrl value and pcmd 2 is qcom,init-pin-ctrl-mode.
++	 * 0771: no ldoa5 vote. vdd-cx-mx is pm660_l5, the AP own CX rail: a
++	 * raw RPM vote of 800000 bypasses the regulator framework
++	 * aggregation and drops the AP under itself (0770 died right after
++	 * that request). CX is already on. Vote only the chip 1.8 V, 1.3 V
++	 * and 3.3 V pin-controlled rails and the CXO clock, with the values
++	 * from the Xiaomi 4.4 icnss driver.
+ 	 */
+ 	{
+ 		uint32_t k2[3] = { RPM_KEY_PCEN, RPM_KEY_PCMD, RPM_KEY_UV };
+-		uint32_t k1[2] = { RPM_KEY_SWEN, RPM_KEY_UV };
+ 
+-		{
+-			uint32_t v[2] = { 1, 800000 };
+-
+-			(void)rpm_request(5, RPM_SET_ACTIVE, k1, v, 2);
+-		}
+ 		{
+ 			uint32_t v[3] = { 2, 2, 1800000 };
+ 
+@@ -3497,13 +3493,6 @@ wlan_rails_on(void)
+ 
+ 			(void)rpm_request(19, RPM_SET_ACTIVE, k2, v, 3);
+ 		}
+-		/*
+-		 * 0761: icnss enables cxo_ref_clk_pin (RPM_SMD_RF_CLK1_PIN,
+-		 * clock buffer 4). Without the 48 MHz ref clock the WCN3990
+-		 * cannot run its ROM/firmware even with the rails on. The RPM
+-		 * key is "pccb" (pin-ctrl clock buffer enable) with value 1,
+-		 * voted on both the active and sleep sets.
+-		 */
+ 		{
+ 			uint32_t kc[1] = { RPM_KEY_PCCB };
+ 			uint32_t vc[1] = { 1 };
