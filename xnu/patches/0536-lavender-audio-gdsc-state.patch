@@ -1,0 +1,17 @@
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index f17b81a..9b62fa6 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -3061,6 +3061,12 @@ audio_swr_state(void)
+ 	audio_wr(mclk, 0x18, 1);
+ 	printf("SWEET AUDIO: LPASS MCLK 0x15020018 -> %08x\n",
+ 	    audio_rd(mclk, 0x18));
++	printf("SWEET AUDIO: GCC GDSC 7d034=%08x 7d038=%08x 7d03c=%08x "
++	    "7d040=%08x 7d044=%08x 7d048=%08x 7d04c=%08x\n",
++	    audio_rd(gcc, 0x7d034), audio_rd(gcc, 0x7d038),
++	    audio_rd(gcc, 0x7d03c), audio_rd(gcc, 0x7d040),
++	    audio_rd(gcc, 0x7d044), audio_rd(gcc, 0x7d048),
++	    audio_rd(gcc, 0x7d04c));
+ 	printf("SWEET AUDIO: SWR[0000]=%08x [0004]=%08x [0008]=%08x "
+ 	    "[1044]=%08x [1048]=%08x\n",
+ 	    audio_rd(codec, 0x1000), audio_rd(codec, 0x1004),
