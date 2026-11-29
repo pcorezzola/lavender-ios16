@@ -3468,41 +3468,22 @@ wlan_rails_on(void)
 	 * requests are dropped harmlessly.
 	 */
 	/*
-	 * 0771: no ldoa5 vote. vdd-cx-mx is pm660_l5, the AP own CX rail: a
-	 * raw RPM vote of 800000 bypasses the regulator framework
-	 * aggregation and drops the AP under itself (0770 died right after
-	 * that request). CX is already on. Vote only the chip 1.8 V, 1.3 V
-	 * and 3.3 V pin-controlled rails and the CXO clock, with the values
-	 * from the Xiaomi 4.4 icnss driver.
+	 * 0772: clock only. 0770 died right after the ldoa5 request and 0771
+	 * right after the ldoa9 one, so it is the first rpm_request (whose
+	 * rpm-smd server sends an ACK back) that kills the SoC, not one rail
+	 * in particular. l5 (CX) and l9 (XO) are shared with the AP and are
+	 * already on; the chip still needs its 48 MHz reference. Vote only
+	 * the CXO clock buffer (clka, id 4, pccb=1) and watch the TFTP.
 	 */
 	{
-		uint32_t k2[3] = { RPM_KEY_PCEN, RPM_KEY_PCMD, RPM_KEY_UV };
+		uint32_t kc[1] = { RPM_KEY_PCCB };
+		uint32_t vc[1] = { 1 };
 
-		{
-			uint32_t v[3] = { 2, 2, 1800000 };
-
-			(void)rpm_request(9, RPM_SET_ACTIVE, k2, v, 3);
-		}
-		{
-			uint32_t v[3] = { 2, 2, 1304000 };
-
-			(void)rpm_request(6, RPM_SET_ACTIVE, k2, v, 3);
-		}
-		{
-			uint32_t v[3] = { 2, 2, 3312000 };
-
-			(void)rpm_request(19, RPM_SET_ACTIVE, k2, v, 3);
-		}
-		{
-			uint32_t kc[1] = { RPM_KEY_PCCB };
-			uint32_t vc[1] = { 1 };
-
-			printf("SWEET RPM: clka4 pccb=1\n");
-			(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4,
-			    RPM_SET_ACTIVE, kc, vc, 1);
-			(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4,
-			    RPM_SET_SLEEP, kc, vc, 1);
-		}
+		printf("SWEET RPM: clka4 pccb=1\n");
+		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4,
+		    RPM_SET_ACTIVE, kc, vc, 1);
+		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4,
+		    RPM_SET_SLEEP, kc, vc, 1);
 	}
 	wlan_wait(100);
 	printf("SWEET RPM: votes tx %x %x\n",
