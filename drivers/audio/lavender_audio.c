@@ -127,6 +127,8 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 
 #define GCC_PA              0x00100000u
 #define GCC_SIZE            0x94000u
+#define RPM_MSG_RAM_PA      0x00778000u
+#define RPM_MSG_RAM_SIZE    0x00007000u
 #define Q6SS_PA             0x15700000u
 #define Q6SS_SIZE           0x00001000u
 #define LPASS_SMMU_PA       0x05100000u
@@ -3440,6 +3442,30 @@ audio_apcs(void)
 }
 
 static void
+audio_rpm_probe(void)
+{
+	vm_offset_t rpm;
+	uint32_t w[32];
+
+	if (audio_step < 1) {
+		return;
+	}
+	audio_announce("read the RPM message RAM TOC (read only)");
+	rpm = ml_io_map(RPM_MSG_RAM_PA, RPM_MSG_RAM_SIZE);
+	if (rpm == 0) {
+		printf("SWEET AUDIO: RPM message RAM map failed\n");
+		return;
+	}
+	for (uint32_t i = 0; i < 32; i++) {
+		w[i] = audio_rd(rpm, i * 4);
+	}
+	printf("SWEET AUDIO: RPM words");
+	for (uint32_t i = 0; i < 32; i++) {
+		printf(" %08x", w[i]);
+	}
+	printf("\n");
+}
+static void
 lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	uint32_t delay_s = 25;
@@ -3458,6 +3484,7 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 		return;
 	}
 	audio_gcc();
+	audio_rpm_probe();
 
 	if (audio_step >= 2) {
 		(void)audio_power_up();
