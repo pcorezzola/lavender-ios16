@@ -3445,25 +3445,31 @@ static void
 audio_rpm_probe(void)
 {
 	vm_offset_t rpm;
-	uint32_t w[32];
 
 	if (audio_step < 1) {
 		return;
 	}
-	audio_announce("read the RPM message RAM TOC (read only)");
+	audio_announce("scan the RPM message RAM for the grt0 TOC (read only)");
 	rpm = ml_io_map(RPM_MSG_RAM_PA, RPM_MSG_RAM_SIZE);
 	if (rpm == 0) {
 		printf("SWEET AUDIO: RPM message RAM map failed\n");
 		return;
 	}
-	for (uint32_t i = 0; i < 32; i++) {
-		w[i] = audio_rd(rpm, i * 4);
-	}
-	printf("SWEET AUDIO: RPM words");
-	for (uint32_t i = 0; i < 32; i++) {
-		printf(" %08x", w[i]);
+	printf("SWEET AUDIO: RPM first words");
+	for (uint32_t i = 0; i < 8; i++) {
+		printf(" %08x", audio_rd(rpm, i * 4));
 	}
 	printf("\n");
+	for (uint32_t off = 0; off < RPM_MSG_RAM_SIZE; off += 4) {
+		if (audio_rd(rpm, off) == 0x30747267u) {
+			printf("SWEET AUDIO: RPM grt0 at %08x:", off);
+			for (uint32_t j = 0; j < 12; j++) {
+				printf(" %08x", audio_rd(rpm, off + j * 4));
+			}
+			printf("\n");
+		}
+	}
+	printf("SWEET AUDIO: RPM scan done\n");
 }
 static void
 lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
