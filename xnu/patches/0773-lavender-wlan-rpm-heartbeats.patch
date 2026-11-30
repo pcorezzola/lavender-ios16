@@ -1,0 +1,31 @@
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index 79d8808..edd5946 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3385,6 +3385,26 @@ wlan_rails_on(void)
+ 	 * register.
+ 	 */
+ 	wlan_wait(3000);
++	/*
++	 * 0773: heartbeats for the persistent console log. The sweetlog
++	 * flusher writes about once a second, so wait 30 s after the auth
++	 * printing every 5 s; if the board dies at the vote the log will
++	 * end with the last beat and clka4, proving the vote is what
++	 * kills it.
++	 */
++	{
++		uint32_t post = 30;
++
++		(void)PE_parse_boot_argn("sweetrpmpostdelay", &post,
++		    sizeof(post));
++		if (post > 120) {
++			post = 120;
++		}
++		for (uint32_t s = 0; s < post; s += 5) {
++			printf("SWEET WLAN: f2 beat %u\n", s);
++			wlan_wait(5000);
++		}
++	}
+ 	rpm_va = ml_io_map_wcomb(RPM_MSGRAM_PA, RPM_MSGRAM_SIZE);
+ 	if (rpm_va == 0) {
+ 		printf("SWEET RPM: msgram map failed\n");
