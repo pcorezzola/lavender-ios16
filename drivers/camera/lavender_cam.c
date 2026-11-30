@@ -1632,6 +1632,13 @@ cam_f2b(void)
 	cam_wr(camss, 0x498u, 0xFFFFFFFFu);
 	cam_wr(camss, 0x49Cu, 0xFFFFFFFFu);
 	cam_wr(camss, 0x4A0u, 0x140000u | (CAM_VFE_TC_LINES - 50u));
+	/* 1019: complete PIX path: PLAIN8 (4) output format, testgen
+	 * v_blank/bayer/unicolor registers and 0x46C (CAMIF_MIPI_RAW = 0). */
+	v = cam_rd(camss, 0x88u);
+	cam_wr(camss, 0x88u, v | (4u << 9));
+	cam_wr(camss, 0x46Cu, cam_rd(camss, 0x46Cu) | 0x0u);
+	cam_wr(camss, 0xC70u, (1u << 16) | 0x20u);
+	cam_wr(camss, 0xC78u, 0x0u);
 
 	cam_wr(camss, 0xA0u + 0x04u, (uint32_t)pa);
 	cam_wr(camss, 0xA0u + 0x08u, (uint32_t)(pa + CAM_VFE_TC_SIZE));
@@ -1644,7 +1651,10 @@ cam_f2b(void)
 	cam_wr(camss, 0xA0u + 0x20u, 3u | ((CAM_VFE_TC_LINES - 1u) << 2) |
 	    (((CAM_VFE_TC_PIXELS + 1u) / 2u) << 16));
 	cam_wr(camss, 0xA0u + 0x28u, 0xFFFFFFFFu);
-	cam_wr(camss, 0x90u, 0x300u);
+	cam_wr(camss, 0x90u, 0x1u);
+	printf("SWEET CAM: F2b: bus_err %08x, 0x88 %08x xbar %08x\n",
+	    cam_rd(camss, 0xC94u), cam_rd(camss, 0x88u),
+	    cam_rd(camss, 0x90u));
 	v = cam_rd(camss, 0xCECu);
 	cam_wr(camss, 0xCECu, v | 0x2u);
 	cam_wr(camss, 0x4ACu, 0x1u);
