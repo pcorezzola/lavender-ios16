@@ -129,6 +129,18 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 #define GCC_SIZE            0x94000u
 #define RPM_MSG_RAM_PA      0x00778000u
 #define RPM_MSG_RAM_SIZE    0x00007000u
+#define RPM_TOC_MAGIC       0x67727430u
+#define RPM_TX_FIFO_ID      0x61703272u
+#define RPM_RX_FIFO_ID      0x72326170u
+#define RPM_IRQ_BIT         0u
+#define RPM_LCID            1u
+#define RPM_SVC_REQUEST     0x00716572u
+#define RPM_MSG_ID_TYPE     0x2367736du
+#define RPM_MSG_ERR_TYPE    0x00727265u
+#define RPM_TYPE_SMPA       0x61706d73u
+#define RPM_KEY_SWEN        0x6e657773u
+#define RPM_KEY_UV          0x00007675u
+#define RPM_KEY_MA          0x0000616du
 #define Q6SS_PA             0x15700000u
 #define Q6SS_SIZE           0x00001000u
 #define LPASS_SMMU_PA       0x05100000u
@@ -3527,6 +3539,455 @@ audio_rpm_smem_probe(void)
 	}
 	printf("SWEET AUDIO: RPM SMEM scan done (%u hits)\n", hits);
 }
+
+/* --- RPM GLINK (ap2r/r2ap) + PM660 S4 vote ----------------------------- */
+#define RPM_RI_MAX 8u
+
+struct rpm_s4_state {
+	vm_offset_t va;
+	uint32_t tx_off, tx_len, rx_off, rx_len;
+	uint32_t tx_head, rx_tail;
+	uint32_t ri_id[RPM_RI_MAX], ri_size[RPM_RI_MAX], ri_used[RPM_RI_MAX];
+	uint32_t ri_count;
+	uint32_t ver_ack, open_ack, rcid;
+	uint32_t msg_id;
+	uint32_t ack_seen, ack_id, err_seen;
+	uint32_t tx_msgs, rx_msgs;
+};
+
+static void
+rpm_fifo_put(struct rpm_s4_state *s, const uint8_t *p, uint32_t n)
+{
+	while (n--) {
+		audio_wr8(s->va, s->tx_off + 8 + s->tx_head, *p++);
+		if (++s->tx_head >= s->tx_len) {
+			s->tx_head = 0;
+		}
+	}
+}
+
+static int
+rpm_tx_frame(struct rpm_s4_state *s, const void *hdr, uint32_t hlen,
+    const void *data, uint32_t dlen)
+{
+	uint32_t need = (hlen + dlen + 7u) & ~7u;
+	uint32_t head = 0, tail = 0, avail = 0;
+	int n;
+
+	for (n = 0; n < 500; n++) {
+		head = audio_rd(s->va, s->tx_off + 4);
+		tail = audio_rd(s->va, s->tx_off);
+		avail = tail <= head ? s->tx_len - head + tail : tail - head;
+		if (avail >= need + 8u) {
+			break;
+		}
+		audio_wait(1);
+	}
+	if (n == 500) {
+		printf("SWEET AUDIO: RPM TX full (head %x tail %x)\n", head,
+		    tail);
+		return 0;
+	}
+	rpm_fifo_put(s, hdr, hlen);
+	if (dlen != 0) {
+		rpm_fifo_put(s, data, dlen);
+	}
+	while ((s->tx_head & 7u) != 0) {
+		uint8_t z = 0;
+
+		rpm_fifo_put(s, &z, 1);
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	audio_wr(s->va, s->tx_off + 4, s->tx_head);
+	__asm__ volatile("dsb sy" ::: "memory");
+	audio_wr(apcs, 0x008, 1u << RPM_IRQ_BIT);
+	__asm__ volatile("dsb sy" ::: "memory");
+	s->tx_msgs++;
+	return 1;
+}
+
+static uint32_t
+rpm_rx_avail(struct rpm_s4_state *s)
+{
+	uint32_t head = audio_rd(s->va, s->rx_off + 4);
+	uint32_t tail = s->rx_tail;
+
+	return head >= tail ? head - tail : s->rx_len - tail + head;
+}
+
+static void
+rpm_rx_peek(struct rpm_s4_state *s, uint32_t off, void *dst, uint32_t n)
+{
+	uint8_t *d = dst;
+	uint32_t p = s->rx_tail + off;
+
+	if (p >= s->rx_len) {
+		p -= s->rx_len;
+	}
+	while (n--) {
+		*d++ = audio_rd8(s->va, s->rx_off + 8 + p);
+		if (++p >= s->rx_len) {
+			p = 0;
+		}
+	}
+}
+
+static void
+rpm_rx_advance(struct rpm_s4_state *s, uint32_t n)
+{
+	s->rx_tail += n;
+	while (s->rx_tail >= s->rx_len) {
+		s->rx_tail -= s->rx_len;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	audio_wr(s->va, s->rx_off, s->rx_tail);
+}
+
+static void
+rpm_parse_rsp(struct rpm_s4_state *s, const uint8_t *buf, uint32_t len)
+{
+	uint32_t p = 8;
+
+	if (len < 8 || audio_le32(buf) != RPM_SVC_REQUEST) {
+		printf("SWEET AUDIO: RPM rsp bad hdr len %u\n", len);
+		return;
+	}
+	while (p + 8 <= len) {
+		uint32_t type = audio_le32(buf + p);
+		uint32_t mlen = audio_le32(buf + p + 4);
+
+		if (type == RPM_MSG_ID_TYPE) {
+			s->ack_id = (mlen >= 4) ? audio_le32(buf + p + 8) : 0;
+			s->ack_seen++;
+			printf("SWEET AUDIO: RPM ACK msg %u\n", s->ack_id);
+		} else if (type == RPM_MSG_ERR_TYPE) {
+			char msg[32];
+			uint32_t n = mlen;
+
+			if (n > sizeof(msg) - 1) {
+				n = sizeof(msg) - 1;
+			}
+			for (uint32_t i = 0; i < n; i++) {
+				msg[i] = (char)buf[p + 8 + i];
+			}
+			msg[n] = '\0';
+			s->err_seen++;
+			printf("SWEET AUDIO: RPM ERR '%s'\n", msg);
+		}
+		if (mlen == 0) {
+			break;
+		}
+		p += (8u + mlen + 3u) & ~3u;
+	}
+}
+
+static void
+rpm_rx_poll(struct rpm_s4_state *s)
+{
+	while (rpm_rx_avail(s) >= 8) {
+		struct glink_msg m;
+		uint32_t avail = rpm_rx_avail(s);
+
+		rpm_rx_peek(s, 0, &m, sizeof(m));
+		switch (m.cmd) {
+		case GCMD_VERSION: {
+			struct glink_msg a = { GCMD_VERSION_ACK, 1,
+			    GLINK_FEATURES };
+
+			(void)rpm_tx_frame(s, &a, sizeof(a), NULL, 0);
+			rpm_rx_advance(s, 8);
+			break;
+		}
+		case GCMD_VERSION_ACK:
+			printf("SWEET AUDIO: RPM glink VERSION_ACK %u features %x\n",
+			    m.p1, m.p2);
+			s->ver_ack = 1;
+			rpm_rx_advance(s, 8);
+			break;
+		case GCMD_OPEN_ACK:
+			printf("SWEET AUDIO: RPM glink OPEN_ACK rcid %u\n", m.p1);
+			s->open_ack = 1;
+			s->rcid = m.p1;
+			rpm_rx_advance(s, 8);
+			break;
+		case GCMD_OPEN: {
+			struct glink_msg a = { GCMD_OPEN_ACK, m.p1, 0 };
+
+			(void)rpm_tx_frame(s, &a, sizeof(a), NULL, 0);
+			rpm_rx_advance(s, 8);
+			break;
+		}
+		case GCMD_INTENT: {
+			uint32_t len = (8u + 8u * m.p2 + 7u) & ~7u;
+
+			if (avail < len) {
+				return;
+			}
+			for (uint32_t i = 0; i < m.p2 &&
+			    s->ri_count < RPM_RI_MAX; i++) {
+				uint32_t pair[2];
+
+				rpm_rx_peek(s, 8 + 8 * i, pair,
+				    sizeof(pair));
+				s->ri_size[s->ri_count] = pair[0];
+				s->ri_id[s->ri_count] = pair[1];
+				s->ri_used[s->ri_count] = 0;
+				s->ri_count++;
+			}
+			rpm_rx_advance(s, len);
+			break;
+		}
+		case GCMD_RX_DONE:
+		case GCMD_RX_DONE_W_REUSE:
+			for (uint32_t i = 0; i < s->ri_count; i++) {
+				if (s->ri_id[i] == m.p2) {
+					s->ri_used[i] = 0;
+				}
+			}
+			rpm_rx_advance(s, 8);
+			break;
+		case GCMD_TX_DATA:
+		case GCMD_TX_DATA_CONT: {
+			struct glink_data_hdr h;
+			uint8_t buf[256];
+
+			if (avail < sizeof(h)) {
+				return;
+			}
+			rpm_rx_peek(s, 0, &h, sizeof(h));
+			if (avail < sizeof(h) + h.chunk) {
+				return;
+			}
+			uint32_t n = h.chunk;
+
+			if (n > sizeof(buf)) {
+				n = sizeof(buf);
+			}
+			rpm_rx_peek(s, sizeof(h), buf, n);
+			s->rx_msgs++;
+			rpm_parse_rsp(s, buf, n);
+			{
+				struct glink_msg a = { GCMD_RX_DONE,
+				    (uint16_t)RPM_LCID, m.p2 };
+
+				(void)rpm_tx_frame(s, &a, sizeof(a), NULL, 0);
+			}
+			rpm_rx_advance(s, (sizeof(h) + h.chunk + 7u) & ~7u);
+			break;
+		}
+		case GCMD_CLOSE:
+		case GCMD_CLOSE_ACK:
+		case GCMD_SIGNALS:
+		case GCMD_READ_NOTIF:
+		default:
+			rpm_rx_advance(s, 8);
+			break;
+		}
+	}
+}
+
+static int
+rpm_glink_open(struct rpm_s4_state *s)
+{
+	uint32_t toc = RPM_MSG_RAM_SIZE - 256u;
+	uint32_t magic, count, tx_off = 0, tx_len = 0, rx_off = 0, rx_len = 0;
+	uint32_t t;
+	struct glink_msg m;
+
+	memset(s, 0, sizeof(*s));
+	s->va = ml_io_map(RPM_MSG_RAM_PA, RPM_MSG_RAM_SIZE);
+	if (s->va == 0) {
+		printf("SWEET AUDIO: RPM GLINK map failed\n");
+		return 0;
+	}
+	magic = audio_rd(s->va, toc);
+	count = audio_rd(s->va, toc + 4);
+	if (magic != RPM_TOC_MAGIC || count > 20) {
+		printf("SWEET AUDIO: RPM GLINK TOC invalid %08x/%u\n", magic,
+		    count);
+		return 0;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t e = toc + 8 + i * 12;
+		uint32_t id = audio_rd(s->va, e);
+		uint32_t off = audio_rd(s->va, e + 4);
+		uint32_t size = audio_rd(s->va, e + 8);
+
+		if (id == RPM_TX_FIFO_ID) {
+			tx_off = off;
+			tx_len = size;
+		}
+		if (id == RPM_RX_FIFO_ID) {
+			rx_off = off;
+			rx_len = size;
+		}
+	}
+	if (tx_len == 0 || rx_len == 0) {
+		printf("SWEET AUDIO: RPM GLINK TOC has no ap2r/r2ap\n");
+		return 0;
+	}
+	s->tx_off = tx_off;
+	s->tx_len = tx_len;
+	s->rx_off = rx_off;
+	s->rx_len = rx_len;
+	s->tx_head = 0;
+	s->rx_tail = 0;
+	audio_wr(s->va, tx_off + 4, 0);
+	audio_wr(s->va, rx_off, 0);
+	printf("SWEET AUDIO: RPM GLINK fifos tx %x/%x rx %x/%x\n", tx_off,
+	    tx_len, rx_off, rx_len);
+
+	memset(&m, 0, sizeof(m));
+	m.cmd = GCMD_VERSION;
+	m.p1 = 1;
+	m.p2 = GLINK_FEATURES;
+	(void)rpm_tx_frame(s, &m, sizeof(m), NULL, 0);
+	for (t = 0; t < 2000 && !s->ver_ack; t += 10) {
+		rpm_rx_poll(s);
+		audio_wait(10);
+	}
+	printf("SWEET AUDIO: RPM GLINK VERSION %s after %u ms\n",
+	    s->ver_ack ? "acked" : "NOT acked", t);
+	if (!s->ver_ack) {
+		return 0;
+	}
+
+	{
+		struct {
+			struct glink_msg m;
+			char name[16];
+		} __attribute__((packed)) o;
+
+		memset(&o, 0, sizeof(o));
+		o.m.cmd = GCMD_OPEN;
+		o.m.p1 = RPM_LCID;
+		o.m.p2 = sizeof("rpm_requests");
+		memcpy(o.name, "rpm_requests", sizeof("rpm_requests"));
+		(void)rpm_tx_frame(s, &o, sizeof(o.m) + sizeof("rpm_requests"),
+		    NULL, 0);
+	}
+	for (t = 0; t < 2000 && !s->open_ack; t += 10) {
+		rpm_rx_poll(s);
+		audio_wait(10);
+	}
+	printf("SWEET AUDIO: RPM GLINK OPEN rpm_requests %s after %u ms (rcid %u)\n",
+	    s->open_ack ? "acked" : "NOT acked", t, s->rcid);
+	if (!s->open_ack) {
+		return 0;
+	}
+
+	{
+		struct {
+			struct glink_msg m;
+			uint32_t pair[4];
+		} __attribute__((packed)) in;
+
+		memset(&in, 0, sizeof(in));
+		in.m.cmd = GCMD_INTENT;
+		in.m.p1 = RPM_LCID;
+		in.m.p2 = 2;
+		in.pair[0] = 256;
+		in.pair[1] = 1;
+		in.pair[2] = 256;
+		in.pair[3] = 2;
+		(void)rpm_tx_frame(s, &in, sizeof(in), NULL, 0);
+	}
+	for (t = 0; t < 2000 && s->ri_count == 0; t += 10) {
+		rpm_rx_poll(s);
+		audio_wait(10);
+	}
+	printf("SWEET AUDIO: RPM GLINK remote intents %u after %u ms\n",
+	    s->ri_count, t);
+	if (s->ri_count == 0) {
+		memset(&m, 0, sizeof(m));
+		m.cmd = GCMD_RX_INTENT_REQ;
+		m.p1 = RPM_LCID;
+		m.p2 = 128;
+		(void)rpm_tx_frame(s, &m, sizeof(m), NULL, 0);
+		for (t = 0; t < 1000 && s->ri_count == 0; t += 10) {
+			rpm_rx_poll(s);
+			audio_wait(10);
+		}
+		printf("SWEET AUDIO: RPM GLINK remote intents %u after req\n",
+		    s->ri_count);
+	}
+	return s->ri_count != 0;
+}
+
+static int
+rpm_reg_write(struct rpm_s4_state *s, uint32_t key, uint32_t value)
+{
+	uint8_t frame[64];
+	struct glink_data_hdr *h = (struct glink_data_hdr *)frame;
+	uint32_t *w = (uint32_t *)(frame + sizeof(*h));
+	uint32_t id = ++s->msg_id;
+	uint32_t prev_ack = s->ack_seen, prev_err = s->err_seen;
+	int idx = -1;
+	uint32_t t;
+
+	for (uint32_t i = 0; i < s->ri_count; i++) {
+		if (!s->ri_used[i]) {
+			idx = (int)i;
+			break;
+		}
+	}
+	if (idx < 0) {
+		printf("SWEET AUDIO: RPM no free remote intent\n");
+		return 0;
+	}
+	memset(frame, 0, sizeof(frame));
+	h->m.cmd = GCMD_TX_DATA;
+	h->m.p1 = RPM_LCID;
+	h->m.p2 = s->ri_id[idx];
+	h->chunk = 40;
+	h->left = 0;
+	w[0] = RPM_SVC_REQUEST;     /* qcom_rpm_header.service_type */
+	w[1] = 32;                  /* qcom_rpm_header.length */
+	w[2] = id;                  /* qcom_rpm_request.msg_id */
+	w[3] = 0;                   /* flags: ACTIVE */
+	w[4] = RPM_TYPE_SMPA;       /* type "smpa" */
+	w[5] = 4;                   /* id 4 = S4 */
+	w[6] = 12;                  /* data_len */
+	w[7] = key;
+	w[8] = 4;
+	w[9] = value;
+	s->ri_used[idx] = 1;
+	(void)rpm_tx_frame(s, frame, sizeof(*h) + 40, NULL, 0);
+	printf("SWEET AUDIO: RPM -> S4 key %08x val %u msg %u intent %u\n",
+	    key, value, id, s->ri_id[idx]);
+	for (t = 0; t < 1500; t += 10) {
+		rpm_rx_poll(s);
+		if (s->ack_seen > prev_ack || s->err_seen > prev_err) {
+			break;
+		}
+		audio_wait(10);
+	}
+	printf("SWEET AUDIO: RPM S4 key %08x %s after %u ms\n", key,
+	    (s->ack_seen > prev_ack) ? "ACK" :
+	    (s->err_seen > prev_err) ? "ERR" : "no ack", t);
+	return s->ack_seen > prev_ack;
+}
+
+static void
+audio_rpm_s4(void)
+{
+	struct rpm_s4_state st;
+
+	if (audio_step < 1) {
+		return;
+	}
+	audio_announce("RPM GLINK handshake and PM660 S4 vote");
+	if (!rpm_glink_open(&st)) {
+		printf("SWEET AUDIO: RPM GLINK open failed\n");
+		return;
+	}
+	(void)rpm_reg_write(&st, RPM_KEY_SWEN, 1);
+	(void)rpm_reg_write(&st, RPM_KEY_UV, 0x1F20C0u);
+	(void)rpm_reg_write(&st, RPM_KEY_MA, 0x3F7A0u);
+	printf("SWEET AUDIO: RPM S4 vote done (acks %u errs %u tx %u rx %u)\n",
+	    st.ack_seen, st.err_seen, st.tx_msgs, st.rx_msgs);
+}
+
 static void
 lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -3548,6 +4009,7 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 	audio_gcc();
 	audio_rpm_probe();
 	audio_rpm_smem_probe();
+	audio_rpm_s4();
 
 	if (audio_step >= 2) {
 		(void)audio_power_up();
