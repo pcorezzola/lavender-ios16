@@ -1,0 +1,66 @@
+From: port_ios lavender
+Subject: [PATCH 0377] lavender: lavblsweep=1 steps the WLED level 90 s after boot (hardware test of 0376); brightness log budget 400
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -211,6 +211,23 @@
+ 	void present(const uint8_t *rec);
+ };
+ 
++/*
++ * 0377 (boot-arg lavblsweep=1, with sweetbl=1): 90 s after boot the WLED level goes 4095, 300, 2047, 4095, 100, 2047 (7 s each), so the
++ * SPMI write path can be judged by eye and by the "SWEET WLED:" log lines without iOS asking for anything.
++ */
++static void
++sweet_bl_sweep(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	static const uint32_t steps[] = { 4095, 300, 2047, 4095, 100, 2047 };
++
++	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
++		int rc = sweet_wled_set_level(steps[i]);
++
++		IOLog("SWEET WLED: sweep level %u rc %d\n", steps[i], rc);
++		IOSleep(7000);
++	}
++}
++
+ /*
+  * CoreBrightness (-[CBDisplayContaineriOS findBacklight]) matches
+  * {IOPropertyMatch: {backlight-control: true}} and requires the class to
+@@ -890,14 +907,14 @@
+ {
+ 	static uint32_t logs;
+-	if (d == NULL || logs >= 24) {
++	if (d == NULL || logs >= 400) {
+ 		return;
+ 	}
+ 	OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
+ 	OSSymbol *k;
+ 	while (it != NULL && (k = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
+ 		OSObject *v = d->getObject(k);
+ 		OSNumber *n = OSDynamicCast(OSNumber, v);
+-		if (logs++ < 24) {
++		if (logs++ < 400) {
+ 			IOLog("SWEET BL: %s set %s = %s %llu\n", who, k->getCStringNoCopy(),
+ 			    v ? v->getMetaClass()->getClassName() : "null", n ? n->unsigned64BitValue() : 0);
+ 		}
+@@ -421,6 +438,19 @@
+ 				}
+ 			}
+ 			OSSafeReleaseNULL(wbl);
++			{
++				int sweep = 0;
++
++				if (PE_parse_boot_argn("lavblsweep", &sweep, sizeof(sweep)) && sweep != 0) {
++					thread_call_t swc = thread_call_allocate(&sweet_bl_sweep, NULL);
++					uint64_t swdl;
++
++					if (swc != NULL) {
++						clock_interval_to_deadline(90000, NSEC_PER_MSEC, &swdl);
++						thread_call_enter_delayed(swc, swdl);
++					}
++				}
++			}
+ 		}
+ 	}
+ #endif
