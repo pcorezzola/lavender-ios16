@@ -1,0 +1,47 @@
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index edd5946..e3252b3 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3488,27 +3488,22 @@ wlan_rails_on(void)
+ 	 * requests are dropped harmlessly.
+ 	 */
+ 	/*
+-	 * 0772: clock only. 0770 died right after the ldoa5 request and 0771
+-	 * right after the ldoa9 one, so it is the first rpm_request (whose
+-	 * rpm-smd server sends an ACK back) that kills the SoC, not one rail
+-	 * in particular. l5 (CX) and l9 (XO) are shared with the AP and are
+-	 * already on; the chip still needs its 48 MHz reference. Vote only
+-	 * the CXO clock buffer (clka, id 4, pccb=1) and watch the TFTP.
++	 * 0780: does the RPM reply kill us through the AP GIC? Its send_irq
++	 * raises SPI 168 (GIC ID 200), which is Group0 and cannot be moved
++	 * to Group1NS from EL1 (0767: IGROUPR6 readback stays 0x8). Raise
++	 * the same SPI pending from software (GICD_ISPENDR6 bit 8) with no
++	 * RPM traffic at all and see whether the board dies. If the bit
++	 * latches and the board lives, the interrupt path is harmless and
++	 * the RPM reply kills another way.
+ 	 */
+-	{
+-		uint32_t kc[1] = { RPM_KEY_PCCB };
+-		uint32_t vc[1] = { 1 };
+-
+-		printf("SWEET RPM: clka4 pccb=1\n");
+-		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4,
+-		    RPM_SET_ACTIVE, kc, vc, 1);
+-		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4,
+-		    RPM_SET_SLEEP, kc, vc, 1);
+-	}
+-	wlan_wait(100);
+-	printf("SWEET RPM: votes tx %x %x\n",
+-	    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4));
+-	printf("SWEET RPM: rails voted\n");
++	*(volatile uint32_t *)(gicd + GICD_ISPENDR6) = RPM_GIC_BIT;
++	wlan_mb();
++	printf("SWEET RPM: force pend -> %x\n",
++	    *(volatile uint32_t *)(gicd + GICD_ISPENDR6));
++	wlan_wait(3000);
++	printf("SWEET RPM: alive after pend %x\n",
++	    *(volatile uint32_t *)(gicd + GICD_ISPENDR6));
++	printf("SWEET RPM: end\n");
+ }
+ 
+ /* Called by the modem thread after AUTH_COMPLETE, only for sweetwlan>=2. */
