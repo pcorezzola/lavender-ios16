@@ -3620,11 +3620,11 @@ rpm_tx_frame(struct rpm_s4_state *s, const void *hdr, uint32_t hlen,
 	__asm__ volatile("dsb sy" ::: "memory");
 	printf("SWEET AUDIO: RPM tx head write %x\n", s->tx_head);
 	audio_wr(s->va, s->tx_off + 4, s->tx_head);
-	printf("SWEET AUDIO: RPM tx head written, kicking\n");
-	__asm__ volatile("dsb sy" ::: "memory");
-	audio_wr(apcs, 0x008, 1u << RPM_IRQ_BIT);
-	printf("SWEET AUDIO: RPM tx kicked\n");
-	__asm__ volatile("dsb sy" ::: "memory");
+	printf("SWEET AUDIO: RPM tx head written, kicking relaxed\n");
+	__asm__ volatile("dmb ishst" ::: "memory");
+	*(volatile uint32_t *)(apcs + 0x008) = 1u << RPM_IRQ_BIT;
+	__asm__ volatile("dmb ishst" ::: "memory");
+	printf("SWEET AUDIO: RPM tx kicked relaxed\n");
 	s->tx_msgs++;
 	return 1;
 }
