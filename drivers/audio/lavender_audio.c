@@ -3587,18 +3587,35 @@ rpm_tx_frame(struct rpm_s4_state *s, const void *hdr, uint32_t hlen,
 		    tail);
 		return 0;
 	}
-	printf("SWEET AUDIO: RPM tx put %u+%u at head %x (tail %x avail %x)\n",
-	    hlen, dlen, head, tail, avail);
-	rpm_fifo_put(s, hdr, hlen);
-	if (dlen != 0) {
-		printf("SWEET AUDIO: RPM tx put data\n");
-		rpm_fifo_put(s, data, dlen);
-	}
-	printf("SWEET AUDIO: RPM tx data written, pad/head %x\n", s->tx_head);
-	while ((s->tx_head & 7u) != 0) {
-		uint8_t z = 0;
+	{
+		uint8_t frame[512];
 
-		rpm_fifo_put(s, &z, 1);
+		if (hlen + dlen > sizeof(frame)) {
+			printf("SWEET AUDIO: RPM tx frame too large %u+%u\n",
+			    hlen, dlen);
+			return 0;
+		}
+		memcpy(frame, hdr, hlen);
+		if (dlen != 0) {
+			memcpy(frame + hlen, data, dlen);
+		}
+		if (need > hlen + dlen) {
+			memset(frame + hlen + dlen, 0, need - (hlen + dlen));
+		}
+		printf("SWEET AUDIO: RPM tx put32 %u+%u at head %x (tail %x avail %x)\n",
+		    hlen, dlen, head, tail, avail);
+		for (uint32_t i = 0; i < need; i += 4) {
+			uint32_t w;
+
+			memcpy(&w, frame + i, 4);
+			audio_wr(s->va, s->tx_off + 8 + s->tx_head, w);
+			s->tx_head += 4;
+			if (s->tx_head >= s->tx_len) {
+				s->tx_head = 0;
+			}
+		}
+		printf("SWEET AUDIO: RPM tx data32 written, head %x\n",
+		    s->tx_head);
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
 	printf("SWEET AUDIO: RPM tx head write %x\n", s->tx_head);
