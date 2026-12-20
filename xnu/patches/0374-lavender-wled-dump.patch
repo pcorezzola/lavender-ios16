@@ -1,0 +1,127 @@
+From: port_ios lavender
+Subject: [PATCH 0374] lavender: lavwled=1 dumps the PM660L WLED (backlight) registers over SPMI, read only
+
+---
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -142,6 +142,98 @@
+ 	return false;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++/*
++ * 0374: read-only dump of the PM660L WLED (the backlight), boot-arg lavwled=1.
++ * Xiaomi's lavender-q-oss kernel (msm-pm660l.dtsi, sdm660-mtp_f7a.dtsi, leds-qpnp-wled.c): pm660l_wled = qcom,qpnp-wled at
++ * ctrl 0xd800 / sink 0xd900 on SID 3, i.e. PPID 0x3d8 (ctrl) and 0x3d9 (sink); strings 0 and 1, fs-curr 25 mA, 12 bit level.
++ * Sink: CURR_SINK 0x46 (bits 7:4 = one per string), SYNC 0x47, MOD 0x4a, HYB_THRES 0x4b, per string n: MOD_EN 0x50 + 0x10 n,
++ * FS_CURR +2, CABC +6, BRIGHT_LSB +7, BRIGHT_MSB +8. Ctrl: FAULT 0x08, MODULE_EN 0x46 (bit 7), FDBK 0x48, VREF 0x49,
++ * BOOST_DUTY 0x4b, SWITCH_FREQ 0x4c, OVP 0x4d, ILIM 0x4e. Reads only; nothing is written to the PMIC.
++ */
++#define WLED_CTRL_PPID   0x3d8u
++#define WLED_SINK_PPID   0x3d9u
++
++static void
++keys_wled_line(vm_offset_t chan, const char *name, uint16_t base)
++{
++	char b[16 * 3 + 1];
++	uint32_t n = 0;
++
++	for (uint32_t i = 0; i < 16; ++i) {
++		uint8_t v = 0;
++
++		if (keys_read(chan, (uint16_t)(base + i), &v)) {
++			n += (uint32_t)snprintf(b + n, sizeof(b) - n, "%02x ", v);
++		} else {
++			n += (uint32_t)snprintf(b + n, sizeof(b) - n, "-- ");
++		}
++	}
++	printf("SWEET WLED: %s %02x: %s\n", name, base, b);
++}
++
++static void
++keys_wled_dump(uint32_t count)
++{
++	uint16_t ca = keys_find_apid(WLED_CTRL_PPID, count);
++	uint16_t sa = keys_find_apid(WLED_SINK_PPID, count);
++	vm_offset_t cc = keys_map_chan(ca);
++	vm_offset_t sc = keys_map_chan(sa);
++	uint8_t en = 0, sink = 0, lsb0 = 0, msb0 = 0, lsb1 = 0, msb1 = 0, fs0 = 0, fs1 = 0, mod0 = 0, mod1 = 0;
++	bool ok;
++
++	printf("SWEET WLED: ctrl apid %u (owner %u) sink apid %u (owner %u)\n", ca,
++	    ca == KEYS_NO_APID ? 9u : keys_rd(keys_cnfg, 0x700u + 4u * ca) & 7u, sa,
++	    sa == KEYS_NO_APID ? 9u : keys_rd(keys_cnfg, 0x700u + 4u * sa) & 7u);
++	if (cc == 0 || sc == 0) {
++		printf("SWEET WLED: peripheral not found in the arbiter table\n");
++		return;
++	}
++	keys_wled_line(cc, "ctrl", 0x00);
++	keys_wled_line(cc, "ctrl", 0x40);
++	keys_wled_line(cc, "ctrl", 0x50);
++	keys_wled_line(sc, "sink", 0x00);
++	keys_wled_line(sc, "sink", 0x40);
++	keys_wled_line(sc, "sink", 0x50);
++	keys_wled_line(sc, "sink", 0x60);
++	ok = keys_read(cc, 0x46, &en);
++	ok = keys_read(sc, 0x46, &sink) && ok;
++	ok = keys_read(sc, 0x57, &lsb0) && ok;
++	ok = keys_read(sc, 0x58, &msb0) && ok;
++	ok = keys_read(sc, 0x67, &lsb1) && ok;
++	ok = keys_read(sc, 0x68, &msb1) && ok;
++	ok = keys_read(sc, 0x52, &fs0) && ok;
++	ok = keys_read(sc, 0x62, &fs1) && ok;
++	ok = keys_read(sc, 0x50, &mod0) && ok;
++	ok = keys_read(sc, 0x60, &mod1) && ok;
++	printf("SWEET WLED: reads %s; module-en %02x (on=%d) curr-sink %02x mod-en %02x/%02x fs-curr %02x/%02x (x2.5 mA) "
++	    "level %u / %u of 4095\n", ok ? "ok" : "PARTIAL", en, !!(en & 0x80u), sink, mod0, mod1, fs0, fs1,
++	    ((uint32_t)(msb0 & 0x0fu) << 8) | lsb0, ((uint32_t)(msb1 & 0x0fu) << 8) | lsb1);
++}
++static uint32_t keys_wled_count;
++
++/* 0374: the dump printed at init came before the USB log link was up (live.txt starts ~27 s), so it also runs from a thread: 45 s, then every 60 s. */
++static void
++keys_wled_thread(void *arg, wait_result_t result)
++{
++	static int chan;
++	int k;
++
++	(void)arg;
++	(void)result;
++	for (k = 0; k < 5; ++k) {
++		uint64_t deadline;
++
++		clock_interval_to_deadline(k == 0 ? 45u : 60u, NSEC_PER_SEC, &deadline);
++		(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++		printf("SWEET WLED: dump %d\n", k);
++		keys_wled_dump(keys_wled_count);
++	}
++	thread_terminate(current_thread());
++}
++#endif
++
+ static void
+ keys_wait(void)
+ {
+@@ -241,6 +333,20 @@
+ 	if (!pok && !gok) {
+ 		printf("SWEET KEYS: no readable keys; polling retained for recovery\n");
+ 	}
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	{
++		int wled = 0;
++
++		if (PE_parse_boot_argn("lavwled", &wled, sizeof(wled)) && wled != 0) {
++			thread_t wt;
++
++			keys_wled_count = count;
++			if (kernel_thread_start(keys_wled_thread, NULL, &wt) == KERN_SUCCESS) {
++				thread_deallocate(wt);
++			}
++		}
++	}
++#endif
+ 	kern_return_t kr = kernel_thread_start(keys_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(thread);

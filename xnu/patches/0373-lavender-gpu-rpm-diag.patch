@@ -1,0 +1,43 @@
+From: port_ios lavender
+Subject: [PATCH 0373] lavender gpu: RPM diagnostic, dump FIFO indices and GIC pending 500 ms after VERSION; read the RX FIFO without the latch if the RPM moved it
+
+---
+diff --git a/bsd/dev/lavender_gpu.c b/bsd/dev/lavender_gpu.c
+--- a/bsd/dev/lavender_gpu.c
++++ b/bsd/dev/lavender_gpu.c
+@@ -358,6 +358,7 @@
+ static volatile int rpmv_ver_acked, rpmv_open_acked, rpmv_open_rx, rpmv_resp;
+ static uint32_t rpmv_msg_id = 1, rpmv_resp_w[8], rpmv_resp_n;
+ static uint32_t rpmv_tx_head, rpmv_rx_tail, rpmv_tx_total;
++static int rpmv_poll;	/* 0373: RX head seen moving, read without waiting for the GIC latch */
+ 
+ static uint32_t
+ rpmv_rx_avail(void)
+@@ -551,7 +552,7 @@
+ 	unsigned i;
+ 
+ 	for (i = 0; i < ms; i++) {
+-		if ((*(volatile uint32_t *)(rpmv_gicd + RPMV_GICD_ISPEND6) & RPMV_GIC_BIT) != 0) {
++		if (rpmv_poll || (*(volatile uint32_t *)(rpmv_gicd + RPMV_GICD_ISPEND6) & RPMV_GIC_BIT) != 0) {
+ 			*(volatile uint32_t *)(rpmv_gicd + RPMV_GICD_ICPEND6) = RPMV_GIC_BIT;
+ 			__asm__ volatile("dsb sy" ::: "memory");
+ 			while (rpmv_pump()) {
+@@ -655,6 +656,18 @@
+ 	    *rpmv_rx.head, rpmv_rx_tail);
+ 	*(volatile uint32_t *)(rpmv_gicd + RPMV_GICD_ICPEND6) = RPMV_GIC_BIT;
+ 	rpmv_cmd(0, 1, 0);	/* VERSION 1, no features */
++	/* 0373: 0372 never saw the GIC latch. Say who is right: dump the four indices and the GIC pending word after 500 ms. */
++	lav_wait(500);
++	{
++		uint32_t rh = *rpmv_rx.head, rt = *rpmv_rx.tail, th = *rpmv_tx.head, tt = *rpmv_tx.tail;
++		uint32_t gp = *(volatile uint32_t *)(rpmv_gicd + RPMV_GICD_ISPEND6);
++
++		printf("LAVGPU: RPM 500 ms after VERSION: tx head %x tail %x, rx head %x tail %x, gic ispend6 %08x\n", th, tt, rh, rt,
++		    gp);
++		if (rh != rt) {
++			rpmv_poll = 1;
++		}
++	}
+ 	if (!rpmv_wait(&rpmv_open_rx, 3000)) {
+ 		printf("LAVGPU: RPM did not open \"%s\" (ver_ack %d)\n", RPMV_CHAN, (int)rpmv_ver_acked);
+ 		return;
