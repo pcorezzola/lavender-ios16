@@ -24,7 +24,8 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2b: VFE48 testgen (64x48) into one frame-based WM0 with
+ *   lvcam=6         F2b (1020): VFE48 testgen (64x48, PLAIN8) with the
+ *                   CAMIF enable and testgen GO (0xC58); WM0 frame-based
  *                   a contiguous kernel buffer, poll the WM0 frame-done IRQ
  *                   and report the first words of the frame.
  *   lvcam=5         F2a: power the VFE0/CSID0/CSI0 clock tree (VFE0 GDSC,
@@ -1657,6 +1658,23 @@ cam_f2b(void)
 	    cam_rd(camss, 0x90u));
 	v = cam_rd(camss, 0xCECu);
 	cam_wr(camss, 0xCECu, v | 0x2u);
+	cam_wr(camss, 0x4ACu, 0x1u);
+	/* 1020: stock update_camif_state(ENABLE_CAMIF): enable the CAMIF
+	 * IRQs (0x1F/0x91), 0x47C vfe_en bit6, CAMIF start 0x478 = 4 then 1,
+	 * testgen GO 0xC58 = 1, WM0 CGC override and one more reg update. */
+	v = cam_rd(camss, 0x64u);
+	cam_wr(camss, 0x64u, v | 0x1Fu);
+	v = cam_rd(camss, 0x68u);
+	cam_wr(camss, 0x68u, v | 0x91u);
+	cam_wr(camss, 0x58u, 1u);
+	cam_wr(camss, 0x5Cu, cam_rd(camss, 0x64u));
+	cam_wr(camss, 0x60u, cam_rd(camss, 0x68u));
+	v = cam_rd(camss, 0x47Cu);
+	cam_wr(camss, 0x47Cu, (v & ~0xC0u) | 0x40u);
+	cam_wr(camss, 0x3Cu, cam_rd(camss, 0x3Cu) | 0x1u);
+	cam_wr(camss, 0x478u, 0x4u);
+	cam_wr(camss, 0x478u, 0x1u);
+	cam_wr(camss, 0xC58u, 1u);
 	cam_wr(camss, 0x4ACu, 0x1u);
 
 	for (i = 0; i < 500; i++) {
