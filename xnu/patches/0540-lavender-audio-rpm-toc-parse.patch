@@ -1,0 +1,56 @@
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index cc2d8bf..df4bcbe 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -3449,27 +3449,39 @@ audio_rpm_probe(void)
+ 	if (audio_step < 1) {
+ 		return;
+ 	}
+-	audio_announce("scan the RPM message RAM for the grt0 TOC (read only)");
++	audio_announce("read the RPM GLINK TOC at the end of the message RAM (read only)");
+ 	rpm = ml_io_map(RPM_MSG_RAM_PA, RPM_MSG_RAM_SIZE);
+ 	if (rpm == 0) {
+ 		printf("SWEET AUDIO: RPM message RAM map failed\n");
+ 		return;
+ 	}
+-	printf("SWEET AUDIO: RPM first words");
+-	for (uint32_t i = 0; i < 8; i++) {
+-		printf(" %08x", audio_rd(rpm, i * 4));
+-	}
+-	printf("\n");
+-	for (uint32_t off = 0; off < RPM_MSG_RAM_SIZE; off += 4) {
+-		if (audio_rd(rpm, off) == 0x30747267u) {
+-			printf("SWEET AUDIO: RPM grt0 at %08x:", off);
+-			for (uint32_t j = 0; j < 12; j++) {
+-				printf(" %08x", audio_rd(rpm, off + j * 4));
++	{
++		uint32_t toc = RPM_MSG_RAM_SIZE - 256u;
++		uint32_t magic = audio_rd(rpm, toc);
++		uint32_t count = audio_rd(rpm, toc + 4);
++
++		printf("SWEET AUDIO: RPM TOC magic %08x count %u\n", magic, count);
++		if (magic != 0x67727430u || count > 20) {
++			printf("SWEET AUDIO: RPM TOC invalid\n");
++			return;
++		}
++		for (uint32_t i = 0; i < count; i++) {
++			uint32_t e = toc + 8 + i * 12;
++			uint32_t id = audio_rd(rpm, e);
++			uint32_t off = audio_rd(rpm, e + 4);
++			uint32_t size = audio_rd(rpm, e + 8);
++
++			printf("SWEET AUDIO: RPM TOC entry %u id %08x off %x size %x",
++			    i, id, off, size);
++			if ((id == 0x61703272u || id == 0x72326170u) &&
++			    off + 8 <= RPM_MSG_RAM_SIZE) {
++				printf(" tail %08x head %08x",
++				    audio_rd(rpm, off), audio_rd(rpm, off + 4));
+ 			}
+ 			printf("\n");
+ 		}
+ 	}
+-	printf("SWEET AUDIO: RPM scan done\n");
++	printf("SWEET AUDIO: RPM TOC done\n");
+ }
+ 
+ /*
