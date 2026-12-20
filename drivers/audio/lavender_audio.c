@@ -3471,6 +3471,50 @@ audio_rpm_probe(void)
 	}
 	printf("SWEET AUDIO: RPM scan done\n");
 }
+
+/*
+ * Read-only scan of the SMEM APPS<->RPM partition (0/1) at offset 0x11b000,
+ * looking for the SMD channel headers ($CH/$FIFO) and the rpm_requests name.
+ */
+static void
+audio_rpm_smem_probe(void)
+{
+	vm_offset_t s;
+	uint32_t off, w, i, j;
+	uint32_t hits = 0;
+
+	if (audio_step < 1) {
+		return;
+	}
+	s = ml_io_map_unmappable(SMEM_PA, SMEM_SIZE, VM_WIMG_IO);
+	if (s == 0) {
+		printf("SWEET AUDIO: RPM SMEM map failed\n");
+		return;
+	}
+	audio_announce("scan the SMEM APPS<->RPM partition 0/1 for SMD channels (read only)");
+	printf("SWEET AUDIO: RPM SMEM first words");
+	for (i = 0; i < 8; i++) {
+		printf(" %08x", audio_rd(s, 0x11b000 + i * 4));
+	}
+	printf("\n");
+	for (off = 0; off < 0x94000; off += 4) {
+		w = audio_rd(s, 0x11b000 + off);
+		if ((w & 0x00ffffffu) == 0x00484324u || w == 0x46494624u ||
+		    w == 0x30747267u || (w & 0x00ffffffu) == 0x006d7072u ||
+		    w == 0x5f6d7072u) {
+			printf("SWEET AUDIO: RPM SMEM hit %05x:", off);
+			for (j = 0; j < 8; j++) {
+				printf(" %08x", audio_rd(s, 0x11b000 + off + j * 4));
+			}
+			printf("\n");
+			if (++hits >= 24) {
+				printf("SWEET AUDIO: RPM SMEM more hits skipped\n");
+				break;
+			}
+		}
+	}
+	printf("SWEET AUDIO: RPM SMEM scan done (%u hits)\n", hits);
+}
 static void
 lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -3491,6 +3535,7 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 	}
 	audio_gcc();
 	audio_rpm_probe();
+	audio_rpm_smem_probe();
 
 	if (audio_step >= 2) {
 		(void)audio_power_up();
