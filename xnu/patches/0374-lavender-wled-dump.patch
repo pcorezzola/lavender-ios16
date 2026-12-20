@@ -5,7 +5,7 @@ Subject: [PATCH 0374] lavender: lavwled=1 dumps the PM660L WLED (backlight) regi
 diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
 --- a/bsd/dev/sweet_keys.c
 +++ b/bsd/dev/sweet_keys.c
-@@ -142,6 +142,98 @@
+@@ -142,6 +142,104 @@
  	return false;
  }
  
@@ -91,20 +91,26 @@ diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
 +	for (k = 0; k < 5; ++k) {
 +		uint64_t deadline;
 +
-+		clock_interval_to_deadline(k == 0 ? 45u : 60u, NSEC_PER_SEC, &deadline);
++		clock_interval_to_deadline(k == 0 ? 45000u : 60000u, NSEC_PER_MSEC, &deadline);
 +		(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
 +		thread_block(THREAD_CONTINUE_NULL);
 +		printf("SWEET WLED: dump %d\n", k);
 +		keys_wled_dump(keys_wled_count);
 +	}
-+	thread_terminate(current_thread());
++	for (;;) {
++		uint64_t deadline;
++
++		clock_interval_to_deadline(3600000u, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
 +}
 +#endif
 +
  static void
  keys_wait(void)
  {
-@@ -241,6 +333,20 @@
+@@ -241,6 +339,20 @@
  	if (!pok && !gok) {
  		printf("SWEET KEYS: no readable keys; polling retained for recovery\n");
  	}
