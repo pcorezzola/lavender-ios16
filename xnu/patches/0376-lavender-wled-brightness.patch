@@ -1,0 +1,183 @@
+From: port_ios lavender
+Subject: [PATCH 0376] lavender: the brightness slider drives the PM660L WLED (sweetbl=1)
+
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -240,6 +240,90 @@
+ }
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++/*
++ * 0376: set the WLED level (the brightness slider; sweet_wled_set_level is called from SweetFramebuffer on a brightness change).
++ * Writes go through the OWNER channel of the sink APID: the same per-APID layout as the observer channel used above (arbiter v3,
++ * 0x8000 per APID, EE 0), at the "chnls" region 0x08400000 (sdm660.dtsi). Before the first write the owner channel must read back what
++ * the observer reads (CURR_SINK and the level byte), which proves the address; if it does not, nothing is written, ever.
++ * Per string n: BRIGHT_LSB 0x57 + 0x10 n, BRIGHT_MSB 0x58 + 0x10 n (12 bit, 4..4095); then SYNC 0x47 = 0x0f, 1 ms, 0x00
++ * (qpnp_wled_set_level of Xiaomi's lavender-q-oss kernel).
++ */
++#define KEYS_CHNLS_PA    0x08400000u
++
++static bool
++keys_write(vm_offset_t chan, uint16_t addr, uint8_t val)
++{
++	if (chan == 0) {
++		return false;
++	}
++	*(volatile uint32_t *)(chan + 0x10u) = val;     /* WDATA0 */
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)chan = (uint32_t)(addr & 0xffu) << 4;     /* EXT_WRITEL (opcode 0), one byte */
++	__asm__ volatile("dsb osh" ::: "memory");
++	for (unsigned i = 0; i < 1000; ++i) {
++		uint32_t st = keys_rd(chan, 0x08u);
++
++		if (st & 1u) {
++			return (st & 0x0eu) == 0;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++int
++sweet_wled_set_level(uint32_t level)
++{
++	static int state;               /* 0 not set up, 1 ready, -1 refused */
++	static vm_offset_t sink;
++	static uint32_t nlog;
++	bool ok = true;
++
++	if (state == 0) {
++		uint16_t apid = keys_find_apid(WLED_SINK_PPID, KEYS_MAX_APIDS);
++		vm_offset_t obs = keys_map_chan(apid);
++		vm_offset_t own = apid == KEYS_NO_APID ? 0 : ml_io_map(KEYS_CHNLS_PA + KEYS_OBS_STRIDE * apid, 0x1000);
++		uint8_t a = 0, b = 0, c = 0, d = 0;
++
++		state = -1;
++		if (keys_core == 0 || obs == 0 || own == 0) {
++			printf("SWEET WLED: write: no channel (apid %u)\n", apid);
++			return -1;
++		}
++		if (keys_read(obs, 0x46, &a) && keys_read(own, 0x46, &b) && keys_read(obs, 0x57, &c) && keys_read(own, 0x57, &d) &&
++		    a == b && c == d && (a & 0xf0u) != 0) {
++			sink = own;
++			state = 1;
++			printf("SWEET WLED: write: owner channel of apid %u verified (curr-sink %02x, level byte %02x)\n", apid, a, c);
++		} else {
++			printf("SWEET WLED: write: owner channel check FAILED (obs %02x/%02x own %02x/%02x); no writes\n", a, c, b, d);
++			return -1;
++		}
++	}
++	if (state < 0) {
++		return -1;
++	}
++	if (level > 4095u) {
++		level = 4095u;
++	}
++	if (level != 0 && level < 4u) {
++		level = 4u;
++	}
++	for (uint16_t n = 0; n < 2; ++n) {
++		ok = keys_write(sink, (uint16_t)(0x57u + 0x10u * n), (uint8_t)(level & 0xffu)) && ok;
++		ok = keys_write(sink, (uint16_t)(0x58u + 0x10u * n), (uint8_t)((level >> 8) & 0x0fu)) && ok;
++	}
++	ok = keys_write(sink, 0x47, 0x0f) && ok;
++	delay(1000);
++	ok = keys_write(sink, 0x47, 0x00) && ok;
++	if (nlog++ < 12 || !ok) {
++		printf("SWEET WLED: level %u of 4095: %s\n", level, ok ? "written" : "WRITE FAILED");
++	}
++	return ok ? 0 : -1;
++}
++#endif
++
+ static void
+ keys_wait(void)
+ {
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -74,5 +74,6 @@
+ static void sweet_bl_log(const char *who, OSDictionary *d);
+ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" int sweet_wled_set_level(uint32_t level);                    /* bsd/dev/sweet_keys.c (0376) */
+ 
+ #if defined(SWEET)
+@@ -392,6 +393,37 @@
+ 		OSSafeReleaseNULL(bl);
+ 	}
+ #endif
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	/*
++	 * 0376 (boot-arg sweetbl=1): the brightness slider. There is no DSI here (the ABL lights the panel); CoreBrightness needs an
++	 * AppleARMBacklight service to enable its display module, and the level it asks for goes to the PM660L WLED over SPMI
++	 * (setPanelLevel -> sweet_wled_set_level). Without the boot-arg nothing changes.
++	 */
++	{
++		uint32_t blOn = 0;
++
++		(void)PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
++		if (blOn) {
++			fBlLevel = 2047;                /* what the ABL left in the WLED */
++			fBlSent = ~0u;
++			fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
++			setProperty("IOMFBBrightnessLevel", (unsigned long long)(250u << 16), 32);
++			AppleARMBacklight *wbl = OSTypeAlloc(AppleARMBacklight);
++
++			if (wbl != NULL && wbl->init()) {
++				wbl->fFB = this;
++				wbl->setProperty("backlight-control", true);
++				wbl->setProperty("brightness-nits", (unsigned long long)250, 32);
++				wbl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
++				if (wbl->attach(this)) {
++					wbl->registerService();
++					IOLog("SWEET FB: AppleARMBacklight published (WLED)\n");
++				}
++			}
++			OSSafeReleaseNULL(wbl);
++		}
++	}
++#endif
+ 	uint32_t accelOn = 1;
+ 	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));
+ 	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
+@@ -765,6 +797,12 @@
+ void
+ AppleCLCD::setPanelLevel(uint32_t level)
+ {
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	if (fDsi == NULL) {
++		(void)sweet_wled_set_level(level);      /* 0376: 12 bit WLED level, not a DSI DBV */
++		return;
++	}
++#endif
+ 	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
+ 	IOLockLock(fBlLock);
+ 	bool done = dsiDcsLong(cmd, sizeof(cmd));
+@@ -786,6 +824,26 @@
+ 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+ 	sweet_bl_log("iomfb", d);
+ 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	if (n != NULL && fDsi == NULL && fBlCall != NULL) {
++		/* 0376: nits (16.16) -> the WLED's 12 bit level, linear: 0..SWEET_FB_MAX_NITS -> 1..4095 */
++		uint64_t nv = n->unsigned64BitValue();
++		uint64_t lv = (nv * 4095ull) / ((uint64_t)SWEET_FB_MAX_NITS << 16);
++
++		if (lv > 4095) {
++			lv = 4095;
++		}
++		if (lv < 1) {
++			lv = 1;
++		}
++		setProperty("IOMFBBrightnessLevel", nv, 32);
++		IOLockLock(fLock);
++		fBlLevel = (uint32_t)lv;
++		IOLockUnlock(fLock);
++		thread_call_enter(fBlCall);
++		return kIOReturnSuccess;
++	}
++#endif
+ 	if (n == NULL || fDsi == NULL) {
+ 		return kIOReturnUnsupported;
+ 	}

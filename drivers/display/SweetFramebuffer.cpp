@@ -74,6 +74,7 @@ class OSDictionary;
 static void sweet_bl_log(const char *who, OSDictionary *d);
 extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern "C" int sweet_wled_set_level(uint32_t level);                    /* bsd/dev/sweet_keys.c (0376) */
 
 #if defined(SWEET)
 #include <IOKit/IOService.h>
@@ -390,6 +391,37 @@ AppleCLCD::start(IOService *provider)
 			}
 		}
 		OSSafeReleaseNULL(bl);
+	}
+#endif
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	/*
+	 * 0376 (boot-arg sweetbl=1): the brightness slider. There is no DSI here (the ABL lights the panel); CoreBrightness needs an
+	 * AppleARMBacklight service to enable its display module, and the level it asks for goes to the PM660L WLED over SPMI
+	 * (setPanelLevel -> sweet_wled_set_level). Without the boot-arg nothing changes.
+	 */
+	{
+		uint32_t blOn = 0;
+
+		(void)PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
+		if (blOn) {
+			fBlLevel = 2047;                /* what the ABL left in the WLED */
+			fBlSent = ~0u;
+			fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
+			setProperty("IOMFBBrightnessLevel", (unsigned long long)(250u << 16), 32);
+			AppleARMBacklight *wbl = OSTypeAlloc(AppleARMBacklight);
+
+			if (wbl != NULL && wbl->init()) {
+				wbl->fFB = this;
+				wbl->setProperty("backlight-control", true);
+				wbl->setProperty("brightness-nits", (unsigned long long)250, 32);
+				wbl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
+				if (wbl->attach(this)) {
+					wbl->registerService();
+					IOLog("SWEET FB: AppleARMBacklight published (WLED)\n");
+				}
+			}
+			OSSafeReleaseNULL(wbl);
+		}
 	}
 #endif
 	uint32_t accelOn = 1;
@@ -765,6 +797,12 @@ AppleCLCD::setPanelOn(bool on)
 void
 AppleCLCD::setPanelLevel(uint32_t level)
 {
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	if (fDsi == NULL) {
+		(void)sweet_wled_set_level(level);      /* 0376: 12 bit WLED level, not a DSI DBV */
+		return;
+	}
+#endif
 	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
 	IOLockLock(fBlLock);
 	bool done = dsiDcsLong(cmd, sizeof(cmd));
@@ -786,6 +824,26 @@ AppleCLCD::setProperties(OSObject *properties)
 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
 	sweet_bl_log("iomfb", d);
 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	if (n != NULL && fDsi == NULL && fBlCall != NULL) {
+		/* 0376: nits (16.16) -> the WLED's 12 bit level, linear: 0..SWEET_FB_MAX_NITS -> 1..4095 */
+		uint64_t nv = n->unsigned64BitValue();
+		uint64_t lv = (nv * 4095ull) / ((uint64_t)SWEET_FB_MAX_NITS << 16);
+
+		if (lv > 4095) {
+			lv = 4095;
+		}
+		if (lv < 1) {
+			lv = 1;
+		}
+		setProperty("IOMFBBrightnessLevel", nv, 32);
+		IOLockLock(fLock);
+		fBlLevel = (uint32_t)lv;
+		IOLockUnlock(fLock);
+		thread_call_enter(fBlCall);
+		return kIOReturnSuccess;
+	}
+#endif
 	if (n == NULL || fDsi == NULL) {
 		return kIOReturnUnsupported;
 	}
