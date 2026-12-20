@@ -1,0 +1,75 @@
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index af9657c..370182c 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -2139,8 +2139,7 @@ glink_tx_write(const void *hdr, uint32_t hlen, const void *data,
+ 	head = (head + 7) & ~7u;
+ 	if (head >= GLINK_TX_SIZE) {
+ 		head -= GLINK_TX_SIZE;
+-	}
+-	glink_mb();
++	}	glink_mb();
+ 	glink_desc_wr(1, head);
+ 	glink_mb();
+ 	audio_wr(apcs, 0x008, 1u << GLINK_IRQ_BIT);
+@@ -3588,19 +3587,26 @@ rpm_tx_frame(struct rpm_s4_state *s, const void *hdr, uint32_t hlen,
+ 		    tail);
+ 		return 0;
+ 	}
++	printf("SWEET AUDIO: RPM tx put %u+%u at head %x (tail %x avail %x)\n",
++	    hlen, dlen, head, tail, avail);
+ 	rpm_fifo_put(s, hdr, hlen);
+ 	if (dlen != 0) {
++		printf("SWEET AUDIO: RPM tx put data\n");
+ 		rpm_fifo_put(s, data, dlen);
+ 	}
++	printf("SWEET AUDIO: RPM tx data written, pad/head %x\n", s->tx_head);
+ 	while ((s->tx_head & 7u) != 0) {
+ 		uint8_t z = 0;
+ 
+ 		rpm_fifo_put(s, &z, 1);
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
++	printf("SWEET AUDIO: RPM tx head write %x\n", s->tx_head);
+ 	audio_wr(s->va, s->tx_off + 4, s->tx_head);
++	printf("SWEET AUDIO: RPM tx head written, kicking\n");
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	audio_wr(apcs, 0x008, 1u << RPM_IRQ_BIT);
++	printf("SWEET AUDIO: RPM tx kicked\n");
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	s->tx_msgs++;
+ 	return 1;
+@@ -3795,13 +3801,17 @@ rpm_glink_open(struct rpm_s4_state *s)
+ 	struct glink_msg m;
+ 
+ 	memset(s, 0, sizeof(*s));
++	printf("SWEET AUDIO: RPM map start\n");
+ 	s->va = ml_io_map(RPM_MSG_RAM_PA, RPM_MSG_RAM_SIZE);
++	printf("SWEET AUDIO: RPM map done %lx\n", (unsigned long)s->va);
+ 	if (s->va == 0) {
+ 		printf("SWEET AUDIO: RPM GLINK map failed\n");
+ 		return 0;
+ 	}
++	printf("SWEET AUDIO: RPM TOC read start\n");
+ 	magic = audio_rd(s->va, toc);
+ 	count = audio_rd(s->va, toc + 4);
++	printf("SWEET AUDIO: RPM TOC read done %08x/%u\n", magic, count);
+ 	if (magic != RPM_TOC_MAGIC || count > 20) {
+ 		printf("SWEET AUDIO: RPM GLINK TOC invalid %08x/%u\n", magic,
+ 		    count);
+@@ -3832,10 +3842,11 @@ rpm_glink_open(struct rpm_s4_state *s)
+ 	s->rx_len = rx_len;
+ 	s->tx_head = 0;
+ 	s->rx_tail = 0;
+-	audio_wr(s->va, tx_off + 4, 0);
+-	audio_wr(s->va, rx_off, 0);
+-	printf("SWEET AUDIO: RPM GLINK fifos tx %x/%x rx %x/%x\n", tx_off,
+-	    tx_len, rx_off, rx_len);
++	printf("SWEET AUDIO: RPM GLINK fifos tx %x/%x rx %x/%x tx_wi %08x rx_ri %08x\n",
++	    tx_off, tx_len, rx_off, rx_len, audio_rd(s->va, tx_off + 4),
++	    audio_rd(s->va, rx_off));
++	/* FIFOs are already zero (the TOC probe showed head/tail 0); skip the
++	 * redundant zero writes and go straight to the VERSION frame. */
+ 
+ 	memset(&m, 0, sizeof(m));
+ 	m.cmd = GCMD_VERSION;
