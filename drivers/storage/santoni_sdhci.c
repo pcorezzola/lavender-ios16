@@ -380,9 +380,26 @@ struct santoni_gcc_rate {
 static const struct santoni_gcc_rate santoni_gcc_rates[] = {
 	{ "400 kHz", 0x01u, 0xfcu, 0xfbu, 0x2017u },
 	{ "25 MHz",  0x01u, 0xfeu, 0xfdu, 0x211fu },
+	/*
+	 * 0349: the rows above were copied from msm8937 (GPLL0 800 MHz). On the
+	 * SDM660 GCC (gcc-sdm660.c ftbl_sdcc1_apps_clk_src) GPLL0 is 600 MHz, so
+	 * the old "25 MHz" row (SEL 1, h=16, m/n 1/2) really runs at 18.75 MHz;
+	 * that is why ADMA2 tops out at ~16 MB/s. Parent map: 0 XO, 1 GPLL0
+	 * (600), 5 GPLL4 (1536), 6 GPLL0_EARLY_DIV (300). SRC_DIV = 2*h - 1.
+	 *   25 MHz:  SEL 6, h=6,  m/n 1/2, dual edge -> CFG 0x260b
+	 *   50 MHz:  SEL 6, h=6,  no M/N             -> CFG 0x060b
+	 *   192 MHz: SEL 5, h=8,  no M/N             -> CFG 0x050f (what ABL left)
+	 * Rows with MODE 0 do not touch M/N/D, like clk_rcg2_configure().
+	 */
+	{ "25 MHz (real)", 0x01u, 0xfeu, 0xfdu, 0x260bu },
+	{ "50 MHz",        0x00u, 0x00u, 0x00u, 0x060bu },
+	{ "192 MHz",       0x00u, 0x00u, 0x00u, 0x050fu },
 };
 #define SANTONI_GCC_RATE_400K   0
 #define SANTONI_GCC_RATE_25M    1
+#define SANTONI_GCC_RATE_25M_REAL 2
+#define SANTONI_GCC_RATE_50M    3
+#define SANTONI_GCC_RATE_192M   4
 
 /*
  * The relative card address the bootloader assigned in CMD3. Qualcomm LK/ABL
@@ -2423,9 +2440,11 @@ sdhci_gcc_set_apps(const struct santoni_gcc_rate *r)
 		return ENXIO;
 	}
 
-	gcc_wr(GCC_SDCC1_APPS_M, r->m);
-	gcc_wr(GCC_SDCC1_APPS_N, r->n);
-	gcc_wr(GCC_SDCC1_APPS_D, r->d);
+	if (r->cfg & GCC_CFG_MODE_MASK) {       /* 0349: bypass rows keep M/N/D */
+		gcc_wr(GCC_SDCC1_APPS_M, r->m);
+		gcc_wr(GCC_SDCC1_APPS_N, r->n);
+		gcc_wr(GCC_SDCC1_APPS_D, r->d);
+	}
 
 	cfg &= ~(GCC_CFG_DIV_MASK | GCC_CFG_SEL_MASK | GCC_CFG_MODE_MASK);
 	cfg |= r->cfg;
@@ -3934,6 +3953,798 @@ sdhci_verify_highspeed_bus(uint32_t expected_sec_count)
 }
 
 /*
+ * 0349: faster eMMC clock, opt-in with boot-arg sweetemmc_mode=N.
+ *   1: the real 25 MHz (the default row is 18.75 MHz on this GCC)
+ *   2: 50 MHz High Speed (52 MHz is the JEDEC limit of HS)
+ *   3: HS200 at 192 MHz (SDR, CM DLL + 16-phase CMD21 tuning, as sdhci-msm)
+ * Every stage is verified against what the slower one read (EXT_CSD and four
+ * 8 KiB blocks, three times) and the previous stage is restored on any
+ * mismatch or error, so a bad stage costs speed, never the boot.
+ */
+#define CORE_CLK_PWRSAVE        0x00000002u     /* VENDOR_SPEC BIT(1) */
+#define CORE_PWRSAVE_DLL        0x00000008u     /* VENDOR_SPEC3 BIT(3) */
+#define CORE_CDR_EXT_EN         0x00080000u     /* DLL_CONFIG BIT(19) */
+#define CORE_CDR_SELEXT_MASK    0x00f00000u     /* DLL_CONFIG [23:20] */
+#define CORE_MCLK_FREQ_MASK     0x07000000u     /* DLL_CONFIG [26:24] */
+#define SPEEDUP_NCHUNK          4
+#define SPEEDUP_CHUNK_BLOCKS    16u
+
+static uint8_t speedup_ref[SDHCI_BLOCK];
+static int speedup_phase = -1;
+static uint64_t speedup_hash[SPEEDUP_NCHUNK];
+static const uint32_t speedup_lba[SPEEDUP_NCHUNK] = { 0, 2048, 262144, 4194304 };
+
+static uint64_t
+speedup_fnv(const uint8_t *p, size_t n)
+{
+	uint64_t h = 0xcbf29ce484222325ull;
+
+	while (n--) {
+		h = (h ^ *p++) * 0x100000001b3ull;
+	}
+	return h;
+}
+
+/* Read the four test chunks; fill hash[] (skipped when NULL). */
+static int
+speedup_chunks(uint64_t *hash)
+{
+	for (int i = 0; i < SPEEDUP_NCHUNK; i++) {
+		int error;
+
+		dma_sync(SPEEDUP_CHUNK_BLOCKS * SDHCI_BLOCK, TRUE);
+		error = sdhci_read_pio(18, speedup_lba[i], SPEEDUP_CHUNK_BLOCKS,
+		    (void *)(se.dma + DMA_BOUNCE));
+		if (error) {
+			return error;
+		}
+		dma_sync(SPEEDUP_CHUNK_BLOCKS * SDHCI_BLOCK, TRUE);
+		hash[i] = speedup_fnv((const uint8_t *)(se.dma + DMA_BOUNCE),
+		    SPEEDUP_CHUNK_BLOCKS * SDHCI_BLOCK);
+	}
+	return 0;
+}
+
+/* EXT_CSD bytes 128.. match the reference (HS_TIMING, byte 185, may differ). */
+static int
+speedup_ext_csd_ok(void)
+{
+	uint8_t cur[SDHCI_BLOCK];
+	int error;
+
+	dma_sync(SDHCI_BLOCK, TRUE);
+	error = sdhci_read_pio(8, 0, 1, (void *)(se.dma + DMA_BOUNCE));
+	if (error) {
+		return error;
+	}
+	dma_sync(SDHCI_BLOCK, TRUE);
+	memcpy(cur, (const void *)(se.dma + DMA_BOUNCE), SDHCI_BLOCK);
+	cur[EXT_CSD_HS_TIMING] = speedup_ref[EXT_CSD_HS_TIMING];
+	cur[EXT_CSD_BUS_WIDTH] = speedup_ref[EXT_CSD_BUS_WIDTH];
+	return memcmp(cur + 128, speedup_ref + 128, SDHCI_BLOCK - 128) ? EIO : 0;
+}
+
+static int
+speedup_check(const char *what)
+{
+	for (int round = 0; round < 3; round++) {
+		uint64_t h[SPEEDUP_NCHUNK];
+		int error = speedup_ext_csd_ok();
+
+		if (!error) {
+			error = speedup_chunks(h);
+		}
+		if (!error && memcmp(h, speedup_hash, sizeof(h))) {
+			error = EILSEQ;
+		}
+		if (error) {
+			printf("WHYRED SDHCI: speedup: %s: check round %d failed (%d)\n",
+			    what, round, error);
+			return error;
+		}
+	}
+	printf("WHYRED SDHCI: speedup: %s: EXT_CSD and 4 data chunks identical "
+	    "(3 rounds)\n", what);
+	return 0;
+}
+
+static int
+speedup_rate(int idx, const char *what)
+{
+	int error = sdhci_gcc_set_apps(&santoni_gcc_rates[idx]);
+
+	if (!error) {
+		error = speedup_check(what);
+	}
+	return error;
+}
+
+/* CMD21 SEND_TUNING_BLOCK (HS200, 8-bit bus): one 128-byte block by PIO. */
+static int
+speedup_tune_read(uint8_t *out)
+{
+	uint32_t *dst = (uint32_t *)(void *)out;
+	uint32_t r1 = 0;
+	uint64_t deadline;
+	int error = sdhci_prepare_pio();
+
+	if (error) {
+		return error;
+	}
+	hc_wr(SDHCI_BLOCK_SIZE, (1u << 16) | SDHCI_MAKE_BLKSZ(0, 128));
+	error = sdhci_cmd(21, 0, SDHCI_TRNS_READ | SDHCI_TRNS_BLK_CNT_EN,
+	    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX |
+	    SDHCI_CMD_DATA, &r1);
+	if (error) {
+		(void)sdhci_recover(false);
+		return error;
+	}
+	deadline = sdhci_pio_deadline(1);
+	for (uint32_t w = 0; w < 32; w++) {
+		error = sdhci_wait_data_until(SDHCI_INT_BRR, "CMD21 tuning", deadline);
+		if (error) {
+			(void)sdhci_recover(false);
+			(void)sdhci_drain_read_fifo();
+			return error;
+		}
+		dst[w] = hc_rd(SDHCI_BUFFER);
+	}
+	error = sdhci_wait_transfer_complete("CMD21 tuning", true, false);
+	if (error) {
+		(void)sdhci_recover(false);
+	}
+	return error;
+}
+
+/* msm_config_cm_dll_phase(): grey-coded delay line phase 0..15. */
+static int
+speedup_dll_phase(unsigned phase)
+{
+	static const uint8_t grey[16] = { 0x0, 0x1, 0x3, 0x2, 0x6, 0x7, 0x5,
+		0x4, 0xc, 0xd, 0xf, 0xe, 0xa, 0xb, 0x9, 0x8 };
+	uint32_t c = hc_rd(CORE_DLL_CONFIG);
+
+	c &= ~CORE_CDR_EXT_EN;
+	hc_wr(CORE_DLL_CONFIG, c);
+	c &= ~CORE_CK_OUT_EN;
+	hc_wr(CORE_DLL_CONFIG, c);
+	c = (c & ~CORE_CDR_SELEXT_MASK) | ((uint32_t)grey[phase & 15] << 20);
+	hc_wr(CORE_DLL_CONFIG, c);
+	c |= CORE_CDR_EXT_EN;
+	hc_wr(CORE_DLL_CONFIG, c);
+	c |= CORE_CK_OUT_EN;
+	hc_wr(CORE_DLL_CONFIG, c);
+	for (int i = 0; i < 50; i++) {
+		if (hc_rd(CORE_DLL_CONFIG) & CORE_CK_OUT_EN) {
+			return 0;
+		}
+		delay(1);
+	}
+	return ETIMEDOUT;
+}
+
+/*
+ * msm_init_cm_dll() for an SDCC v5 CM DLL, MCLK_FREQ 7 (<= 200 MHz).
+ * variant 0: plain flow plus the v5 "enable DLL lock status" bit in
+ * DLL_USR_CTL (without it DLL_STATUS reads 0: the first 0354 try).
+ * variant 1: the "14lpp" flow of sdhci-msm (CK_OUT_EN off and DLL clock
+ * disabled around the reset, MCLK count programmed into DLL_CONFIG_2).
+ */
+#define CORE_DLL_CONFIG_2       0x254
+#define CORE_DLL_CONFIG_3       0x258
+#define CORE_DDR_CONFIG         0x25c
+#define CORE_DLL_USR_CTL        0x388
+#define CORE_DLL_CLOCK_DISABLE  0x00200000u     /* DLL_CONFIG_2 BIT(21) */
+#define CORE_FLL_CYCLE_CNT      0x00040000u     /* DLL_CONFIG_2 BIT(18) */
+#define CORE_ENABLE_DLL_LOCK_STATUS 0x00200000u /* DLL_USR_CTL BIT(21) */
+
+static void
+speedup_dll_regs(const char *when)
+{
+	printf("WHYRED SDHCI: speedup: %s: DLL_CONFIG 0x%08x STATUS 0x%08x "
+	    "CONFIG_2 0x%08x CONFIG_3 0x%08x USR_CTL 0x%08x DDR_CONFIG 0x%08x "
+	    "VENDOR_SPEC 0x%08x VS3 0x%08x\n", when, hc_rd(CORE_DLL_CONFIG),
+	    hc_rd(CORE_DLL_STATUS), hc_rd(CORE_DLL_CONFIG_2),
+	    hc_rd(CORE_DLL_CONFIG_3), hc_rd(CORE_DLL_USR_CTL),
+	    hc_rd(CORE_DDR_CONFIG), hc_rd(CORE_VENDOR_SPEC),
+	    hc_rd(CORE_VENDOR_SPEC3));
+}
+
+static int
+speedup_dll_init(int variant)
+{
+	uint32_t c, c2;
+
+	speedup_dll_regs("DLL before init");
+	hc_wr(CORE_VENDOR_SPEC, hc_rd(CORE_VENDOR_SPEC) & ~CORE_CLK_PWRSAVE);
+	hc_wr(CORE_VENDOR_SPEC3, hc_rd(CORE_VENDOR_SPEC3) & ~CORE_PWRSAVE_DLL);
+	c = hc_rd(CORE_DLL_CONFIG);
+	if (variant == 1) {
+		c &= ~CORE_CK_OUT_EN;
+		hc_wr(CORE_DLL_CONFIG, c);
+		hc_wr(CORE_DLL_CONFIG_2,
+		    hc_rd(CORE_DLL_CONFIG_2) | CORE_DLL_CLOCK_DISABLE);
+	}
+	c |= CORE_DLL_RST;
+	hc_wr(CORE_DLL_CONFIG, c);
+	c |= CORE_DLL_PDN;
+	hc_wr(CORE_DLL_CONFIG, c);
+	c = (c & ~CORE_MCLK_FREQ_MASK) | (7u << 24);
+	hc_wr(CORE_DLL_CONFIG, c);
+	if (variant == 1) {
+		uint32_t mclk;
+
+		c2 = hc_rd(CORE_DLL_CONFIG_2);
+		mclk = (c2 & CORE_FLL_CYCLE_CNT) ? 80u : 40u;   /* 192 MHz * 8|4 / 19.2 MHz */
+		c2 = (c2 & ~(0xffu << 10)) | (mclk << 10);
+		hc_wr(CORE_DLL_CONFIG_2, c2);
+		delay(5);
+	}
+	c &= ~CORE_DLL_RST;
+	hc_wr(CORE_DLL_CONFIG, c);
+	c &= ~CORE_DLL_PDN;
+	hc_wr(CORE_DLL_CONFIG, c);
+	hc_wr(CORE_DLL_CONFIG_2, hc_rd(CORE_DLL_CONFIG_2) & ~CORE_DLL_CLOCK_DISABLE);
+	hc_wr(CORE_DLL_USR_CTL, hc_rd(CORE_DLL_USR_CTL) | CORE_ENABLE_DLL_LOCK_STATUS);
+	c |= CORE_DLL_EN;
+	hc_wr(CORE_DLL_CONFIG, c);
+	c |= CORE_CK_OUT_EN;
+	hc_wr(CORE_DLL_CONFIG, c);
+	for (int i = 0; i < 1000; i++) {
+		if (hc_rd(CORE_DLL_STATUS) & CORE_DLL_LOCK) {
+			printf("WHYRED SDHCI: speedup: DLL variant %d locked after "
+			    "%d us\n", variant, i);
+			speedup_dll_regs("DLL locked");
+			return 0;
+		}
+		delay(1);
+	}
+	printf("WHYRED SDHCI: speedup: DLL variant %d did not lock\n", variant);
+	speedup_dll_regs("DLL not locked");
+	return ETIMEDOUT;
+}
+
+/* Middle of the longest circular run of good phases, or -1. */
+static int
+speedup_pick_phase(uint32_t mask)
+{
+	int best = -1, best_len = 0;
+
+	mask &= 0xffffu;
+	if (mask == 0) {
+		return -1;
+	}
+	if (mask == 0xffffu) {
+		return 8;
+	}
+	for (int s = 0; s < 16; s++) {
+		int len = 0;
+
+		if (!(mask & (1u << s)) || (mask & (1u << ((s + 15) & 15)))) {
+			continue;
+		}
+		while (len < 16 && (mask & (1u << ((s + len) & 15)))) {
+			len++;
+		}
+		if (len > best_len) {
+			best_len = len;
+			best = (s + len / 2) & 15;
+		}
+	}
+	return best;
+}
+
+/* Leave HS200: DLL off, feedback clock, 50 MHz, card back to High Speed. */
+static void
+speedup_hs200_restore(void)
+{
+	uint16_t hc2 = hc_rd16(SDHCI_HOST_CONTROL2);
+	uint32_t c = hc_rd(CORE_DLL_CONFIG);
+	int error;
+
+	hc_wr16(SDHCI_CLOCK_CONTROL, 0);
+	hc_wr16(SDHCI_HOST_CONTROL2, (uint16_t)(hc2 & ~(SDHCI_CTRL_UHS_MASK |
+	    SDHCI_CTRL_EXEC_TUNING | SDHCI_CTRL_TUNED_CLK)));
+	hc_wr(CORE_DLL_CONFIG, (c | CORE_DLL_RST | CORE_DLL_PDN) &
+	    ~(CORE_CK_OUT_EN | CORE_CDR_EXT_EN | CORE_DLL_EN));
+	error = sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_50M]);
+	if (!error) {
+		error = sdhci_switch_ext_csd(EXT_CSD_HS_TIMING, 1,
+		    SDHCI_CTRL_HISPD, 0, "HS_TIMING=1 (leaving HS200)");
+	}
+	if (!error) {
+		error = speedup_check("back in High Speed at 50 MHz");
+	}
+	printf("WHYRED SDHCI: speedup: HS200 left, High Speed 50 MHz %s (%d)\n",
+	    error ? "NOT verified" : "verified", error);
+}
+
+static int
+speedup_hs200(void)
+{
+	uint8_t tref[128], tbuf[128];
+	uint32_t good = 0;
+	int error, phase;
+
+	error = sdhci_switch_ext_csd(EXT_CSD_HS_TIMING, 2, 0, 0,
+	    "HS_TIMING=2 (HS200)");
+	if (error) {
+		goto out_hs;
+	}
+	error = speedup_tune_read(tref);
+	if (error || tref[0] != 0xff || tref[1] != 0xff || tref[2] != 0x00 ||
+	    tref[3] != 0xff) {
+		printf("WHYRED SDHCI: speedup: HS200 reference tuning block at "
+		    "50 MHz unusable (%d, %02x %02x %02x %02x)\n", error,
+		    tref[0], tref[1], tref[2], tref[3]);
+		error = error ? error : EIO;
+		goto out_restore;
+	}
+	error = sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_192M]);
+	if (error) {
+		goto out_restore;
+	}
+	hc_wr16(SDHCI_HOST_CONTROL2, (uint16_t)((hc_rd16(SDHCI_HOST_CONTROL2) &
+	    ~SDHCI_CTRL_UHS_MASK) | 3u));
+	error = speedup_dll_init(0);
+	if (error) {
+		error = speedup_dll_init(1);
+	}
+	if (error) {
+		goto out_restore;
+	}
+	for (unsigned p = 0; p < 16; p++) {
+		int e = speedup_dll_phase(p);
+
+		if (!e) {
+			e = speedup_tune_read(tbuf);
+		}
+		if (!e && !memcmp(tbuf, tref, sizeof(tbuf))) {
+			good |= 1u << p;
+		}
+	}
+	printf("WHYRED SDHCI: speedup: HS200 tuning phases 0x%04x (bit n = phase n good)\n", good);
+	phase = speedup_pick_phase(good);
+	if (phase < 0) {
+		error = EIO;
+		goto out_restore;
+	}
+	error = speedup_dll_phase((unsigned)phase);
+	if (!error) {
+		error = speedup_check("HS200 192 MHz");
+	}
+	if (!error) {
+		speedup_phase = phase;
+	}
+	if (error) {
+		goto out_restore;
+	}
+	{
+		uint64_t t0 = mach_absolute_time(), ns;
+		uint64_t h[SPEEDUP_NCHUNK];
+
+		for (int i = 0; i < 8 && !error; i++) {
+			error = speedup_chunks(h);
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		printf("WHYRED SDHCI: speedup: HS200 192 MHz phase %d active; PIO "
+		    "chunk reads %d us\n", phase, (int)(ns / 1000));
+	}
+	return error;
+
+out_restore:
+	printf("WHYRED SDHCI: speedup: HS200 failed (%d)\n", error);
+	speedup_hs200_restore();
+	return error;
+out_hs:
+	/* The switch itself failed: the card is still (or again) in High Speed. */
+	printf("WHYRED SDHCI: speedup: HS200 switch failed (%d), staying in High Speed\n", error);
+	return error;
+}
+
+/*
+ * HS400 (mode 4), after a verified HS200: card HS200 -> HS (50 MHz) -> 8-bit
+ * DDR -> HS400, host UHS mode 5 with HC_SELECT_IN = 4 (what ABL left), the
+ * CM DLL re-initialised at 192 MHz with the HS200 phase and the SDC4 DDR
+ * calibration of sdhci-msm. On any failure the card is brought back to 8-bit
+ * SDR High Speed at 50 MHz and verified.
+ */
+#define CORE_DDR_CAL_EN         0x00000001u     /* DLL_CONFIG_2 BIT(0) */
+#define CORE_DDR_DLL_LOCK       0x00000800u     /* DLL_STATUS BIT(11) */
+#define SDHCI_CTRL_UHS_HS400    0x0005u
+#define EXT_CSD_TIMING_HS400    3u
+#define EXT_CSD_BUS_W_DDR8      6u
+#define EXT_CSD_BUS_W_SDR8      2u
+
+static int
+speedup_hs400_restore(void)
+{
+	uint16_t hc2 = hc_rd16(SDHCI_HOST_CONTROL2);
+	uint32_t c = hc_rd(CORE_DLL_CONFIG);
+	uint32_t vs = hc_rd(CORE_VENDOR_SPEC);
+	int error;
+
+	hc_wr16(SDHCI_CLOCK_CONTROL, 0);
+	hc_wr16(SDHCI_HOST_CONTROL2, (uint16_t)(hc2 & ~(SDHCI_CTRL_UHS_MASK |
+	    SDHCI_CTRL_EXEC_TUNING | SDHCI_CTRL_TUNED_CLK)));
+	hc_wr(CORE_DLL_CONFIG, (c | CORE_DLL_RST | CORE_DLL_PDN) &
+	    ~(CORE_CK_OUT_EN | CORE_CDR_EXT_EN | CORE_DLL_EN));
+	hc_wr(CORE_VENDOR_SPEC, (vs & ~(CORE_HC_SELECT_IN_EN | CORE_HC_SELECT_IN_MASK)));
+	error = sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_50M]);
+	if (!error) {
+		error = sdhci_switch_ext_csd(EXT_CSD_HS_TIMING, 1, SDHCI_CTRL_HISPD,
+		    0, "HS_TIMING=1 (leaving HS400)");
+	}
+	if (!error) {
+		error = sdhci_switch_ext_csd(EXT_CSD_BUS_WIDTH, EXT_CSD_BUS_W_SDR8,
+		    SDHCI_CTRL_8BITBUS, SDHCI_CTRL_BUS_MASK, "BUS_WIDTH=8 SDR");
+	}
+	if (!error) {
+		error = speedup_check("back in High Speed at 50 MHz");
+	}
+	printf("WHYRED SDHCI: speedup: HS400 left, High Speed 50 MHz %s (%d)\n",
+	    error ? "NOT verified" : "verified", error);
+	return error;
+}
+
+static int
+speedup_hs400(void)
+{
+	uint32_t c, vs;
+	int error;
+
+	if (speedup_phase < 0) {
+		return EINVAL;
+	}
+	speedup_dll_regs("HS400 start");
+	/* HS200 -> HS at 50 MHz, DLL off, feedback clock. */
+	{
+		uint16_t hc2 = hc_rd16(SDHCI_HOST_CONTROL2);
+
+		c = hc_rd(CORE_DLL_CONFIG);
+		hc_wr16(SDHCI_CLOCK_CONTROL, 0);
+		hc_wr16(SDHCI_HOST_CONTROL2, (uint16_t)(hc2 & ~(SDHCI_CTRL_UHS_MASK |
+		    SDHCI_CTRL_EXEC_TUNING | SDHCI_CTRL_TUNED_CLK)));
+		hc_wr(CORE_DLL_CONFIG, (c | CORE_DLL_RST | CORE_DLL_PDN) &
+		    ~(CORE_CK_OUT_EN | CORE_CDR_EXT_EN | CORE_DLL_EN));
+	}
+	error = sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_50M]);
+	if (!error) {
+		error = sdhci_switch_ext_csd(EXT_CSD_HS_TIMING, 1, SDHCI_CTRL_HISPD,
+		    0, "HS_TIMING=1 (HS200 to HS)");
+	}
+	if (!error) {
+		error = speedup_check("HS 50 MHz before DDR");
+	}
+	if (error) {
+		goto fail;
+	}
+	error = sdhci_switch_ext_csd(EXT_CSD_BUS_WIDTH, EXT_CSD_BUS_W_DDR8,
+	    SDHCI_CTRL_8BITBUS, SDHCI_CTRL_BUS_MASK, "BUS_WIDTH=8 DDR");
+	if (error) {
+		goto fail;
+	}
+	error = sdhci_switch_ext_csd(EXT_CSD_HS_TIMING, EXT_CSD_TIMING_HS400,
+	    SDHCI_CTRL_HISPD, 0, "HS_TIMING=3 (HS400)");
+	if (error) {
+		goto fail;
+	}
+	/* Host side: HS400 select, 192 MHz, DLL at the tuned phase, DDR calibration. */
+	vs = hc_rd(CORE_VENDOR_SPEC);
+	vs &= ~(CORE_HC_SELECT_IN_MASK);
+	vs |= CORE_HC_SELECT_IN_EN | (4u << 19);
+	hc_wr(CORE_VENDOR_SPEC, vs);
+	error = sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_192M]);
+	if (error) {
+		goto fail;
+	}
+	hc_wr16(SDHCI_HOST_CONTROL2, (uint16_t)((hc_rd16(SDHCI_HOST_CONTROL2) &
+	    ~SDHCI_CTRL_UHS_MASK) | SDHCI_CTRL_UHS_HS400));
+	error = speedup_dll_init(0);
+	if (!error) {
+		error = speedup_dll_phase((unsigned)speedup_phase);
+	}
+	if (error) {
+		goto fail;
+	}
+	hc_wr(CORE_VENDOR_SPEC3, hc_rd(CORE_VENDOR_SPEC3) | CORE_PWRSAVE_DLL);
+	hc_wr(CORE_DDR_CONFIG, 0x80040873u);
+	hc_wr(CORE_DLL_CONFIG_2, hc_rd(CORE_DLL_CONFIG_2) | CORE_DDR_CAL_EN);
+	for (int i = 0; ; i++) {
+		if (hc_rd(CORE_DLL_STATUS) & CORE_DDR_DLL_LOCK) {
+			printf("WHYRED SDHCI: speedup: HS400 DDR DLL locked after %d us\n", i);
+			break;
+		}
+		if (i >= 1000) {
+			printf("WHYRED SDHCI: speedup: HS400 DDR DLL did not lock\n");
+			speedup_dll_regs("HS400 no DDR lock");
+			error = ETIMEDOUT;
+			goto fail;
+		}
+		delay(1);
+	}
+	speedup_dll_regs("HS400 calibrated");
+	error = speedup_check("HS400 192 MHz DDR");
+	if (error) {
+		goto fail;
+	}
+	printf("WHYRED SDHCI: speedup: HS400 192 MHz DDR active\n");
+	return 0;
+fail:
+	printf("WHYRED SDHCI: speedup: HS400 failed (%d)\n", error);
+	(void)speedup_hs400_restore();
+	return error;
+}
+
+static void
+sdhci_speedup(void)
+{
+	uint32_t mode = 0;
+	int last = SANTONI_GCC_RATE_25M;
+	int error;
+
+	if (!PE_parse_boot_argn("sweetemmc_mode", &mode, sizeof(mode)) || mode == 0) {
+		return;
+	}
+	dma_sync(SDHCI_BLOCK, TRUE);
+	if (sdhci_read_pio(8, 0, 1, (void *)(se.dma + DMA_BOUNCE)) != 0) {
+		printf("WHYRED SDHCI: speedup: reference EXT_CSD read failed\n");
+		return;
+	}
+	dma_sync(SDHCI_BLOCK, TRUE);
+	memcpy(speedup_ref, (const void *)(se.dma + DMA_BOUNCE), SDHCI_BLOCK);
+	if (speedup_chunks(speedup_hash) != 0) {
+		printf("WHYRED SDHCI: speedup: reference chunk read failed\n");
+		return;
+	}
+	printf("WHYRED SDHCI: speedup: mode %u requested\n", mode);
+	speedup_dll_regs("handoff");
+
+	if (mode >= 1) {
+		error = speedup_rate(SANTONI_GCC_RATE_25M_REAL, "25 MHz real");
+		if (error) {
+			(void)sdhci_gcc_set_apps(&santoni_gcc_rates[last]);
+			return;
+		}
+		last = SANTONI_GCC_RATE_25M_REAL;
+	}
+	if (mode >= 2) {
+		error = speedup_rate(SANTONI_GCC_RATE_50M, "50 MHz");
+		if (error) {
+			(void)sdhci_gcc_set_apps(&santoni_gcc_rates[last]);
+			return;
+		}
+		last = SANTONI_GCC_RATE_50M;
+	}
+	if (mode >= 3) {
+		error = speedup_hs200();
+		if (!error && mode >= 4) {
+			(void)speedup_hs400();
+		}
+	}
+}
+
+/*
+ * 0351: read-only dump of the SDM660 CPU clock/OSM registers (boot-arg sweetosm=1).
+ * Measured with a dependent-add loop the Gold cores run at ~570 MHz: lavender has no
+ * cpufreq driver and ABL leaves the cluster low. The downstream DT (clk-cpu-osm)
+ * puts the OSM at 0x179c0000, the Gold PLL at 0x17816000 and its RCG at 0x17811050.
+ * Only non-zero rows of 4 words are printed.
+ */
+static void
+sweet_osm_dump_range(const char *name, uint64_t phys, uint32_t size)
+{
+	vm_offset_t va = ml_io_map((vm_offset_t)phys, size);
+
+	if (va == 0) {
+		printf("SWEET OSM: %s: no mapping\n", name);
+		return;
+	}
+	for (uint32_t off = 0; off < size; off += 16) {
+		uint32_t w[4];
+
+		for (int i = 0; i < 4; i++) {
+			w[i] = *(volatile uint32_t *)(va + off + 4 * i);
+		}
+		if (w[0] | w[1] | w[2] | w[3]) {
+			printf("SWEET OSM: %s+0x%04x: %08x %08x %08x %08x\n", name, off,
+			    w[0], w[1], w[2], w[3]);
+		}
+	}
+}
+
+static void
+sweet_osm_dump(void)
+{
+	uint32_t on = 0;
+
+	if (!PE_parse_boot_argn("sweetosm", &on, sizeof(on)) || on == 0) {
+		return;
+	}
+	/* sweetosm is a bit mask (some pages fault with an SError): 1 = osm/plls/rcg, 2 = gold SAW, 4 = perf CPRh. */
+	if (on & 1) {
+		sweet_osm_dump_range("osm", 0x179c0000ull, 0x4000);
+		sweet_osm_dump_range("perfpll", 0x17816000ull, 0x1000);
+		sweet_osm_dump_range("perfrcg", 0x17811000ull, 0x1000);
+		sweet_osm_dump_range("pwrpll", 0x17916000ull, 0x1000);
+	}
+	/* Gold L2 SAW (0x17812c18 = APCLUS1_L2_SAW4_PMIC_STS: the voltage last sent to the PMIC) and the perf CPRh. */
+	if (on & 2) {
+		sweet_osm_dump_range("goldsaw", 0x17812000ull, 0x1000);
+	}
+	if (on & 4) {
+		sweet_osm_dump_range("goldcpr", 0x179c7000ull, 0x1000);
+	}
+	printf("SWEET OSM: dump done\n");
+}
+
+/*
+ * 0352: raise the Gold (perf) cluster clock (boot-arg sweetcpul=L, PLL ref 19.2 MHz).
+ * ABL leaves L = 0x20 (614.4 MHz); the OSM that normally steps it is not programmed.
+ * TWRP's downstream kernel (CPR corner table of this very chip, read from
+ * /sys/kernel/debug/cpr3-regulator/apc1) needs only 0.700 V for 1113.6 MHz (L = 58),
+ * the same corner as the low OPPs, so one step to <= 0x3a needs no voltage change.
+ * L is capped at 0x3a. The RCG at 0x17811050/54 is parked on XO while the PLL is
+ * reprogrammed (MODE bit0 OUTCTRL, bit1 BYPASSNL, bit2 RESET_N, bit31 LOCK_DET).
+ */
+static int
+sweet_cpul_rcg_update(volatile uint32_t *cmd)
+{
+	*cmd |= 1u;
+	for (int i = 0; i < 1000; i++) {
+		if (!(*cmd & 1u)) {
+			return 0;
+		}
+		delay(1);
+	}
+	return ETIMEDOUT;
+}
+
+static void
+sweet_cpul(void)
+{
+	uint32_t l = 0, oldl, mode, cfg;
+	vm_offset_t pll, rcg;
+	volatile uint32_t *p, *cmd, *cf;
+
+	if (!PE_parse_boot_argn("sweetcpul", &l, sizeof(l)) || l == 0) {
+		return;
+	}
+	if (l > 0x3a) {
+		l = 0x3a;
+	}
+	pll = ml_io_map(0x17816000ull, 0x1000);
+	rcg = ml_io_map(0x17811000ull, 0x1000);
+	if (!pll || !rcg) {
+		printf("SWEET CPUL: no mapping\n");
+		return;
+	}
+	p = (volatile uint32_t *)pll;
+	cmd = (volatile uint32_t *)(rcg + 0x50);
+	cf = (volatile uint32_t *)(rcg + 0x54);
+	oldl = p[1];
+	mode = p[0];
+	cfg = *cf;
+	printf("SWEET CPUL: mode 0x%08x L 0x%x rcg cfg 0x%08x cmd 0x%08x -> L 0x%x\n", mode, oldl, cfg, *cmd, l);
+	if (l <= oldl || (mode & 7) != 7) {
+		printf("SWEET CPUL: nothing to do\n");
+		return;
+	}
+	/* park the cluster on XO (source 0) */
+	*cf = cfg & ~(7u << 8);
+	if (sweet_cpul_rcg_update(cmd)) {
+		*cf = cfg;
+		(void)sweet_cpul_rcg_update(cmd);
+		printf("SWEET CPUL: RCG update to XO timed out\n");
+		return;
+	}
+	/*
+	 * The downstream clk-cpu-osm bring-up (clk_osm_setup_cluster_pll) writes MODE 0,
+	 * L, then MODE 2, 10 us, MODE 6, 50-75 us, MODE 7 and never polls a lock bit:
+	 * MODE bit 31 does not read back as lock here (it is 0 while the PLL runs).
+	 */
+	p[0] = 0;
+	p[1] = l;
+	(void)p[1];
+	p[0] = 2;
+	delay(10);
+	p[0] = 6;
+	delay(75);
+	p[0] = 7;
+	delay(100);
+	/* 0353 probe: source 3 (and 5) is the PLL (1112 MHz at L = 0x3a); source 4, left by ABL, is a 600 MHz GPLL0. */
+	*cf = (cfg & ~(7u << 8)) | (3u << 8);
+	(void)sweet_cpul_rcg_update(cmd);
+	printf("SWEET CPUL: %s, mode 0x%08x L 0x%x rcg cfg 0x%08x cmd 0x%08x\n",
+	    "done", p[0], p[1], *cf, *cmd);
+}
+
+/*
+ * 0353: boot-arg sweetcpuprobe=1. With the Gold PLL moved to L = 0x3a (0352) the cores did not get
+ * faster, so the RCG at 0x17811050 (CFG 0x401 = source 4) may not be fed by that PLL. Try each source
+ * 0..7 in turn (an update that does not complete leaves the old source running), time a dependent-add
+ * loop against the generic timer, print the MHz, and put the original CFG back.
+ */
+static uint32_t
+sweet_cpuprobe_mhz(void)
+{
+	uint64_t t0, ns = 0, n = 4000000, x = 1;
+
+	t0 = mach_absolute_time();
+	for (uint64_t i = 0; i < n; i++) {
+		__asm__ volatile ("add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1" : "+r"(x));
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	if (ns == 0) {
+		return 0;
+	}
+	return (uint32_t)((4 * n * 1000ull) / ns);
+}
+
+static void
+sweet_cpuprobe(void)
+{
+	uint32_t on = 0;
+	vm_offset_t rcg;
+	volatile uint32_t *cmd, *cf;
+	uint32_t cfg;
+
+	if (!PE_parse_boot_argn("sweetcpuprobe", &on, sizeof(on)) || on == 0) {
+		return;
+	}
+	rcg = ml_io_map(0x17811000ull, 0x1000);
+	if (!rcg) {
+		return;
+	}
+	cmd = (volatile uint32_t *)(rcg + 0x50);
+	cf = (volatile uint32_t *)(rcg + 0x54);
+	cfg = *cf;
+	printf("SWEET CPUPROBE: cfg 0x%08x current %u MHz\n", cfg, sweet_cpuprobe_mhz());
+	for (uint32_t src = 0; src < 8; src++) {
+		int e;
+
+		if (src == ((cfg >> 8) & 7)) {
+			continue;
+		}
+		*cf = (cfg & ~(7u << 8)) | (src << 8);
+		e = sweet_cpul_rcg_update(cmd);
+		if (e) {
+			printf("SWEET CPUPROBE: src %u: update timed out\n", src);
+		} else {
+			printf("SWEET CPUPROBE: src %u: %u MHz\n", src, sweet_cpuprobe_mhz());
+		}
+		*cf = cfg;
+		if (sweet_cpul_rcg_update(cmd)) {
+			printf("SWEET CPUPROBE: restore timed out\n");
+		}
+	}
+	printf("SWEET CPUPROBE: done, cfg 0x%08x %u MHz\n", *cf, sweet_cpuprobe_mhz());
+}
+
+/*
+ * 0354: read-only look at the SPMI PMIC arbiter (boot-arg sweetspmi=1), the first step to raising
+ * the Gold rail above the 0.700 V that covers 1113.6 MHz. The arbiter core is at 0x800f000
+ * (the DT lists core 0x800f000, chnls 0x8400000, obsrvr 0x9400000, intr 0xa400000, cnfg 0x800a000).
+ * Dump the non-zero rows of the core page, the version word and the config page start.
+ */
+static void
+sweet_spmi_dump(void)
+{
+	uint32_t on = 0;
+
+	if (!PE_parse_boot_argn("sweetspmi", &on, sizeof(on)) || on == 0) {
+		return;
+	}
+	if (on & 1) {
+		sweet_osm_dump_range("spmicore", 0x800f000ull, 0x1000);
+	}
+	if (on & 2) {
+		sweet_osm_dump_range("spmicnfg", 0x800a000ull, 0x3000);
+	}
+	printf("SWEET SPMI: dump done\n");
+}
+
+/*
  * 0179: sdhci_read_pio()/sdhci_write_pio() already leave the controller
  * recovered before they return an error - sdhci_recover() resets the
  * command/data paths and, if an inhibit bit is still stuck, cycles the card
@@ -4932,7 +5743,8 @@ santoni_sdhci_init(void)
 		printf("WHYRED SDHCI: no mapping for GCC sdcc1_apps\n");
 		return ENXIO;
 	}
-	if (kmem_alloc_contig(kernel_map, &se.dma, BOUNCE_SIZE, PAGE_MASK, 0, 0,
+	if (kmem_alloc_contig(kernel_map, &se.dma, BOUNCE_SIZE, PAGE_MASK,
+	    (ppnum_t)((0x100000000ull >> PAGE_SHIFT) - 1), 0,
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
 		printf("WHYRED SDHCI: no contiguous bounce buffer\n");
@@ -4949,7 +5761,7 @@ santoni_sdhci_init(void)
 		(void)PE_parse_boot_argn("sweetemmc_dma", &want, sizeof(want));
 		if (want &&
 		    kmem_alloc_contig(kernel_map, &se.adma, ADMA_TABLE_BYTES,
-		    PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
+		    PAGE_MASK, (ppnum_t)((0x100000000ull >> PAGE_SHIFT) - 1), 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
 		    VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
 			ppnum_t apn = pmap_find_phys(kernel_pmap,
 			    (addr64_t)se.adma);
@@ -4968,6 +5780,13 @@ santoni_sdhci_init(void)
 	if (!error) {
 		stage = "EXT_CSD 8-bit verify";
 		error = sdhci_verify_highspeed_bus(se.sec_count);
+	}
+	if (!error) {
+		sdhci_speedup();        /* 0349: optional, never fails the probe */
+		sweet_osm_dump();       /* 0351: boot-arg sweetosm=1 */
+		sweet_cpul();           /* 0352: boot-arg sweetcpul=L */
+		sweet_cpuprobe();       /* 0353: boot-arg sweetcpuprobe=1 */
+		sweet_spmi_dump();      /* 0354: boot-arg sweetspmi=1 */
 	}
 	if (!error) {
 		stage = "GPT partition";
@@ -5305,6 +6124,45 @@ santoni_log_write_header(uint64_t base, uint64_t total, uint64_t seq)
 	return santoni_sdhci_write_log_blocks(base, 1, bounce);
 }
 
+static _Atomic uint64_t santoni_log_flushed_total;     /* 0357: what the flusher has written, for the panic flush */
+
+/*
+ * 0357: called from the early panic handler with every other CPU stopped or spinning. The flusher thread cannot run
+ * then, so the panic text (appended to the ring by the handler) and the last 64 KiB before it would stay in RAM. Write
+ * them with the PIO routine directly (no mutex: the one that may be held is the reason we are here), then the header.
+ */
+void santoni_log_panic_flush(void);
+
+void
+santoni_log_panic_flush(void)
+{
+	static uint8_t hdr[SDHCI_BLOCK];
+	uint64_t base = se.sys_first_block;
+	uint64_t total = os_atomic_load(&santoni_log_total, relaxed);
+	uint64_t done = os_atomic_load(&santoni_log_flushed_total, relaxed);
+	uint64_t pos = (total > done + 65536) ? total - 65536 : done;
+	struct santoni_log_header h = { .magic = "SANTONILOG1", .version = 1, .size = SANTONI_LOG_SIZE, .total = total, .seq = 999999 };
+	int error = 0;
+
+	if (!se.log_ok || total == 0) {
+		return;
+	}
+	while (pos < total && !error) {
+		uint32_t off = (uint32_t)(pos % SANTONI_LOG_SIZE);
+		uint32_t blk = off / SDHCI_BLOCK;
+		uint64_t need = ((uint64_t)(off % SDHCI_BLOCK) + (total - pos) + SDHCI_BLOCK - 1) / SDHCI_BLOCK;
+		uint32_t n = (uint32_t)MIN(MIN(need, (uint64_t)(SANTONI_LOG_SIZE / SDHCI_BLOCK - blk)), (uint64_t)(BOUNCE_SIZE / SDHCI_BLOCK));
+
+		error = sdhci_write_pio((uint32_t)(base + 1 + blk), n, santoni_log_ring + (uint64_t)blk * SDHCI_BLOCK);
+		pos += (uint64_t)(blk + n) * SDHCI_BLOCK - off;
+	}
+	if (!error) {
+		bzero(hdr, SDHCI_BLOCK);
+		memcpy(hdr, &h, sizeof(h));
+		(void)sdhci_write_pio((uint32_t)base, 1, hdr);
+	}
+}
+
 static void
 santoni_log_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -5383,6 +6241,7 @@ santoni_log_thread(__unused void *arg, __unused wait_result_t wr)
 			    herr ? "failed" : "ok");
 		}
 		flushed = total;
+		os_atomic_store(&santoni_log_flushed_total, flushed, relaxed);
 	}
 }
 

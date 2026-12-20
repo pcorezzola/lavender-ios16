@@ -36,6 +36,8 @@
 #include <sys/fcntl.h>
 #include <sys/uio.h>
 #include <sys/kauth.h>
+#include <sys/sysctl.h>
+#include <kern/kalloc.h>
 #include <arm/caches_internal.h>
 #include <vm/memory_types.h>
 #include <vm/pmap.h>
@@ -296,6 +298,471 @@ ldo_bhs_mode(void)
 	wr(gpucc, CC_LDO_PWRSWITCH_CTRL, ctl);
 }
 
+/*
+ * 0372: DDR (BIMC) clock vote through the RPM, boot-args lavbimc=<MHz> [lavbimcscale=1].
+ *
+ * kgsl votes DDR bandwidth for the GPU (26 -> 512, tables in sdm660-gpu.dtsi: 266 MHz = level 3, 0.8 GB/s ... 750 MHz =
+ * level 13, 7.2 GB/s) and the RPM turns it into a BIMC clock (rpm "clk2" id 0 key "KHz", kHz = ib / 8: EBI buswidth 4 x 2
+ * ports; level 13 = 902 MHz, 11 = 676, 9 = 508, 6 = 273, 3 = 100). Nothing in this port votes, so DDR stays at whatever
+ * XBL/ABL left. Measured fill rate (0.45-0.7 Gpix/s, ~2.6 GB/s of writes) matches the level-6 ceiling of 266 MHz.
+ *
+ * The RPM on SDM660 talks GLINK ("rpm_requests", intentless) over a message RAM: TOC "grt0" in the last 256 bytes of
+ * 0x00778000 + 0x7000, FIFOs ap2r / r2ap (tail, head, data), doorbell APCS_GLB IPC 0x17911008 bit 0. This is a polling,
+ * single-channel client of that transport (framing as qcom_glink_native.c + smd-rpm.c).
+ *   lavbimc=N      vote N MHz (100..902) on clk2:0 / KHz, active set
+ *   lavbimcscale=1 first send clk0:2 "Enab"=1 (the RPM does not scale clocks until the AP says so; downstream does this
+ *                  in clk_smd_rpm_enable_scaling)
+ * Every answer is logged ("LAVGPU: RPM ..."). Nothing here can hang the boot: every wait has a deadline.
+ */
+#define RPMV_RAM_PA       0x00778000u
+#define RPMV_RAM_SIZE     0x00007000u
+#define RPMV_TOC_SIZE     256u
+#define RPMV_TOC_MAGIC    0x67727430u
+#define RPMV_FIFO_TX      0x61703272u
+#define RPMV_FIFO_RX      0x72326170u
+#define RPMV_APCS_PA      0x17911000u
+#define RPMV_APCS_SIZE    0x00001000u
+#define RPMV_APCS_IPC     0x008u
+#define RPMV_CHAN         "rpm_requests"
+#define RPMV_LCID         1u
+#define RPMV_SVC_REQ      0x00716572u
+#define RPMV_CLK0         0x306b6c63u
+#define RPMV_CLK2         0x326b6c63u
+#define RPMV_KEY_KHZ      0x007a484bu
+#define RPMV_KEY_ENAB     0x62616e45u
+
+struct rpmv_pipe {
+	volatile uint32_t *tail;
+	volatile uint32_t *head;
+	volatile uint32_t *fifo;
+	uint32_t len;
+};
+
+/*
+ * Rules learned by the WLAN work on the same transport (patches 0752-0762, same RPM, same msgram): the first read of the
+ * msgram after the doorbell has killed the SoC when the RPM was not ready, and reads inside the RPM's own IRQ handler
+ * are what Linux does. So: descriptors are read once BEFORE the first kick; afterwards the TX head and the RX tail are
+ * kept in shadow variables (we own them), the TX FIFO is never checked for room (a few hundred bytes into an empty
+ * FIFO), and the RX side is read only after the GIC says the RPM's edge (SPI 168 = GIC ID 200) is pending.
+ */
+#define RPMV_GICD_PA      0x17a00000u
+#define RPMV_GICD_SIZE    0x00010000u
+#define RPMV_GICD_ISPEND6 0x218u
+#define RPMV_GICD_ICPEND6 0x298u
+#define RPMV_GIC_BIT      0x100u
+
+extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
+
+static struct rpmv_pipe rpmv_tx, rpmv_rx;
+static vm_offset_t rpmv_apcs, rpmv_gicd;
+static volatile int rpmv_ver_acked, rpmv_open_acked, rpmv_open_rx, rpmv_resp;
+static uint32_t rpmv_msg_id = 1, rpmv_resp_w[8], rpmv_resp_n;
+static uint32_t rpmv_tx_head, rpmv_rx_tail, rpmv_tx_total;
+static int rpmv_poll;	/* 0373: RX head seen moving, read without waiting for the GIC latch */
+
+static uint32_t
+rpmv_rx_avail(void)
+{
+	uint32_t h = *rpmv_rx.head, t = rpmv_rx_tail;
+
+	return h >= t ? h - t : rpmv_rx.len - t + h;
+}
+
+static void
+rpmv_rx_peek(uint32_t off, uint32_t *dst, uint32_t nwords)
+{
+	uint32_t t = rpmv_rx_tail + off;
+	uint32_t i;
+
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (t >= rpmv_rx.len) {
+		t -= rpmv_rx.len;
+	}
+	for (i = 0; i < nwords; i++) {
+		dst[i] = rpmv_rx.fifo[t / 4];
+		t += 4;
+		if (t >= rpmv_rx.len) {
+			t = 0;
+		}
+	}
+}
+
+static void
+rpmv_rx_advance(uint32_t n)
+{
+	uint32_t t = rpmv_rx_tail + n;
+
+	if (t >= rpmv_rx.len) {
+		t -= rpmv_rx.len;
+	}
+	rpmv_rx_tail = t;
+	__asm__ volatile("dsb sy" ::: "memory");
+	*rpmv_rx.tail = t;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* Queue nbytes (a multiple of 8) and ring the doorbell. No read of the msgram. */
+static int
+rpmv_send(const uint32_t *w, uint32_t nbytes)
+{
+	uint32_t head = rpmv_tx_head, i;
+
+	if (rpmv_tx_total + nbytes + 16 > rpmv_tx.len) {
+		printf("LAVGPU: RPM tx budget exhausted\n");
+		return 0;
+	}
+	rpmv_tx_total += nbytes;
+	for (i = 0; i < nbytes / 4; i++) {
+		rpmv_tx.fifo[head / 4] = w[i];
+		head += 4;
+		if (head >= rpmv_tx.len) {
+			head = 0;
+		}
+	}
+	rpmv_tx_head = head;
+	__asm__ volatile("dsb sy" ::: "memory");
+	*rpmv_tx.head = head;
+	__asm__ volatile("dsb sy" ::: "memory");
+	*(volatile uint32_t *)(rpmv_apcs + RPMV_APCS_IPC) = 1u;
+	__asm__ volatile("dsb sy" ::: "memory");
+	return 1;
+}
+
+static void
+rpmv_cmd(uint32_t cmd, uint32_t p1, uint32_t p2)
+{
+	uint32_t m[2];
+
+	m[0] = cmd | (p1 << 16);
+	m[1] = p2;
+	(void)rpmv_send(m, 8);
+}
+
+static void
+rpmv_send_open(void)
+{
+	uint32_t m[6];
+	char *name = (char *)&m[2];
+	uint32_t i;
+
+	memset(m, 0, sizeof(m));
+	m[0] = 2u | (RPMV_LCID << 16);
+	m[1] = sizeof(RPMV_CHAN);
+	for (i = 0; i < sizeof(RPMV_CHAN); i++) {
+		name[i] = RPMV_CHAN[i];
+	}
+	/* 8 header bytes + 13 name bytes, padded to 24 */
+	(void)rpmv_send(m, 24);
+}
+
+/* Handle one received message; 0 when there is none. */
+static int
+rpmv_pump(void)
+{
+	uint32_t avail = rpmv_rx_avail(), w[4], cmd, p1, p2, len, i;
+
+	if (avail < 8) {
+		return 0;
+	}
+	rpmv_rx_peek(0, w, 2);
+	cmd = w[0] & 0xffffu;
+	p1 = w[0] >> 16;
+	p2 = w[1];
+	switch (cmd) {
+	case 0: /* VERSION */
+		printf("LAVGPU: RPM glink VERSION %u features %x\n", p1, p2);
+		rpmv_cmd(1, 1, 0);
+		rpmv_rx_advance(8);
+		break;
+	case 1: /* VERSION_ACK */
+		printf("LAVGPU: RPM glink VERSION_ACK %u features %x\n", p1, p2);
+		rpmv_ver_acked = 1;
+		rpmv_rx_advance(8);
+		break;
+	case 2: { /* OPEN */
+		uint32_t nw[8];
+		char *nm = (char *)nw;
+
+		len = (8 + p2 + 7) & ~7u;
+		if (avail < len) {
+			return 0;
+		}
+		memset(nw, 0, sizeof(nw));
+		rpmv_rx_peek(8, nw, ((p2 > 28 ? 28 : p2) + 3) / 4);
+		printf("LAVGPU: RPM glink OPEN \"%s\" rcid %u\n", nm, p1);
+		rpmv_cmd(4, p1, 0);
+		for (i = 0; i < sizeof(RPMV_CHAN) && nm[i] == RPMV_CHAN[i]; i++) {
+		}
+		if (i == sizeof(RPMV_CHAN)) {
+			rpmv_open_rx = 1;
+		}
+		rpmv_rx_advance(len);
+		break;
+	}
+	case 4: /* OPEN_ACK */
+		printf("LAVGPU: RPM glink OPEN_ACK lcid %u\n", p1);
+		if (p1 == RPMV_LCID) {
+			rpmv_open_acked = 1;
+		}
+		rpmv_rx_advance(8);
+		break;
+	case 3: /* CLOSE */
+		printf("LAVGPU: RPM glink CLOSE %u\n", p1);
+		rpmv_cmd(11, p1, 0);
+		rpmv_open_acked = 0;
+		rpmv_rx_advance(8);
+		break;
+	case 5: /* INTENT (intentless: should not happen) */
+		len = (8 + 8 * p2 + 7) & ~7u;
+		if (avail < len) {
+			return 0;
+		}
+		rpmv_rx_advance(len);
+		break;
+	case 9:  /* TX_DATA */
+	case 12: { /* TX_DATA_CONT */
+		uint32_t chunk;
+
+		if (avail < 16) {
+			return 0;
+		}
+		rpmv_rx_peek(0, w, 4);
+		chunk = w[2];
+		len = (16 + chunk + 7) & ~7u;
+		if (avail < len) {
+			return 0;
+		}
+		rpmv_resp_n = chunk / 4 > 8 ? 8 : chunk / 4;
+		rpmv_rx_peek(16, rpmv_resp_w, rpmv_resp_n);
+		rpmv_resp = 1;
+		rpmv_rx_advance(len);
+		break;
+	}
+	default: /* READ_NOTIF, SIGNALS, CLOSE_ACK, RX_INTENT_REQ...: one 8 byte command */
+		rpmv_rx_advance(8);
+		break;
+	}
+	return 1;
+}
+
+/* Run the receive side until *flag is set or ms pass; reads only after the GIC latched the RPM's interrupt. */
+static int
+rpmv_wait(volatile int *flag, unsigned ms)
+{
+	unsigned i;
+
+	for (i = 0; i < ms; i++) {
+		if (rpmv_poll || (*(volatile uint32_t *)(rpmv_gicd + RPMV_GICD_ISPEND6) & RPMV_GIC_BIT) != 0) {
+			*(volatile uint32_t *)(rpmv_gicd + RPMV_GICD_ICPEND6) = RPMV_GIC_BIT;
+			__asm__ volatile("dsb sy" ::: "memory");
+			while (rpmv_pump()) {
+			}
+		}
+		if (*flag) {
+			return 1;
+		}
+		lav_wait(1);
+	}
+	return *flag;
+}
+
+static int
+rpmv_request(uint32_t set, uint32_t rtype, uint32_t rid, uint32_t key, uint32_t val, const char *what)
+{
+	uint32_t m[14], i;
+
+	m[0] = 9u | (RPMV_LCID << 16);	/* TX_DATA, intentless: intent id 0 */
+	m[1] = 0;
+	m[2] = 40;			/* chunk */
+	m[3] = 0;			/* left */
+	m[4] = RPMV_SVC_REQ;
+	m[5] = 32;
+	m[6] = rpmv_msg_id++;
+	m[7] = set;
+	m[8] = rtype;
+	m[9] = rid;
+	m[10] = 12;
+	m[11] = key;
+	m[12] = 4;
+	m[13] = val;
+	rpmv_resp = 0;
+	if (!rpmv_send(m, sizeof(m))) {
+		return 0;
+	}
+	if (!rpmv_wait(&rpmv_resp, 2000)) {
+		printf("LAVGPU: RPM %s: no answer in 2 s\n", what);
+		return 0;
+	}
+	printf("LAVGPU: RPM %s answered:", what);
+	for (i = 0; i < rpmv_resp_n; i++) {
+		printf(" %08x", rpmv_resp_w[i]);
+	}
+	printf("\n");
+	return 1;
+}
+
+static void
+lav_bimc_vote(void)
+{
+	static int done;
+	uint32_t mhz = 0, scale = 0, toc[RPMV_TOC_SIZE / 4], i, n;
+	vm_offset_t ram;
+
+	if (done || !PE_parse_boot_argn("lavbimc", &mhz, sizeof(mhz)) || mhz == 0) {
+		return;
+	}
+	done = 1;
+	(void)PE_parse_boot_argn("lavbimcscale", &scale, sizeof(scale));
+	if (mhz < 100 || mhz > 902) {
+		printf("LAVGPU: lavbimc=%u is not 100..902 MHz\n", mhz);
+		return;
+	}
+	ram = ml_io_map_wcomb(RPMV_RAM_PA, RPMV_RAM_SIZE);
+	rpmv_apcs = ml_io_map(RPMV_APCS_PA, RPMV_APCS_SIZE);
+	rpmv_gicd = ml_io_map(RPMV_GICD_PA, RPMV_GICD_SIZE);
+	if (ram == 0 || rpmv_apcs == 0 || rpmv_gicd == 0) {
+		printf("LAVGPU: RPM map failed ram %p apcs %p gicd %p\n", (void *)ram, (void *)rpmv_apcs,
+		    (void *)rpmv_gicd);
+		return;
+	}
+	for (i = 0; i < RPMV_TOC_SIZE / 4; i++) {
+		toc[i] = *(volatile uint32_t *)(ram + RPMV_RAM_SIZE - RPMV_TOC_SIZE + 4 * i);
+	}
+	if (toc[0] != RPMV_TOC_MAGIC || toc[1] > (RPMV_TOC_SIZE - 8) / 12) {
+		printf("LAVGPU: RPM TOC bad magic %08x count %u\n", toc[0], toc[1]);
+		return;
+	}
+	for (n = 0; n < toc[1]; n++) {
+		uint32_t id = toc[2 + 3 * n], off = toc[3 + 3 * n], size = toc[4 + 3 * n];
+		struct rpmv_pipe *p = id == RPMV_FIFO_RX ? &rpmv_rx : id == RPMV_FIFO_TX ? &rpmv_tx : NULL;
+
+		printf("LAVGPU: RPM TOC %08x off %x size %x\n", id, off, size);
+		if (p == NULL || off + size > RPMV_RAM_SIZE) {
+			continue;
+		}
+		p->len = size;
+		p->tail = (volatile uint32_t *)(ram + off);
+		p->head = (volatile uint32_t *)(ram + off + 4);
+		p->fifo = (volatile uint32_t *)(ram + off + 8);
+	}
+	if (rpmv_tx.fifo == NULL || rpmv_rx.fifo == NULL) {
+		printf("LAVGPU: RPM TOC has no ap2r/r2ap FIFO\n");
+		return;
+	}
+	/* The only descriptor reads, before the first kick. */
+	rpmv_tx_head = *rpmv_tx.head;
+	rpmv_rx_tail = *rpmv_rx.tail;
+	printf("LAVGPU: RPM fifos (before kick) tx head %x tail %x, rx head %x tail %x\n", rpmv_tx_head, *rpmv_tx.tail,
+	    *rpmv_rx.head, rpmv_rx_tail);
+	*(volatile uint32_t *)(rpmv_gicd + RPMV_GICD_ICPEND6) = RPMV_GIC_BIT;
+	rpmv_cmd(0, 1, 0);	/* VERSION 1, no features */
+	/* 0373: 0372 never saw the GIC latch. Say who is right: dump the four indices and the GIC pending word after 500 ms. */
+	lav_wait(500);
+	{
+		uint32_t rh = *rpmv_rx.head, rt = *rpmv_rx.tail, th = *rpmv_tx.head, tt = *rpmv_tx.tail;
+		uint32_t gp = *(volatile uint32_t *)(rpmv_gicd + RPMV_GICD_ISPEND6);
+
+		printf("LAVGPU: RPM 500 ms after VERSION: tx head %x tail %x, rx head %x tail %x, gic ispend6 %08x\n", th, tt, rh, rt,
+		    gp);
+		if (rh != rt) {
+			rpmv_poll = 1;
+		}
+	}
+	if (!rpmv_wait(&rpmv_open_rx, 3000)) {
+		printf("LAVGPU: RPM did not open \"%s\" (ver_ack %d)\n", RPMV_CHAN, (int)rpmv_ver_acked);
+		return;
+	}
+	rpmv_send_open();
+	if (!rpmv_wait(&rpmv_open_acked, 2000)) {
+		printf("LAVGPU: RPM did not ack our open\n");
+		return;
+	}
+	if (scale != 0) {
+		(void)rpmv_request(0, RPMV_CLK0, 2, RPMV_KEY_ENAB, 1, "clock scaling enable");
+	}
+	if (rpmv_request(0, RPMV_CLK2, 0, RPMV_KEY_KHZ, mhz * 1000u, "BIMC vote")) {
+		printf("LAVGPU: RPM BIMC vote %u MHz sent\n", mhz);
+	}
+}
+
+/*
+ * 0355: GPU clock (boot-arg lavgpuclk=160|266). ABL leaves the GFX3D RCG on XO (cfg 0, 19.2 MHz) and the
+ * ladder never changed it, so the CP ran 14x slower than Android's 266 MHz and big draws from backboardd
+ * (a 1080x2340 target, a 26k-word fragment shader) outlasted the service's 3 s + 2 s waits.
+ * Values read in TWRP (kgsl devfreq + debugfs clk print_regs, this chip, speed bin 0):
+ *   160 MHz: GPU PLL1 (0x40) L 0x21 ALPHA 0x55_55555600 USER_CTL 0x01200101, RCG cfg 0x303  (CPR corner 1, 0.585 V)
+ *   266 MHz: GPU PLL0 (0x00) L 0x1b ALPHA 0xb5_55555600 USER_CTL 0x01200001, RCG cfg 0x103  (CPR corner 2, 0.645 V)
+ * both with USER_CTL_U 4 and CONFIG_CTL 0x4001055b. 160 MHz stays in the corner of the minimum rail, 266 needs
+ * 0.645 V, which nothing here programs: try it only after 160 works.
+ */
+#define PLL_MODE        0x00u
+#define PLL_L           0x04u
+#define PLL_ALPHA       0x08u
+#define PLL_ALPHA_U     0x0cu
+#define PLL_USER_CTL    0x10u
+#define PLL_USER_CTL_U  0x14u
+#define PLL_CONFIG_CTL  0x18u
+#define PLL_TEST_CTL    0x20u
+#define PLL_TEST_CTL_U  0x24u
+
+static void
+lav_gpu_clock(void)
+{
+	uint32_t mhz = 0, base, l, alpha, alpha_u, user, cfg, v;
+	int i;
+
+	if (!PE_parse_boot_argn("lavgpuclk", &mhz, sizeof(mhz)) || mhz == 0) {
+		return;
+	}
+	if (mhz == 160) {
+		base = CC_GPU_PLL1_MODE; l = 0x21; alpha = 0x55555600u; alpha_u = 0x55; user = 0x01200101u; cfg = 0x303;
+	} else if (mhz == 266) {
+		base = CC_GPU_PLL0_MODE; l = 0x1b; alpha = 0x55555600u; alpha_u = 0xb5; user = 0x01200001u; cfg = 0x103;
+	} else {
+		printf("LAVGPU: lavgpuclk=%u is not 160 or 266\n", mhz);
+		return;
+	}
+	printf("LAVGPU: clock: gfx3d rcg cfg %08x, PLL mode %08x -> %u MHz\n", rd(gpucc, CC_GFX3D_RCG_CFG),
+	    rd(gpucc, base + PLL_MODE), mhz);
+	wr(gpucc, base + PLL_MODE, 0);
+	wr(gpucc, base + PLL_L, l);
+	wr(gpucc, base + PLL_ALPHA, alpha);
+	wr(gpucc, base + PLL_ALPHA_U, alpha_u);
+	wr(gpucc, base + PLL_USER_CTL, user);
+	wr(gpucc, base + PLL_USER_CTL_U, 4);
+	wr(gpucc, base + PLL_CONFIG_CTL, 0x4001055bu);
+	wr(gpucc, base + PLL_TEST_CTL, 0);
+	wr(gpucc, base + PLL_TEST_CTL_U, 0);
+	wr(gpucc, base + PLL_MODE, 2);			/* BYPASSNL */
+	lav_wait(1);
+	wr(gpucc, base + PLL_MODE, 6);			/* RESET_N */
+	for (i = 0; i < 100; i++) {
+		v = rd(gpucc, base + PLL_MODE);
+		if (v & 0x80000000u) {
+			break;
+		}
+		lav_wait(1);
+	}
+	printf("LAVGPU: clock: PLL mode %08x after %d ms (%s)\n", rd(gpucc, base + PLL_MODE), i,
+	    (i < 100) ? "locked" : "NOT locked");
+	if (i >= 100) {
+		wr(gpucc, base + PLL_MODE, 0);
+		return;
+	}
+	wr(gpucc, base + PLL_MODE, 7);			/* OUTCTRL */
+	lav_wait(1);
+	wr(gpucc, CC_GFX3D_RCG_CFG, cfg);
+	wr(gpucc, CC_GFX3D_RCG_CMD, rd(gpucc, CC_GFX3D_RCG_CMD) | 1u);
+	for (i = 0; i < 100; i++) {
+		if (!(rd(gpucc, CC_GFX3D_RCG_CMD) & 1u)) {
+			break;
+		}
+		lav_wait(1);
+	}
+	printf("LAVGPU: clock: gfx3d rcg cmd %08x cfg %08x (%s)\n", rd(gpucc, CC_GFX3D_RCG_CMD),
+	    rd(gpucc, CC_GFX3D_RCG_CFG), (i < 100) ? "switched" : "update TIMED OUT");
+}
+
 static void
 step4_gx(void)
 {
@@ -376,6 +843,7 @@ step4_gx(void)
 		printf("LAVGPU: %s clk %08x (%s)\n", i ? "rbbmtimer" : "gfx3d",
 		    v, (v & CBCR_OFF) ? "STILL OFF" : "on");
 	}
+	lav_gpu_clock();
 	lav_announce("step 4: READ the GPU block at 0x05000000");
 	dump_gpu();
 	gx_on = 1;
@@ -486,7 +954,8 @@ lav_alloc(vm_size_t size, vm_offset_t mask, vm_offset_t *va, uint64_t *pa)
 	ppnum_t pn;
 
 	*va = 0;
-	if (kmem_alloc_contig(kernel_map, va, size, mask, 0, 0,
+	if (kmem_alloc_contig(kernel_map, va, size, mask,
+	    (ppnum_t)((0x100000000ull >> PAGE_SHIFT) - 1), 0,
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
 		return ENOMEM;
@@ -741,7 +1210,7 @@ step9_smmu_s1(void)
 		printf("LAVGPU: no page for the SMMU table\n");
 		return;
 	}
-	for (unsigned i = 0; i < 4; i++) {
+	for (unsigned i = 0; i < 8; i++) {
 		/* 1 GB block: VA = PA, AF, inner shareable, attr index 0, valid */
 		((volatile uint64_t *)pt)[i] = ((uint64_t)i << 30) | (1ull << 10) |
 		    (3ull << 8) | 1ull;
@@ -754,7 +1223,7 @@ step9_smmu_s1(void)
 	wr(smmu_va, SMMU_CBA2R(SMMU_CB), 1u);                  /* VA64 */
 	wr(smmu_va, SMMU_CBAR(SMMU_CB), 1u << 16);             /* S1 translate, S2 bypass */
 	wr(cb, CB_TCR2, 0x1u);                                 /* 36-bit output */
-	wr(cb, CB_TCR, 25u | (1u << 8) | (1u << 10) | (3u << 12)); /* 39-bit VA, 4K, WB, inner */
+	wr(cb, CB_TCR, 25u | (2u << 16) | (1u << 8) | (1u << 10) | (3u << 12)); /* 39-bit VA, 4K, WB, inner */
 	wr(cb, CB_MAIR0, 0xffu);
 	wr(cb, CB_TTBR0, (uint32_t)pa);
 	wr(cb, CB_TTBR0 + 4, (uint32_t)(pa >> 32));
@@ -798,7 +1267,8 @@ step9_smmu_s1(void)
 #define A5_CP_PFP_ME_CNTL       (0x0832u * 4)
 #define A5_CP_PFP_INSTR_BASE    (0x0835u * 4)
 #define A5_CP_ME_INSTR_BASE     (0x0838u * 4)
-#define RING_BYTES              0x8000u
+#define RING_BYTES              0x20000u        /* 0367: 128 KB: a batch of draws is one stream of up to 16384 dwords */
+#define RING_BUFSZ              14u             /* CP_RB_CNTL.RB_BUFSZ = log2(RING_BYTES / 8) */
 #define UCODE_BYTES             0x5000u
 
 static uint64_t ring_pa, rptr_pa, fence_pa, ucode_pm4_pa, ucode_pfp_pa;
@@ -857,7 +1327,7 @@ step10_ucode_ring(void)
 	wr(gpu, A5_CP_ME_INSTR_BASE, (uint32_t)pm4_pa);
 	wr(gpu, A5_CP_ME_INSTR_BASE + 4, (uint32_t)(pm4_pa >> 32));
 	/* ring: BUFSZ = log2(bytes/8) in bits 5:0, BLKSZ = log2(32/8) in bits 13:8 */
-	wr(gpu, A5_CP_RB_CNTL, 12u | (2u << 8));
+	wr(gpu, A5_CP_RB_CNTL, RING_BUFSZ | (2u << 8));
 	wr(gpu, A5_CP_RB_BASE, (uint32_t)ring_pa);
 	wr(gpu, A5_CP_RB_BASE + 4, (uint32_t)(ring_pa >> 32));
 	wr(gpu, A5_CP_RB_RPTR_ADDR, (uint32_t)rptr_pa);
@@ -924,22 +1394,75 @@ ring_pkt7(uint32_t opcode, uint32_t cnt)
 	    ((opcode & 0x7f) << 16) | (pm4_parity(opcode) << 23));
 }
 
+/*
+ * 0359: a wait between polls of the CP read pointer or of the fence. A stream usually takes a few ms, but
+ * the polls slept 10 ms (RPTR) and 1 ms (fence) each, so every service submit cost >= 10 ms whatever it drew:
+ * the first 600 polls (30 ms) now sleep 50 us, then the old interval.
+ */
+static void
+lav_wait_fast(unsigned i, unsigned slow_ms)
+{
+	if (i < 600) {
+		uint64_t deadline;
+
+		clock_interval_to_deadline(50, NSEC_PER_USEC, &deadline);
+		(void)assert_wait_deadline(&lav_chan, THREAD_UNINT, deadline);
+		thread_block(THREAD_CONTINUE_NULL);
+	} else {
+		lav_wait(slow_ms);
+	}
+}
+
+/*
+ * 0356: the wait for the CP is 300 polls of 10 ms (3 s) by default; the service raises it, because a
+ * full-screen draw of QuartzCore's 26k-word fragment shader takes seconds at 160 MHz.
+ */
+static int ring_wait_polls = 300;
+
 /* Publish the packets and wait for the CP read pointer to catch up. */
+/*
+ * 0367: only what was written since the last submit is flushed (the ring is 128 KB now and the service submits
+ * hundreds of times a frame), and the "consumed" line is printed only for the first submits or when the wait was
+ * long: a console line per submit cost more than the GPU's work.
+ */
+static uint32_t ring_flushed;
+static uint32_t ring_nsubmit;
+
+static void
+ring_flush_written(void)
+{
+	uint32_t from = (ring_flushed * 4u) & ~63u, to = (ring_wptr * 4u + 63u) & ~63u;
+
+	if (to > RING_BYTES) {
+		to = RING_BYTES;
+	}
+	if (ring_wptr >= ring_flushed) {
+		flush_dcache64((addr64_t)(ring_pa + from), to - from, TRUE);
+	} else {
+		flush_dcache64((addr64_t)(ring_pa + from), RING_BYTES - from, TRUE);
+		flush_dcache64((addr64_t)ring_pa, to, TRUE);
+	}
+	ring_flushed = ring_wptr;
+}
+
 static int
 ring_submit(const char *what)
 {
 	uint32_t rptr = 0;
 
-	flush_dcache64((addr64_t)ring_pa, RING_BYTES, TRUE);
+	ring_flush_written();
 	wr(gpu, A5_CP_RB_WPTR, ring_wptr);
-	for (int i = 0; i < 300; i++) {
+	ring_nsubmit++;
+	for (int i = 0; i < ring_wait_polls; i++) {
 		rptr = rd(gpu, A5_CP_RB_RPTR);
 		if (rptr == ring_wptr) {
-			printf("LAVGPU: %s consumed: RPTR %u WPTR %u after %d ms\n",
-			    what, rptr, ring_wptr, i * 10);
+			if (ring_nsubmit <= 32 || i >= 600) {
+				printf("LAVGPU: %s consumed: RPTR %u WPTR %u after %d polls\n",
+				    what, rptr, ring_wptr, i);
+			}
 			return 0;
 		}
-		lav_wait(10);
+		lav_wait_fast(i, 10);
 	}
 	printf("LAVGPU: %s NOT consumed: RPTR %u WPTR %u, RBBM_STATUS %08x INT_0 "
 	    "%08x AHB_ERR %08x\n", what, rptr, ring_wptr, rd(gpu, A5_RBBM_STATUS),
@@ -968,8 +1491,33 @@ step11_cp_start(void)
 	wr(gpu, A5_CP_ROQ_THRESH_2, 0x80000060);
 	wr(gpu, A5_CP_ROQ_THRESH_1, 0x40201b16);
 	wr(gpu, A5_CP_CHICKEN_DBG, 0x02000000);
+	{
+		/* 0360: what kgsl a5xx_start programs for the A512 VBIF (a540_vbif table): round-robin QoS arbitration, gate off write requests */
+		uint32_t vbif = 0;
+
+		if (PE_parse_boot_argn("lavvbif", &vbif, sizeof(vbif)) && vbif != 0) {
+			wr(gpu, 0x3049u * 4, 3);			/* VBIF_ROUND_ROBIN_QOS_ARB */
+			wr(gpu, 0x302au * 4, 9);			/* VBIF_GATE_OFF_WRREQ_EN */
+			printf("LAVGPU: VBIF qos arb %08x gate-off %08x\n", rd(gpu, 0x3049u * 4), rd(gpu, 0x302au * 4));
+		}
+	}
+	{
+		/* 0366: kgsl (a5xx_enable_64bit) and mainline put every block of the A5xx in 64-bit address mode; the port set only the CP and SECVID_TSB */
+		uint32_t a64 = 0;
+
+		if (PE_parse_boot_argn("lavaddr64", &a64, sizeof(a64)) && a64 != 0) {
+			static const uint32_t am[] = { 0x0bc1, 0x0c81, 0x0cc5, 0x0d01, 0x0e05, 0x0e41, 0x0e61, 0x0e80, 0x0ec1, 0x0f01, 0xf810 };
+			uint32_t bad = 0;
+
+			for (unsigned i = 0; i < sizeof(am) / sizeof(am[0]); i++) {
+				wr(gpu, am[i] * 4, 1);
+				bad += rd(gpu, am[i] * 4) != 1;
+			}
+			printf("LAVGPU: ADDR_MODE_CNTL of 11 more blocks set to 1, %u read back differently\n", bad);
+		}
+	}
 	wr(gpu, A5_RBBM_INT_0_MASK, 0);
-	wr(gpu, A5_CP_RB_CNTL, 12u | (2u << 8) | RB_NO_UPDATE);
+	wr(gpu, A5_CP_RB_CNTL, RING_BUFSZ | (2u << 8) | RB_NO_UPDATE);
 	printf("LAVGPU: RB_CNTL %08x CP_ADDR_MODE %08x\n", rd(gpu, A5_CP_RB_CNTL),
 	    rd(gpu, A5_CP_ADDR_MODE_CNTL));
 
@@ -1066,7 +1614,7 @@ cp_bringup(void)
 	wr(gpu, A5_CP_RB_BASE + 4, (uint32_t)(ring_pa >> 32));
 	wr(gpu, A5_CP_RB_RPTR_ADDR, (uint32_t)rptr_pa);
 	wr(gpu, A5_CP_RB_RPTR_ADDR + 4, (uint32_t)(rptr_pa >> 32));
-	wr(gpu, A5_CP_RB_CNTL, 12u | (2u << 8) | RB_NO_UPDATE);
+	wr(gpu, A5_CP_RB_CNTL, RING_BUFSZ | (2u << 8) | RB_NO_UPDATE);
 	wr(gpu, A5_SECVID_TSB_CNTL, 0);
 	wr(gpu, A5_SECVID_TSB_BASE_LO, 0);
 	wr(gpu, A5_SECVID_TSB_BASE_LO + 4, 0);
@@ -2635,11 +3183,12 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
 	uint32_t seq;
 
 	*status = 0;
-	if (!lav_svc_ready || count == 0 || count > 4096) {
+	if (!lav_svc_ready || count == 0 || count > 16384) {
 		*status = EINVAL;
 		return 0;
 	}
 	seq = ++lav_svc_seq;
+	ring_wait_polls = 1500;				/* 15 s for a service stream */
 	for (uint32_t i = 0; i < count; i++) {
 		ring_put(dw[i]);
 	}
@@ -2662,12 +3211,17 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
 		*status = EIO;
 		return 0;
 	}
-	for (int i = 0; i < 2000; i++) {
+	for (int i = 0; i < 10000; i++) {
 		flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
 		if (*f == seq) {
 			return seq;
 		}
-		lav_wait(1);
+		lav_wait_fast(i, 1);
+	}
+	{
+		vm_offset_t cbf = smmu_va + 0x8000u;
+		printf("LAVGPU: SMMU fault: GFSR %08x CB4 FSR %08x FAR %08x%08x FSYNR0 %08x SCTLR %08x\n", rd(smmu_va, 0x48),
+		    rd(cbf, 0x58), rd(cbf, 0x64), rd(cbf, 0x60), rd(cbf, 0x68), rd(cbf, 0x00));
 	}
 	printf("LAVGPU: service stream %u: the fence was not written (%08x)\n", seq, *f);
 	*status = ETIMEDOUT;
@@ -2719,6 +3273,7 @@ lavender_gpu_thread(__unused void *arg, __unused wait_result_t wr_)
 	step1_reads();
 	if (step >= 2) {
 		step2_votes();
+		lav_bimc_vote();
 	}
 	if (step >= 3 && step3_cx() != 0) {
 		printf("LAVGPU: stopped before step 4 (CX or AHB not ready)\n");
@@ -2813,6 +3368,48 @@ lavender_gpu_thread(__unused void *arg, __unused wait_result_t wr_)
 	printf("LAVGPU: ladder finished\n");
 }
 
+/*
+ * 0371: lavtsens=N (boot-arg): read-only dump of the 14 SDM660 TSENS sensors every N s (default 30).
+ * dt: /soc/tsens@10ad000 reg 0x10ad000 0x2000 (SROT 0x10ad000, TM 0x10ae000); Linux tsens-v2:
+ * TM_Sn_STATUS = TM + 0xa0 + 4*n, temperature in bits 11:0 signed, tenths of a degree, valid bit 21.
+ * Nothing is written. qcom,sensor-id maps dt client -> hardware sensor; client 8 is "gpu".
+ */
+#define TSENS_TM_PA		0x010ae000UL
+#define TSENS_NSENS		16
+#define TSENS_STATUS(n)		(0xa0u + 4u * (n))
+#define TSENS_VALID		(1u << 21)
+
+static void
+lavender_tsens_thread(__unused void *arg, __unused wait_result_t wr_)
+{
+	uint32_t secs = 30;
+	vm_offset_t tm;
+
+	(void)PE_parse_boot_argn("lavtsens", &secs, sizeof(secs));
+	if (secs < 5) {
+		secs = 5;
+	}
+	lav_wait(40000);
+	tm = ml_io_map(TSENS_TM_PA, 0x1000);
+	if (tm == 0) {
+		printf("LAVTSENS: map failed%s\n", "");
+		return;
+	}
+	printf("LAVTSENS: reading TM 0x%lx every %u s (sensor index = hardware id; tenths of a degree)%s\n", (unsigned long)TSENS_TM_PA, secs, "");
+	for (;;) {
+		int32_t t[TSENS_NSENS];
+
+		for (unsigned i = 0; i < TSENS_NSENS; i++) {
+			uint32_t s = rd(tm, TSENS_STATUS(i));
+
+			t[i] = (s & TSENS_VALID) ? ((int32_t)(s << 20) >> 20) : -9999;
+		}
+		printf("LAVTSENS: %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d%s\n",
+		    t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15], "");
+		lav_wait(secs * 1000);
+	}
+}
+
 int
 lavender_gpu_probe(void)
 {
@@ -2820,6 +3417,15 @@ lavender_gpu_probe(void)
 	uint32_t step = 0;
 	thread_t thread;
 
+	static int tsens_started;
+	uint32_t tsens_secs = 0;
+
+	if (!tsens_started && PE_parse_boot_argn("lavtsens", &tsens_secs, sizeof(tsens_secs))) {
+		tsens_started = 1;
+		if (kernel_thread_start(lavender_tsens_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
+	}
 	if (started || !PE_parse_boot_argn("lavgpu", &step, sizeof(step)) ||
 	    step == 0) {
 		return 0;
@@ -2840,5 +3446,55 @@ lavender_gpu_probe(void)
 {
 	return 0;
 }
+
+
+/*
+ * sysctl kern.sweet_fb_shot (patch 0348): a screenshot of what the panel scans now, for testing over ssh
+ * (sweetshot). Root only. 16-byte header, little endian: 'SHOT' (0x544f4853), width, height, bytes per row
+ * (width * 4); then BGRA rows. kern.sweet_fb_shot_scale (2..8, default 3) keeps every n-th pixel in both
+ * directions. Same format as the bergamota tools' sweetshot reads.
+ */
+extern int sweet_fb_shot_copy(uint8_t *dst, size_t cap, uint32_t scale, uint32_t *ow, uint32_t *oh);
+
+static unsigned int sweet_fb_shot_scale = 3;
+SYSCTL_UINT(_kern, OID_AUTO, sweet_fb_shot_scale, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_shot_scale, 0,
+    "screenshot downscale for kern.sweet_fb_shot, 2..8");
+
+#define SWEET_FB_SHOT_MAXW 1280
+#define SWEET_FB_SHOT_MAXH 2560
+
+static int
+sweet_fb_shot_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t scale = sweet_fb_shot_scale, w = 0, h = 0;
+	if (scale < 2 || scale > 8) {
+		scale = 3;
+	}
+	size_t cap = 16 + (size_t)(SWEET_FB_SHOT_MAXW / scale) * (SWEET_FB_SHOT_MAXH / scale) * 4;
+
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, cap);
+	}
+	if (req->newptr != USER_ADDR_NULL || !kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	uint8_t *buf = kalloc_data(cap, Z_WAITOK);
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	int err = sweet_fb_shot_copy(buf + 16, cap - 16, scale, &w, &h);
+	if (err == 0) {
+		uint32_t hdr[4] = { 0x544f4853u, w, h, w * 4 };
+		memcpy(buf, hdr, sizeof(hdr));
+		err = SYSCTL_OUT(req, buf, 16 + (size_t)w * h * 4);
+	}
+	kfree_data(buf, cap);
+	return err;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_shot,
+    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sweet_fb_shot_sysctl, "S",
+    "screenshot of the scanned frame: 16-byte header + BGRA");
 
 #endif

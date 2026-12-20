@@ -131,6 +131,9 @@ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
 
 class IOMobileFramebufferUserClient;
 
+class AppleCLCD;
+static AppleCLCD *sweet_fb_shot_fb;     /* the framebuffer kern.sweet_fb_shot reads (patch 0348) */
+
 class AppleCLCD : public IOMobileFramebuffer {
 	OSDeclareDefaultStructors(AppleCLCD);
 
@@ -458,6 +461,7 @@ AppleCLCD::start(IOService *provider)
 	setProperty("external", false);
 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
 	registerService();
+	__atomic_store_n(&sweet_fb_shot_fb, this, __ATOMIC_RELEASE);    /* kern.sweet_fb_shot (patch 0348) */
 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
 	return true;
@@ -1312,4 +1316,45 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	}
 	return ret;
 }
+/*
+ * Screenshot of what the panel scans now (patch 0348), for testing over ssh. The sysctl kern.sweet_fb_shot
+ * (bsd/dev/lavender_gpu.c) asks for a copy keeping every scale-th pixel in both directions: BGRA rows of
+ * *ow * 4 bytes. Source, as fadeStep() picks it: the page-flip buffer the MDP scans, else the last directly
+ * scanned frame, else the console shadow, else the panel memory. Reads race the next frame: a screenshot may
+ * mix two frames, nothing worse.
+ */
+extern "C" int sweet_fb_shot_copy(uint8_t *dst, size_t cap, uint32_t scale, uint32_t *ow, uint32_t *oh);
+
+int
+sweet_fb_shot_copy(uint8_t *dst, size_t cap, uint32_t scale, uint32_t *ow, uint32_t *oh)
+{
+	AppleCLCD *fb = __atomic_load_n(&sweet_fb_shot_fb, __ATOMIC_ACQUIRE);
+	if (fb == NULL || scale == 0 || fb->fPixels == 0) {
+		return ENODEV;
+	}
+	IOLockLock(fb->fLock);
+	bool front = fb->fFlip[0] != NULL && fb->fScanPhys == fb->fFlipPhys[fb->fFlipIdx];
+	const uint8_t *src = front ? (const uint8_t *)fb->fFlip[fb->fFlipIdx]->getBytesNoCopy() :
+	    fb->fLastVA ? fb->fLastVA :
+	    (fb->fConsShown && fb->fCons != NULL) ? (const uint8_t *)fb->fCons->getBytesNoCopy() :
+	    (const uint8_t *)fb->fPixels;
+	uint32_t stride = (!front && fb->fLastVA) ? fb->fLastStride : fb->fRowBytes;
+	uint32_t w = fb->fWidth, h = fb->fHeight;
+	IOLockUnlock(fb->fLock);
+	uint32_t cw = w / scale, ch = h / scale;
+	if (src == NULL || cw == 0 || ch == 0 || (size_t)cw * ch * 4 > cap) {
+		return ENOSPC;
+	}
+	for (uint32_t y = 0; y < ch; y++) {
+		const uint32_t *in = (const uint32_t *)(src + (uint64_t)(y * scale) * stride);
+		uint32_t *out = (uint32_t *)(dst + (size_t)y * cw * 4);
+		for (uint32_t x = 0; x < cw; x++) {
+			out[x] = in[x * scale];
+		}
+	}
+	*ow = cw;
+	*oh = ch;
+	return 0;
+}
+
 #endif /* SWEET */
