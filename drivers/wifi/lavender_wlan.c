@@ -3488,21 +3488,24 @@ wlan_rails_on(void)
 	 * requests are dropped harmlessly.
 	 */
 	/*
-	 * 0780: does the RPM reply kill us through the AP GIC? Its send_irq
-	 * raises SPI 168 (GIC ID 200), which is Group0 and cannot be moved
-	 * to Group1NS from EL1 (0767: IGROUPR6 readback stays 0x8). Raise
-	 * the same SPI pending from software (GICD_ISPENDR6 bit 8) with no
-	 * RPM traffic at all and see whether the board dies. If the bit
-	 * latches and the board lives, the interrupt path is harmless and
-	 * the RPM reply kills another way.
+	 * 0781: 0780 proved a forced SPI 168 pending is harmless (0x100
+	 * latched, board lived, rmtfs/QRTR kept running). Now separate the
+	 * RPM reply from the vote effect: send a request that makes the RPM
+	 * reply but only touches the SLEEP set (unused while the AP is
+	 * awake). If the board lives, replies are fine and the earlier
+	 * deaths were the active vote effect; if it dies, the reply kills.
 	 */
-	*(volatile uint32_t *)(gicd + GICD_ISPENDR6) = RPM_GIC_BIT;
-	wlan_mb();
-	printf("SWEET RPM: force pend -> %x\n",
-	    *(volatile uint32_t *)(gicd + GICD_ISPENDR6));
-	wlan_wait(3000);
-	printf("SWEET RPM: alive after pend %x\n",
-	    *(volatile uint32_t *)(gicd + GICD_ISPENDR6));
+	printf("SWEET RPM: sleep only clka4\n");
+	{
+		uint32_t kc[1] = { RPM_KEY_PCCB };
+		uint32_t vc[1] = { 1 };
+
+		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_SLEEP,
+		    kc, vc, 1);
+	}
+	wlan_wait(300);
+	printf("SWEET RPM: after sleep vote tx %x %x\n",
+	    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4));
 	printf("SWEET RPM: end\n");
 }
 
