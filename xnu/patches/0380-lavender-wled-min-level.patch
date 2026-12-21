@@ -1,0 +1,17 @@
+From: port_ios lavender
+Subject: [PATCH 0380] lavender: WLED level floor 24 of 4095 (about 3 nits)
+
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -307,8 +307,9 @@
+ 	if (level > 4095u) {
+ 		level = 4095u;
+ 	}
+-	if (level != 0 && level < 4u) {
+-		level = 4u;
++	/* 0380: floor of the slider/dim: level 4 of 4095 (0.5 nit) is a black screen; 24 is about 3 nits, still readable */
++	if (level != 0 && level < 24u) {
++		level = 24u;
+ 	}
+ 	for (uint16_t n = 0; n < 2; ++n) {
+ 		ok = keys_write(sink, (uint16_t)(0x57u + 0x10u * n), (uint8_t)(level & 0xffu)) && ok;
