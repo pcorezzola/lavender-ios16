@@ -75,6 +75,7 @@ static void sweet_bl_log(const char *who, OSDictionary *d);
 extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" int sweet_wled_set_level(uint32_t level);                    /* bsd/dev/sweet_keys.c (0376) */
+extern "C" int sweet_wled_poke(uint32_t reg, uint32_t val);               /* bsd/dev/sweet_keys.c (0378) */
 
 #if defined(SWEET)
 #include <IOKit/IOService.h>
@@ -226,6 +227,24 @@ sweet_bl_sweep(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		IOLog("SWEET WLED: sweep level %u rc %d\n", steps[i], rc);
 		IOSleep(7000);
 	}
+	/* 0378: read back what a level write leaves (300 = 0x12c), then two stronger tests: both strings at 5 mA, both strings off */
+	(void)sweet_wled_set_level(300);
+	(void)sweet_wled_poke(0x57, 0x100);
+	(void)sweet_wled_poke(0x58, 0x100);
+	(void)sweet_wled_poke(0x67, 0x100);
+	(void)sweet_wled_poke(0x68, 0x100);
+	IOSleep(4000);
+	(void)sweet_wled_set_level(4095);
+	(void)sweet_wled_poke(0x52, 0x02);
+	(void)sweet_wled_poke(0x62, 0x02);
+	IOSleep(7000);
+	(void)sweet_wled_poke(0x52, 0x0a);
+	(void)sweet_wled_poke(0x62, 0x0a);
+	IOSleep(4000);
+	(void)sweet_wled_poke(0x46, 0x00);
+	IOSleep(7000);
+	(void)sweet_wled_poke(0x46, 0x30);
+	(void)sweet_wled_set_level(2047);
 }
 
 /*

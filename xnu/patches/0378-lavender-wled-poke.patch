@@ -1,0 +1,73 @@
+From: port_ios lavender
+Subject: [PATCH 0378] lavender: WLED sweep also reads the level registers back and tries fs-curr / curr-sink (why the panel did not dim)
+
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -322,6 +322,33 @@
+ 	}
+ 	return ok ? 0 : -1;
+ }
++
++/*
++ * 0378: one raw byte of the WLED sink page (offset reg), through the same verified owner channel. val 0..255 writes it, 0x100 only reads.
++ * Logs the value before, the write and the value after. Used by the lavblsweep test; no iOS path calls it.
++ */
++int
++sweet_wled_poke(uint32_t reg, uint32_t val)
++{
++	uint16_t apid = keys_find_apid(WLED_SINK_PPID, KEYS_MAX_APIDS);
++	vm_offset_t own = apid == KEYS_NO_APID ? 0 : ml_io_map(KEYS_CHNLS_PA + KEYS_OBS_STRIDE * apid, 0x1000);
++	vm_offset_t obs = keys_map_chan(apid);
++	uint8_t before = 0, after = 0;
++	bool rok, wok = true;
++
++	if (own == 0 || obs == 0) {
++		return -1;
++	}
++	rok = keys_read(obs, (uint16_t)reg, &before);
++	if (val <= 0xffu) {
++		wok = keys_write(own, (uint16_t)reg, (uint8_t)val);
++	}
++	delay(2000);
++	rok = keys_read(obs, (uint16_t)reg, &after) && rok;
++	printf("SWEET WLED: poke sink+%02x: %02x -> %s %02x (%s) -> read %02x%s\n", reg, before, val <= 0xffu ? "write" : "no write", val & 0xffu,
++	    wok ? "ok" : "FAILED", after, rok ? "" : " (read failed)");
++	return wok ? (int)after : -1;
++}
+ #endif
+ 
+ static void
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -75,6 +75,7 @@
+ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" int sweet_wled_set_level(uint32_t level);                    /* bsd/dev/sweet_keys.c (0376) */
++extern "C" int sweet_wled_poke(uint32_t reg, uint32_t val);               /* bsd/dev/sweet_keys.c (0378) */
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -227,5 +228,23 @@
+ 		IOSleep(7000);
+ 	}
++	/* 0378: read back what a level write leaves (300 = 0x12c), then two stronger tests: both strings at 5 mA, both strings off */
++	(void)sweet_wled_set_level(300);
++	(void)sweet_wled_poke(0x57, 0x100);
++	(void)sweet_wled_poke(0x58, 0x100);
++	(void)sweet_wled_poke(0x67, 0x100);
++	(void)sweet_wled_poke(0x68, 0x100);
++	IOSleep(4000);
++	(void)sweet_wled_set_level(4095);
++	(void)sweet_wled_poke(0x52, 0x02);
++	(void)sweet_wled_poke(0x62, 0x02);
++	IOSleep(7000);
++	(void)sweet_wled_poke(0x52, 0x0a);
++	(void)sweet_wled_poke(0x62, 0x0a);
++	IOSleep(4000);
++	(void)sweet_wled_poke(0x46, 0x00);
++	IOSleep(7000);
++	(void)sweet_wled_poke(0x46, 0x30);
++	(void)sweet_wled_set_level(2047);
+ }
+ 
+ /*
