@@ -54,7 +54,7 @@ Under the Apple logo and progress bar, the userland **Skylight** window server r
 | Wi-Fi / internet | **Missing** | No Wi-Fi driver or firmware for the WCN3990 radio, so no internet; the only network is USB |
 | Bluetooth | **Missing** | No Bluetooth transport; `bluetoothd` respawns in a loop without hardware |
 | Audio | **Data path verified, no sound** | ADSP/GLINK/APR, AFE, ADM, ASM and the 16 KiB tone work (12 × `WRITE_DONE`); the missing link is the LPASS digital codec/SoundWire master that feeds the PM660L's SWR DAC port. AP reads of `0x152c0000`/`0x152c1000` stall once the DSP audio is up. See [Audio](#audio). |
-| Brightness | **Missing** | No backlight control: the brightness slider does nothing |
+| Brightness | **Works** | The iOS brightness slider (Settings > Display & Brightness, Control Center, auto-dim) drives the real panel through the PM660L WLED over SPMI. Boot-arg `sweetbl=1`, patches `0376`-`0380`; details in `docs/BRIGHTNESS.md` |
 | Wallpaper gallery previews | **Partial** | The gallery opens and the wallpaper itself shows, but the previews are blank white (a real iPhone shows the picture, `docs/images/wallpaper-editor.jpg`); Astronomy (Metal) aborts on launch. See Wallpapers |
 | Battery / charging UI | **Partial** | Static battery fallback (`100%`, 4200 mV); no gauge driver |
 | Home screen widgets | **Partial** | The slots now draw: Weather shows a loading placeholder and Calendar a blank white tile. The Calendar widget extension spends minutes of CPU in SwiftUI layout on the slow cores and hands over no content yet |

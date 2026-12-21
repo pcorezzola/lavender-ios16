@@ -73,6 +73,10 @@ All dates are 2026-11-19 unless noted. This is the lavender-specific delta on to
 - **Skylight self-tests pass at boot.** While the Apple logo and progress bar are on screen, the userland Skylight window server runs its software blit self-tests (`sk_copy64_8` … `sk_copy64_64x`, `sk_copy32_*`, `sk_zero_16` … `sk_zero_128`, `memcmp`) and every one prints `PASSED`, ending at `sys_memregion: calling kmInit` (`docs/images/boot-self-tests.jpg`). This is the CPU path that draws the UI.
 - **Colour and clock caveats.** The status bar still renders as a red/orange band and the home-screen clock reads `mié 4 feb 05:28`, not the real date: the screen-colour and RTC items remain open.
 
+## Brightness slider (2026-12-20)
+
+- **The iOS brightness slider drives the real panel.** `AppleARMBacklight` with `IODisplayParameters` (patch `0379`) makes CoreBrightness send levels, and the kernel writes them to the PM660L WLED over SPMI (`0376`, floor `0380`). Enable with `sweetbl=1`; see `docs/BRIGHTNESS.md`.
+
 ## Rejected variants
 
 - `0192b` with a 1 s `CMD6_BUSY_TIMEOUT_NS` wait: CI run `44636855966`, kernel `2a6b542159cf5f314d907edddc7f7af96311e89c6cfcd11a24af7dcb56130d8b`. It stopped at `cc_fips_test`, earlier than the 30 s version. The 30 s timeout is the working one.
