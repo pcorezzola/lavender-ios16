@@ -706,6 +706,7 @@ get32(const uint8_t *p, uint32_t off)
 
 static uint32_t sweet_fb_swaps_logged;
 static uint64_t sweet_fb_swap_count;
+static uint64_t sweet_fb_scan_count, sweet_fb_flip_count, sweet_fb_meter_count;     /* 0382: which way frames reach the panel */
 /*
  * 0213: the old log printed only the first 16 presented frames, so "no more
  * SWEET FB: swap lines" looked like a frozen UI when it only meant "the cap
@@ -766,6 +767,9 @@ AppleCLCD::swap(const uint8_t *rec)
 		sweet_fb_swap_last_mask = mask;
 		memcpy(sweet_fb_swap_last_ids, ids, sizeof(ids));
 	}
+	if ((n % 64) == 0) {
+		IOLog("SWEET FB: path: swaps %llu scans %llu flips %llu meter draws %llu\n", n, sweet_fb_scan_count, sweet_fb_flip_count, sweet_fb_meter_count);
+	}
 	if (n <= sweet_fb_swap_log_budget || (n % 256) == 0) {
 		IOLog("SWEET FB: swap %llu\n", n);
 	}
@@ -774,6 +778,7 @@ AppleCLCD::swap(const uint8_t *rec)
 void
 AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
 {
+	sweet_fb_scan_count++;
 	fVig0[0x14 / 4] = (uint32_t)pa;
 	fVig0[0x24 / 4] = stride;
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -1144,6 +1149,7 @@ sweet_fps_draw(uint8_t *buf, uint32_t stride, uint32_t width, uint32_t height)
 		return;
 	}
 	sweet_fps_flips++;
+	sweet_fb_meter_count++;
 	if (sweet_fps_t0 == 0) {
 		sweet_fps_t0 = now;
 		sweet_fps_swaps0 = sweet_fb_swap_count;
@@ -1179,6 +1185,7 @@ void
 AppleCLCD::flipBack(void)
 {
 	uint32_t idx = fFlipIdx ^ 1;
+	sweet_fb_flip_count++;
 	sweet_fps_draw((uint8_t *)fFlip[idx]->getBytesNoCopy(), fRowBytes, fWidth, fHeight);
 	sweet_dcache_clean((vm_offset_t)(uintptr_t)fFlip[idx]->getBytesNoCopy(), (unsigned)fFlip[idx]->getLength());
 	scanFrom(fFlipPhys[idx], fRowBytes);
