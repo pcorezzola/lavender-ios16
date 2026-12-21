@@ -1,0 +1,111 @@
+From: port_ios lavender
+Subject: [PATCH 0379] lavender: AppleARMBacklight publishes IODisplayParameters (brightness, BrightnessMilliNits, BrightnessMicroAmps) and accepts those keys
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -76,6 +76,8 @@
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" int sweet_wled_set_level(uint32_t level);                    /* bsd/dev/sweet_keys.c (0376) */
+ extern "C" int sweet_wled_poke(uint32_t reg, uint32_t val);               /* bsd/dev/sweet_keys.c (0378) */
++static void sweet_bl_param(OSDictionary *dp, const char *name, uint32_t mn, uint32_t mx, uint32_t val);   /* 0379 */
++static OSNumber *sweet_bl_alt_nits(OSDictionary *d);                                                     /* 0379 */
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -451,6 +453,20 @@
+ 				wbl->setProperty("backlight-control", true);
+ 				wbl->setProperty("brightness-nits", (unsigned long long)250, 32);
+ 				wbl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
++				/*
++				 * 0379: IODisplayParameters, the ranges BCAppleBacklightBrtControl (CoreBrightness) reads when it builds the display
++				 * module: brightness (user scale, here 0..4095 = the WLED), BrightnessMilliNits and BrightnessMicroAmps. It asserts
++				 * _maxUser >= _minUser and _maxNits >= _minNits, so without them the module does not start and the slider is dead.
++				 */
++				OSDictionary *dparm = OSDictionary::withCapacity(3);
++
++				if (dparm != NULL) {
++					sweet_bl_param(dparm, "brightness", 0, 4095, 2047);
++					sweet_bl_param(dparm, "BrightnessMilliNits", 1000, SWEET_FB_MAX_NITS * 1000, 250000);
++					sweet_bl_param(dparm, "BrightnessMicroAmps", 100, 25000, 12500);
++					wbl->setProperty("IODisplayParameters", dparm);
++				}
++				OSSafeReleaseNULL(dparm);
+ 				if (wbl->attach(this)) {
+ 					wbl->registerService();
+ 					IOLog("SWEET FB: AppleARMBacklight published (WLED)\n");
+@@ -954,12 +970,67 @@
+ 	OSSafeReleaseNULL(it);
+ }
+ 
++/* 0379: one IODisplayParameters entry {min, max, value} */
++static void
++sweet_bl_param(OSDictionary *dp, const char *name, uint32_t mn, uint32_t mx, uint32_t val)
++{
++	OSDictionary *e = OSDictionary::withCapacity(3);
++	OSNumber *a = OSNumber::withNumber((unsigned long long)mn, 32);
++	OSNumber *b = OSNumber::withNumber((unsigned long long)mx, 32);
++	OSNumber *c = OSNumber::withNumber((unsigned long long)val, 32);
++
++	if (e != NULL && a != NULL && b != NULL && c != NULL) {
++		e->setObject("min", a);
++		e->setObject("max", b);
++		e->setObject("value", c);
++		dp->setObject(name, e);
++	}
++	OSSafeReleaseNULL(a);
++	OSSafeReleaseNULL(b);
++	OSSafeReleaseNULL(c);
++	OSSafeReleaseNULL(e);
++}
++
++/*
++ * 0379: the other ways iOS may ask for a level, as plain nits (a retained OSNumber, or NULL): BrightnessMilliNits (milli-nits) or
++ * brightness (0..4095, linear), either at the top level or inside IODisplayParameters, as a number or as {value}.
++ */
++static OSNumber *
++sweet_bl_alt_nits(OSDictionary *d)
++{
++	OSDictionary *dp = OSDynamicCast(OSDictionary, d->getObject("IODisplayParameters"));
++	static const char *const keys[2] = { "BrightnessMilliNits", "brightness" };
++
++	for (int k = 0; k < 2; k++) {
++		for (int s = 0; s < 2; s++) {
++			OSDictionary *src = s == 0 ? d : dp;
++			OSObject *o = src != NULL ? src->getObject(keys[k]) : NULL;
++			OSDictionary *od = OSDynamicCast(OSDictionary, o);
++			OSNumber *n = od != NULL ? OSDynamicCast(OSNumber, od->getObject("value")) : OSDynamicCast(OSNumber, o);
++
++			if (n != NULL) {
++				uint64_t v = n->unsigned64BitValue();
++				uint64_t nits = k == 0 ? v / 1000 : (v > 4095 ? 4095 : v) * SWEET_FB_MAX_NITS / 4095;
++
++				return OSNumber::withNumber(nits, 64);
++			}
++		}
++	}
++	return NULL;
++}
++
+ IOReturn
+ AppleARMBacklight::setProperties(OSObject *properties)
+ {
+ 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+ 	sweet_bl_log("backlight", d);
+ 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("brightness-nits")) : NULL;
++	OSNumber *alt = NULL;
++
++	if (n == NULL && d != NULL) {
++		alt = sweet_bl_alt_nits(d);
++		n = alt;
++	}
+ 	if (n != NULL && fFB != NULL) {
+ 		OSDictionary *m = OSDictionary::withCapacity(1);
+ 		/* same 16.16 nits scale as IOMFBBrightnessLevel */
+@@ -974,6 +1045,7 @@
+ 		m->release();
+ 		setProperty("brightness-nits", n);
+ 	}
++	OSSafeReleaseNULL(alt);
+ 	return kIOReturnSuccess;
+ }
+ 
