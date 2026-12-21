@@ -1,0 +1,106 @@
+From: port_ios lavender
+Subject: [PATCH 0381] lavender: lavfps=1 draws an fps meter (frames shown, swaps asked, 60 s history) into the flipped frame
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1086,10 +1086,100 @@
+ }
+ 
+ /* Clean the back buffer and point the MDP at it (latched at its vsync). */
++/*
++ * 0381 (boot-arg lavfps=1): fps meter drawn into every frame that is flipped to the panel, bottom-left. Top row: frames shown per
++ * second (white) and swaps backboardd asked for per second (green); below, one bar per second for the last 60 s (2 px per fps,
++ * the grey line is 30 fps, the cap of sweetfb_hz=30). The number is only refreshed when a frame is flipped, so it freezes while the
++ * screen is idle. Costs nothing without the boot-arg.
++ */
++static const uint8_t sweet_fps_font[10][5] = {
++	{ 7, 5, 5, 5, 7 }, { 2, 6, 2, 2, 7 }, { 7, 1, 7, 4, 7 }, { 7, 1, 7, 1, 7 }, { 5, 5, 7, 1, 1 },
++	{ 7, 4, 7, 1, 7 }, { 7, 4, 7, 5, 7 }, { 7, 1, 1, 1, 1 }, { 7, 5, 7, 5, 7 }, { 7, 5, 7, 1, 7 },
++};
++static int sweet_fps_on = -1;
++static uint64_t sweet_fps_t0, sweet_fps_flips, sweet_fps_swaps0;
++static uint32_t sweet_fps_shown, sweet_fps_asked;
++static uint8_t sweet_fps_hist[60];
++
++static void
++sweet_fps_rect(uint8_t *buf, uint32_t stride, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color)
++{
++	for (uint32_t j = 0; j < h; j++) {
++		uint32_t *row = (uint32_t *)(buf + (uint64_t)(y + j) * stride) + x;
++
++		for (uint32_t i = 0; i < w; i++) {
++			row[i] = color;
++		}
++	}
++}
++
++static void
++sweet_fps_num(uint8_t *buf, uint32_t stride, uint32_t x, uint32_t y, uint32_t val, uint32_t color)
++{
++	char d[3] = { (char)(val / 100 % 10), (char)(val / 10 % 10), (char)(val % 10) };
++	unsigned first = val >= 100 ? 0 : (val >= 10 ? 1 : 2);
++
++	for (unsigned k = first; k < 3; k++) {
++		for (uint32_t r = 0; r < 5; r++) {
++			for (uint32_t c = 0; c < 3; c++) {
++				if (sweet_fps_font[(int)d[k]][r] & (4u >> c)) {
++					sweet_fps_rect(buf, stride, x + (k - first) * 16 + c * 4, y + r * 4, 4, 4, color);
++				}
++			}
++		}
++	}
++}
++
++static void
++sweet_fps_draw(uint8_t *buf, uint32_t stride, uint32_t width, uint32_t height)
++{
++	uint64_t now = mach_absolute_time(), ns;
++	const uint32_t bw = 136, bh = 100;
++
++	if (sweet_fps_on < 0) {
++		sweet_fps_on = 0;
++		(void)PE_parse_boot_argn("lavfps", &sweet_fps_on, sizeof(sweet_fps_on));
++	}
++	if (sweet_fps_on == 0 || height < bh + 16 || width < bw + 16) {
++		return;
++	}
++	sweet_fps_flips++;
++	if (sweet_fps_t0 == 0) {
++		sweet_fps_t0 = now;
++		sweet_fps_swaps0 = sweet_fb_swap_count;
++	}
++	absolutetime_to_nanoseconds(now - sweet_fps_t0, &ns);
++	if (ns >= 1000000000ull) {
++		uint64_t swaps = sweet_fb_swap_count;
++
++		sweet_fps_shown = (uint32_t)((sweet_fps_flips * 1000000000ull + ns / 2) / ns);
++		sweet_fps_asked = (uint32_t)(((swaps - sweet_fps_swaps0) * 1000000000ull + ns / 2) / ns);
++		memmove(sweet_fps_hist, sweet_fps_hist + 1, sizeof(sweet_fps_hist) - 1);
++		sweet_fps_hist[sizeof(sweet_fps_hist) - 1] = (uint8_t)(sweet_fps_shown > 32 ? 32 : sweet_fps_shown);
++		sweet_fps_t0 = now;
++		sweet_fps_flips = 0;
++		sweet_fps_swaps0 = swaps;
++	}
++	uint32_t x0 = 16, y0 = height - bh - 16;
++
++	sweet_fps_rect(buf, stride, x0, y0, bw, bh, 0xff000000);
++	sweet_fps_num(buf, stride, x0 + 6, y0 + 6, sweet_fps_shown, 0xffffffff);
++	sweet_fps_num(buf, stride, x0 + 74, y0 + 6, sweet_fps_asked, 0xff00ff00);
++	sweet_fps_rect(buf, stride, x0 + 8, y0 + 34 + 64 - 60, 120, 1, 0xff606060);
++	for (uint32_t i = 0; i < sizeof(sweet_fps_hist); i++) {
++		uint32_t h = (uint32_t)sweet_fps_hist[i] * 2;
++
++		if (h != 0) {
++			sweet_fps_rect(buf, stride, x0 + 8 + i * 2, y0 + 34 + 64 - h, 2, h, 0xff00ff00);
++		}
++	}
++}
++
+ void
+ AppleCLCD::flipBack(void)
+ {
+ 	uint32_t idx = fFlipIdx ^ 1;
++	sweet_fps_draw((uint8_t *)fFlip[idx]->getBytesNoCopy(), fRowBytes, fWidth, fHeight);
+ 	sweet_dcache_clean((vm_offset_t)(uintptr_t)fFlip[idx]->getBytesNoCopy(), (unsigned)fFlip[idx]->getLength());
+ 	scanFrom(fFlipPhys[idx], fRowBytes);
+ 	fFlipIdx = idx;
