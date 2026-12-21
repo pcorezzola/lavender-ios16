@@ -16,6 +16,12 @@ KERNEL="${1:?path to kernel.development.lavender}"
 BOARD="${BOARD:-lavender}"
 ROOTDEV="${ROOTDEV:-emmcroot0}"
 
+# PROFILE=name loads tools/profiles/name.env (a complete, documented command line, e.g. lavender-full).
+if [ -n "${PROFILE:-}" ]; then
+	[ -f "$BASE/tools/profiles/$PROFILE.env" ] || { echo "no such profile: $PROFILE" >&2; exit 1; }
+	. "$BASE/tools/profiles/$PROFILE.env"
+fi
+
 # The lock-screen boot command line. Adjust only one variable at a time.
 EXTRA_CMDLINE="${EXTRA_CMDLINE:-sweetlog=1 emmcrw=1 rootrw=1 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 wdt=-1 wdt_test=no_user_checkin sweetfb_noconsole=1 sweetfb_stayon=1 sweetfb_hz=30 cpus=4}"
 KPRINTF_SPAM="${KPRINTF_SPAM-}"
