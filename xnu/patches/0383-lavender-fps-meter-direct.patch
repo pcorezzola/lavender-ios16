@@ -1,0 +1,16 @@
+From: port_ios lavender
+Subject: [PATCH 0383] lavender: fps meter also on the direct-to-panel path (no MDP flip on lavender)
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1402,6 +1402,10 @@
+ 	}
+ 	if (fFlip[0] != NULL) {
+ 		flipBack();
++	} else {
++		/* 0383: lavender has no MDP flip (fVig0 is NULL): the layers were copied straight into the scanned memory, draw the meter there */
++		sweet_fb_flip_count++;
++		sweet_fps_draw((uint8_t *)fPixels, fRowBytes, fWidth, fHeight);
+ 	}
+ }
+ 

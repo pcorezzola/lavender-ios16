@@ -1402,6 +1402,10 @@ AppleCLCD::present(const uint8_t *rec)
 	}
 	if (fFlip[0] != NULL) {
 		flipBack();
+	} else {
+		/* 0383: lavender has no MDP flip (fVig0 is NULL): the layers were copied straight into the scanned memory, draw the meter there */
+		sweet_fb_flip_count++;
+		sweet_fps_draw((uint8_t *)fPixels, fRowBytes, fWidth, fHeight);
 	}
 }
 
