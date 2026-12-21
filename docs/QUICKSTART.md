@@ -7,7 +7,8 @@ Everything below is on `main`; nothing else is needed from other branches.
 ## 1. Kernel (GitHub Actions)
 
 1. Fork this repository and run the **xnu** workflow (`Actions > xnu > Run workflow`, `build_mode=normal`, `panel_console=hidden`).
-2. Download the artifact `xnu-kernel` -> `kernel.development.lavender`. (Or take it from the latest GitHub release.)
+2. Download the artifact `xnu-kernel` -> `kernel.development.lavender`. The kernel is not published as a release on purpose: it links Apple KDK libraries
+   (`docs/LEGAL.md`), so each fork builds its own.
 
 ## 2. Boot shim with the full profile
 
@@ -21,8 +22,8 @@ Flash/boot as in `docs/BOOT.md` (`fastboot boot`).
 
 ## 3. Metal plug-in (GPU in backboardd)
 
-1. In [lavender-metal](https://github.com/pcorezzola/lavender-metal) run the **plugin** workflow, or take the release asset
-   `LavenderMetal.bundle.tgz` (plus `lavbl`, `lavmetal_switch`).
+1. In [lavender-metal](https://github.com/pcorezzola/lavender-metal) run the **plugin** workflow, or take the assets of the latest
+   [lavender-metal release](https://github.com/pcorezzola/lavender-metal/releases): `LavenderMetal.bundle.tgz`, `lavbl`, `lavmetal_switch`.
 2. Install on the phone (dropbear has no sftp):
    ```bash
    ssh root@192.168.7.2 'cat > /var/root/lm.tgz' < LavenderMetal.bundle.tgz
