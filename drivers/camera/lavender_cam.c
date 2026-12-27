@@ -24,7 +24,9 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2b (1021): VFE48 at 0xca10000 + VBIF 0xca40000, testgen
+ *   lvcam=6         F2b (1022): VFE48 0xca10000, line-based WM0 (frame_based=0,
+ *                   WR_IMAGE_SIZE 0x1002f, WR_BUFFER_CFG 0x400bf), reload_wm
+ *                   0x80 = 1, testgen
  *                   CAMIF enable and testgen GO (0xC58); WM0 frame-based
  *                   a contiguous kernel buffer, poll the WM0 frame-done IRQ
  *                   and report the first words of the frame.
@@ -1706,12 +1708,9 @@ cam_f2b(void)
 	cam_wr(vfe, 0xA0u + 0x08u, (uint32_t)(pa + CAM_VFE_TC_SIZE));
 	cam_wr(vfe, 0xA0u + 0x0Cu, (uint32_t)pa);
 	cam_wr(vfe, 0xA0u + 0x10u, (uint32_t)(pa + CAM_VFE_TC_SIZE));
-	cam_wr(vfe, 0xA0u + 0x14u, 0x2u);
-	cam_wr(vfe, 0xA0u + 0x1Cu,
-	    ((((CAM_VFE_TC_PIXELS + 3u) / 4u) - 1u) << 16) |
-	    (CAM_VFE_TC_LINES - 1u));
-	cam_wr(vfe, 0xA0u + 0x20u, 3u | ((CAM_VFE_TC_LINES - 1u) << 2) |
-	    (((CAM_VFE_TC_PIXELS + 1u) / 2u) << 16));
+	cam_wr(vfe, 0xA0u + 0x14u, 0x0u);
+	cam_wr(vfe, 0xA0u + 0x1Cu, 0x0001002Fu);
+	cam_wr(vfe, 0xA0u + 0x20u, 0x000400BFu);
 	cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
 	cam_wr(vfe, 0x90u, 0x1u);
 	printf("SWEET CAM: F2b: bus_err %08x, 0x88 %08x xbar %08x\n",
@@ -1720,6 +1719,8 @@ cam_f2b(void)
 	v = cam_rd(vfe, 0xCECu);
 	cam_wr(vfe, 0xCECu, v | 0x2u);
 	cam_wr(vfe, 0x4ACu, 0x1u);
+	/* 1022: reload_wm for WM0 (mask 1) before the CAMIF starts. */
+	cam_wr(vfe, 0x80u, 0x1u);
 	/* 1020: stock update_camif_state(ENABLE_CAMIF): enable the CAMIF
 	 * IRQs (0x1F/0x91), 0x47C vfe_en bit6, CAMIF start 0x478 = 4 then 1,
 	 * testgen GO 0xC58 = 1, WM0 CGC override and one more reg update. */
