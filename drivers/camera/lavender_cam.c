@@ -24,11 +24,11 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2b (1032): back to the 1030 PIX config that reached
- *                   WM0 frame-done (irq0 0x11f), keeping the clock/VBIF/
- *                   CAMIF/bus-error diagnostics (1031 composite/burst 1
- *                   changes stopped the frame); stage 1 identity context
- *                   bank for the VFE stream IDs 0xc00..0xc03,
+ *   lvcam=6         F2b (1033): 1032 showed bus_err 0xC94 bit0 (WM0 bus
+ *                   error) with no SMMU fault; map SID 0 (SMR0) to the
+ *                   identity context bank too, read/enable GCC
+ *                   mmss_sys_noc_axi/cfg branches (0x9000/0x9004), and
+ *                   dump CB0/CB1 fault regs after the frame;
  *                   cache clean/invalidate around the VFE DMA
  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
  *                   module config (demux/scale/crop/clamp)
@@ -206,6 +206,11 @@ extern void flush_dcache64(addr64_t addr, unsigned length, int phys);
 #define CAM_SMMU_SGFSYNR2       0x00058u
 #define CAM_SMMU_SMR(n)         (0x00800u + 4u * (n))
 #define CAM_SMMU_S2CR(n)        (0x00c00u + 4u * (n))
+#define CAM_SMMU_CB_FAR         0x060u
+#define CAM_SMMU_CB_FSYNR0      0x068u
+#define CAM_SMMU_CBFRSYNRA(n)   (0x01400u + 4u * (n))
+#define CAM_GCC_PA              0x00100000u
+#define CAM_GCC_SIZE            0x00010000u
 #define CAM_SMMU_CBAR(n)        (0x01000u + 4u * (n))
 #define CAM_SMMU_CBA2R(n)       (0x01800u + 4u * (n))
 #define CAM_SMMU_CB_BASE        0x20000u
@@ -658,7 +663,7 @@ static uint32_t cam_smmu_cb;
 static void
 cam_smmu_vfe_translate(void)
 {
-	static const uint32_t sids[] = { 0xc00u, 0xc01u, 0xc02u, 0xc03u };
+	static const uint32_t sids[] = { 0x000u, 0xc00u, 0xc01u, 0xc02u, 0xc03u };
 	uint32_t idr0, idr1, nsmr, ncb, gfsr, g0, g1, g2, smr;
 	uint32_t mask, id, sctl[24];
 	vm_offset_t ptva = 0, cb;
@@ -685,6 +690,16 @@ cam_smmu_vfe_translate(void)
 	if (gfsr != 0) {
 		cam_wr(smmu_mmss, CAM_SMMU_SGFSR, gfsr);
 	}
+	/* 1033: list the stream-mapping entries the bootloader left. */
+	printf("SWEET CAM: smmu: valid smrs:");
+	for (n = 0; n < nsmr; n++) {
+		smr = cam_rd(smmu_mmss, CAM_SMMU_SMR(n));
+		if (smr & 0x80000000u) {
+			printf(" %u:%08x/%08x", n, smr,
+			    cam_rd(smmu_mmss, CAM_SMMU_S2CR(n)));
+		}
+	}
+	printf("\n");
 	slot = ncb;
 	for (c = 0; c < ncb; c++) {
 		sctl[c] = cam_rd(smmu_mmss, CAM_SMMU_CB_BASE +
@@ -1768,7 +1783,7 @@ static const uint32_t cam_vfe_ds[17] = {
 static void
 cam_f2b(void)
 {
-	vm_offset_t va = 0;
+	vm_offset_t va = 0, gcc = 0;
 	uint64_t pa = 0;
 	ppnum_t pn;
 	uint32_t v, s0 = 0, s1 = 0, pp0 = 0, pp1 = 0;
@@ -1814,6 +1829,27 @@ cam_f2b(void)
 	    cam_rd(mmcc, 0x36a8u), cam_rd(mmcc, 0x3720u),
 	    cam_rd(mmcc, 0x3704u), cam_rd(mmcc, 0x30b4u),
 	    cam_rd(mmcc, 0x30bcu), cam_rd(mmcc, 0x3668u));
+	/* 1033: the MMSS NoC AXI clock gates visible in GCC: 0x9000 is
+	 * gcc_mmss_sys_noc_axi_clk, 0x9004 gcc_mmss_noc_cfg_ahb_clk. */
+	gcc = ml_io_map(CAM_GCC_PA, CAM_GCC_SIZE);
+	if (gcc != 0) {
+		printf("SWEET CAM: F2b: gcc 9000 %08x 9004 %08x\n",
+		    cam_rd(gcc, 0x9000u), cam_rd(gcc, 0x9004u));
+		v = cam_rd(gcc, 0x9000u);
+		if ((v & CAM_CBCR_EN) == 0) {
+			cam_wr(gcc, 0x9000u, v | CAM_CBCR_EN);
+			(void)cam_poll(gcc, 0x9000u, CAM_CBCR_CLK_OFF, 0, 20);
+		}
+		v = cam_rd(gcc, 0x9004u);
+		if ((v & CAM_CBCR_EN) == 0) {
+			cam_wr(gcc, 0x9004u, v | CAM_CBCR_EN);
+			(void)cam_poll(gcc, 0x9004u, CAM_CBCR_CLK_OFF, 0, 20);
+		}
+		printf("SWEET CAM: F2b: gcc after 9000 %08x 9004 %08x\n",
+		    cam_rd(gcc, 0x9000u), cam_rd(gcc, 0x9004u));
+	} else {
+		printf("SWEET CAM: F2b: GCC map failed\n");
+	}
 
 	if (camss == 0) {
 		camss = ml_io_map(CAM_CAMSS_PA, CAM_CAMSS_SIZE);
@@ -2029,6 +2065,14 @@ cam_f2b(void)
 	    cam_rd(vfe, 0x88u), cam_rd(vfe, 0x47Cu), cam_rd(vfe, 0xC58u),
 	    cam_rd(vfe, 0xC5Cu), cam_rd(vfe, 0xC60u), cam_rd(vfe, 0xC70u),
 	    cam_rd(vfe, 0xC78u));
+	/* 1033: fault record of CB0 (SMR0 used to point here) and CB1. */
+	printf("SWEET CAM: F2b: cb0 fsr %08x far %08x fsynr %08x frsynra %08x "
+	    "cb1 frsynra %08x\n",
+	    cam_rd(smmu_mmss + CAM_SMMU_CB_BASE, CAM_SMMU_CB_FSR),
+	    cam_rd(smmu_mmss + CAM_SMMU_CB_BASE, CAM_SMMU_CB_FAR),
+	    cam_rd(smmu_mmss + CAM_SMMU_CB_BASE, CAM_SMMU_CB_FSYNR0),
+	    cam_rd(smmu_mmss, CAM_SMMU_CBFRSYNRA(0)),
+	    cam_rd(smmu_mmss, CAM_SMMU_CBFRSYNRA(cam_smmu_cb)));
 
 	v = cam_rd(vfe, 0xCECu);
 	cam_wr(vfe, 0xCECu, v & ~0x2u);
