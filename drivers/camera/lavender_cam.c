@@ -24,9 +24,10 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2b (1031): testgen burst 1, composite reg-update
- *                   enable + composite mask, exact UB slice, clock/VBIF/
- *                   CAMIF/bus-error diagnostics; stage 1 identity context
+ *   lvcam=6         F2b (1032): back to the 1030 PIX config that reached
+ *                   WM0 frame-done (irq0 0x11f), keeping the clock/VBIF/
+ *                   CAMIF/bus-error diagnostics (1031 composite/burst 1
+ *                   changes stopped the frame); stage 1 identity context
  *                   bank for the VFE stream IDs 0xc00..0xc03,
  *                   cache clean/invalidate around the VFE DMA
  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
@@ -1881,11 +1882,11 @@ cam_f2b(void)
 
 	v = cam_rd(vfe, 0x3Cu);
 	cam_wr(vfe, 0x3Cu, v | (1u << 31));
-	/* 1031: mainline set_camif_cfg sets CORE_CFG bit4
-	 * (COMPOSITE_REG_UPDATE_EN) for a PIX line. */
-	cam_wr(vfe, 0x50u, (1u << 5) | (1u << 4) | (1u << 22) | (0x20u << 8));
-	/* 1031: testgen bursts one frame (was 0); 8 bpp -> bpp_reg 0. */
-	cam_wr(vfe, 0xC5Cu, 0x1u);
+	/* 1032: 1031's CORE_CFG bit4 (COMPOSITE_REG_UPDATE_EN) + composite
+	 * mask stopped the frame (irq0 0x0f, no WM0 done); back to 1030. */
+	cam_wr(vfe, 0x50u, (1u << 5) | (1u << 22) | (0x20u << 8));
+	/* 1032: burst_num_frame 0 (1031's 1 broke the frame); 8 bpp. */
+	cam_wr(vfe, 0xC5Cu, 0x0u);
 	v = ((CAM_VFE_TC_LINES - 1u) << 16) | (CAM_VFE_TC_PIXELS - 1u);
 	cam_wr(vfe, 0xC60u, v);
 	cam_wr(vfe, 0x484u, v);
@@ -1918,8 +1919,7 @@ cam_f2b(void)
 	/* 1026: frame-drop pattern 1 with period 1 (NO_SKIP); 0 dropped all. */
 	cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
 	cam_wr(vfe, 0x90u, 0x1u);
-	/* 1031: mainline enable_irq_pix_line sets COMPOSITE_MASK_0 for WM0. */
-	cam_wr(vfe, 0x74u, 0x1u);
+	/* 1032: the composite mask 0x74 = 1 that 1031 added is removed too. */
 	printf("SWEET CAM: F2b: bus_err %08x, 0x88 %08x xbar %08x\n",
 	    cam_rd(vfe, 0xC94u), cam_rd(vfe, 0x88u),
 	    cam_rd(vfe, 0x90u));
@@ -1928,13 +1928,13 @@ cam_f2b(void)
 	cam_wr(vfe, 0x4ACu, 0x1u);
 	/* 1022: reload_wm for WM0 (mask 1) before the CAMIF starts. */
 	cam_wr(vfe, 0x80u, 0x1u);
-	/* 1024/1031: WM UB allocation (msm_vfe47_cfg_axi_ub) for the image
-	 * WMs: WM0 gets ub_offset 576 (6*96, the six RDI reservations) and
-	 * 96 + (1904 - 96*7) = 1328 lines; the other image WMs are zeroed. */
+	/* 1024/1032: WM UB allocation (msm_vfe47_cfg_axi_ub) for the image
+	 * WMs: back to the 1030 1184-line slice; the other image WMs are
+	 * zeroed. */
 	for (i = 1; i < 7u; i++) {
 		cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u);
 	}
-	cam_wr(vfe, 0xA0u + 0x18u, (576u << 16) | (1328u - 1u));
+	cam_wr(vfe, 0xA0u + 0x18u, (576u << 16) | (1184u - 1u));
 	/* 1025: VFE48 PIX module config as mainline camss-vfe-4-8 does for a
 	 * 64x256 RAW8 line: module enables, demux defaults, scale 1:1, crop
 	 * full frame, clamp. Without these the xbar gets no pixels. */
