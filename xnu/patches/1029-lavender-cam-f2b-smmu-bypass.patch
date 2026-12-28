@@ -1,0 +1,128 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index b5d3539..7c30d85 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -24,7 +24,9 @@
+  *                   this at lvcam=3). 1011 prints one line before every
+  *                   access and gives the flusher 300 ms, so the last line
+  *                   of a frozen boot names the access that wedged it.
+- *   lvcam=6         F2b (1028): RDI_CFG_0 MIPI enable bits (0x3) + WM0 dump,
++ *   lvcam=6         F2b (1029): map the VFE stream IDs 0xc00..0xc03 to
++ *                   SMMU bypass (SMR + S2CR), RDI_CFG_0 MIPI enable
++ *                   bits (0x3) + WM0 dump,
+  *                   cache clean/invalidate around the VFE DMA
+  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
+  *                   module config (demux/scale/crop/clamp)
+@@ -196,6 +198,12 @@ extern void flush_dcache64(addr64_t addr, unsigned length, int phys);
+ #define CAM_SMMU_IDR0           0x00020u
+ #define CAM_SMMU_IDR1           0x00024u
+ #define CAM_SMMU_S2CR0          0x00c00u
++#define CAM_SMMU_SGFSR          0x00048u
++#define CAM_SMMU_SGFSYNR0       0x00050u
++#define CAM_SMMU_SGFSYNR1       0x00054u
++#define CAM_SMMU_SGFSYNR2       0x00058u
++#define CAM_SMMU_SMR(n)         (0x00800u + 4u * (n))
++#define CAM_SMMU_S2CR(n)        (0x00c00u + 4u * (n))
+ 
+ /*
+  * The AHB branches Linux enables before it reads a CAMSS block, in its
+@@ -623,6 +631,73 @@ cam_smmu(void)
+ 	    idr0 & 0xffu, idr1, idr1 & 0xffu, (idr1 >> 16) & 0xffu, s2cr0);
+ }
+ 
++/* 1029: the VFE writes through the MMSS SMMU (0xcd00000). The DTB's
++ * msm_cam_smmu_cb1 ("vfe") lists its stream IDs as 0xc00..0xc03. sCR0 has
++ * USFCFG=1 (unidentified streams abort) and the bootloader left no SMR for
++ * them, so every VFE DMA write was dropped. Map the four SIDs to an S2CR
++ * type BYPASS (1 << 16), allocating a free SMR when none matches (SMR =
++ * VALID | sid; the stock arm-smmu writes the same pair on detach). */
++static void
++cam_smmu_vfe_bypass(void)
++{
++	static const uint32_t sids[] = { 0xc00u, 0xc01u, 0xc02u, 0xc03u };
++	uint32_t idr0, nsmr, gfsr, g0, g1, g2, smr, s2cr, mask, id;
++	unsigned i, n, slot;
++	int found;
++
++	idr0 = cam_rd(smmu_mmss, CAM_SMMU_IDR0);
++	nsmr = idr0 & 0xffu;
++	gfsr = cam_rd(smmu_mmss, CAM_SMMU_SGFSR);
++	g0 = cam_rd(smmu_mmss, CAM_SMMU_SGFSYNR0);
++	g1 = cam_rd(smmu_mmss, CAM_SMMU_SGFSYNR1);
++	g2 = cam_rd(smmu_mmss, CAM_SMMU_SGFSYNR2);
++	printf("SWEET CAM: smmu: nsmr %u gfsr %08x gfsynr %08x %08x %08x\n",
++	    nsmr, gfsr, g0, g1, g2);
++	if (gfsr != 0) {
++		cam_wr(smmu_mmss, CAM_SMMU_SGFSR, gfsr);
++	}
++	for (i = 0; i < CAM_NITEMS(sids); i++) {
++		id = sids[i];
++		found = 0;
++		for (n = 0; n < nsmr; n++) {
++			smr = cam_rd(smmu_mmss, CAM_SMMU_SMR(n));
++			if ((smr & 0x80000000u) == 0) {
++				continue;
++			}
++			mask = (smr >> 16) & 0x7fffu;
++			if ((((smr & 0x7fffu) ^ id) & ~mask) != 0) {
++				continue;
++			}
++			s2cr = cam_rd(smmu_mmss, CAM_SMMU_S2CR(n));
++			cam_wr(smmu_mmss, CAM_SMMU_S2CR(n), 1u << 16);
++			printf("SWEET CAM: smmu: sid %04x smr%u %08x s2cr "
++			    "%08x -> bypass\n", id, n, smr, s2cr);
++			found = 1;
++			break;
++		}
++		if (found) {
++			continue;
++		}
++		slot = nsmr;
++		for (n = 0; n < nsmr; n++) {
++			if ((cam_rd(smmu_mmss, CAM_SMMU_SMR(n)) &
++			    0x80000000u) == 0) {
++				slot = n;
++				break;
++			}
++		}
++		if (slot == nsmr) {
++			printf("SWEET CAM: smmu: sid %04x no free smr\n", id);
++			continue;
++		}
++		cam_wr(smmu_mmss, CAM_SMMU_S2CR(slot), 1u << 16);
++		cam_wr(smmu_mmss, CAM_SMMU_SMR(slot), 0x80000000u | id);
++		printf("SWEET CAM: smmu: sid %04x -> smr%u %08x s2cr %08x\n",
++		    id, slot, cam_rd(smmu_mmss, CAM_SMMU_SMR(slot)),
++		    cam_rd(smmu_mmss, CAM_SMMU_S2CR(slot)));
++	}
++}
++
+ /*
+  * ---------------------------------------------------------------------------
+  * F1 (lvcam=3): the camera@0 rails, its reset and the sensor bus.
+@@ -1657,6 +1732,14 @@ cam_f2b(void)
+ 		printf("SWEET CAM: F2b: VFE/VBIF map failed\n");
+ 		return;
+ 	}
++	if (smmu_mmss == 0) {
++		smmu_mmss = ml_io_map(CAM_SMMU_PA, CAM_SMMU_SIZE);
++	}
++	if (smmu_mmss == 0) {
++		printf("SWEET CAM: F2b: MMSS SMMU map failed\n");
++		return;
++	}
++	cam_smmu_vfe_bypass();
+ 	if (kmem_alloc_contig(kernel_map, &va, CAM_VFE_TC_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
+ 	    KERN_SUCCESS) {
+@@ -1961,7 +2044,9 @@ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
+ 		cam_f2b();
+ 	}
+ 
+-	smmu_mmss = ml_io_map(CAM_SMMU_PA, CAM_SMMU_SIZE);
++	if (smmu_mmss == 0) {
++		smmu_mmss = ml_io_map(CAM_SMMU_PA, CAM_SMMU_SIZE);
++	}
+ 	if (smmu_mmss != 0) {
+ 		cam_smmu();
+ 	} else {
