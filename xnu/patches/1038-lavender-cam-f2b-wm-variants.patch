@@ -1,0 +1,444 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index b4f8d55..8220828 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -24,14 +24,16 @@
+  *                   this at lvcam=3). 1011 prints one line before every
+  *                   access and gives the flusher 300 ms, so the last line
+  *                   of a frozen boot names the access that wedged it.
+- *   lvcam=6         F2b (1037): program the QCOM MMSS SMMU
+- *                   attach-impl-defs from the DTB (stock
+- *                   arm_smmu_impl_def_programming) under the micro-MMU
+- *                   halt, turn on the stock sCR0 fault-report bits,
+- *                   sentinel-fill (0xA5A5A5A5) the capture buffer with
+- *                   sentinel/zero/other counts; keeps the stock-exact
+- *                   stage-1 CB, 576 MHz vfe0, RPM MMAXI vote, ACTLR,
+- *                   VMID;
++ *   lvcam=6         F2b (1038): 1037's sentinel readback showed WM0
++ *                   writes a full 16 KB frame of ZEROS (sentinel 0,
++ *                   zero 4096) and still sets bus_err 0xC94 bit0; runs
++ *                   7 VFE testgen -> WM0 variants in one boot (PIX
++ *                   viewfinder, burst_num_frame 1, xbar LUMA 0x0,
++ *                   CAMIF_RAW 0x300 line/frame-based, IDEAL_RAW 0x400,
++ *                   PIX composite reg-update), each with a fresh
++ *                   0xA5A5A5A5 sentinel and VFE reset; keeps the
++ *                   attach-impl-defs, stock-exact stage-1 CB, 576 MHz
++ *                   vfe0, RPM MMAXI vote, ACTLR, VMID;
+  *                   cache clean/invalidate around the VFE DMA
+  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
+  *                   module config (demux/scale/crop/clamp)
+@@ -2513,192 +2515,238 @@ cam_f2b(void)
+ 	}
+ 	flush_dcache64((addr64_t)va, (unsigned)CAM_VFE_TC_SIZE, 0);
+ 
+-	cam_wr(vfe, 0x18u, 0x3F7u);
+-	cam_wait(10);
+-	cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
+-	cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
+-	cam_wr(vfe, 0x58u, 1u);
+-	cam_wr(vfe, 0x84u, 0x101u);
+-	/* 1021: VBIF settings from the DTB and the VFE qos/ds registers. */
+-	cam_wr(vbif, 0x124u, 0x3u);
+-	cam_wr(vbif, 0xacu, 0x40u);
+-	cam_wr(vbif, 0xd0u, 0x1010u);
+-	printf("SWEET CAM: F2b: vbif 4 %08x 30 %08x 34 %08x 124 %08x ac %08x "
+-	    "d0 %08x\n", cam_rd(vbif, 0x4u), cam_rd(vbif, 0x30u),
+-	    cam_rd(vbif, 0x34u), cam_rd(vbif, 0x124u), cam_rd(vbif, 0xacu),
+-	    cam_rd(vbif, 0xd0u));
+-	for (i = 0; i < 8u; i++) {
+-		cam_wr(vfe, 0x404u + 4u * i, cam_vfe_qos[i]);
+-	}
+-	for (i = 0; i < 17u; i++) {
+-		cam_wr(vfe, 0x424u + 4u * i, cam_vfe_ds[i]);
+-	}
+-
+-	v = cam_rd(vfe, 0x3Cu);
+-	cam_wr(vfe, 0x3Cu, v | (1u << 31));
+-	/* 1032: 1031's CORE_CFG bit4 (COMPOSITE_REG_UPDATE_EN) + composite
+-	 * mask stopped the frame (irq0 0x0f, no WM0 done); back to 1030. */
+-	cam_wr(vfe, 0x50u, (1u << 5) | (1u << 22) | (0x20u << 8));
+-	/* 1032: burst_num_frame 0 (1031's 1 broke the frame); 8 bpp. */
+-	cam_wr(vfe, 0xC5Cu, 0x0u);
+-	v = ((CAM_VFE_TC_LINES - 1u) << 16) | (CAM_VFE_TC_PIXELS - 1u);
+-	cam_wr(vfe, 0xC60u, v);
+-	cam_wr(vfe, 0x484u, v);
+-	cam_wr(vfe, 0x488u, CAM_VFE_TC_PIXELS - 1u);
+-	cam_wr(vfe, 0x48Cu, CAM_VFE_TC_LINES - 1u);
+-	cam_wr(vfe, 0x490u, 0x0u);
+-	cam_wr(vfe, 0x494u, 0x0u);
+-	cam_wr(vfe, 0x498u, 0xFFFFFFFFu);
+-	cam_wr(vfe, 0x49Cu, 0xFFFFFFFFu);
+-	cam_wr(vfe, 0x4A0u, 0x140000u | (CAM_VFE_TC_LINES - 50u));
+-	/* 1019: complete PIX path: PLAIN8 (4) output format, testgen
+-	 * v_blank/bayer/unicolor registers and 0x46C (CAMIF_MIPI_RAW = 0). */
+-	v = cam_rd(vfe, 0x88u);
+-	cam_wr(vfe, 0x88u, v | (4u << 9));
+-	/* 1028: RDI_CFG_0 MIPI enable bits (mainline RDI_CFG_x_MIPI_EN_BITS = 3) */
+-	cam_wr(vfe, 0x46Cu, cam_rd(vfe, 0x46Cu) | 0x3u);
+-	cam_wr(vfe, 0xC70u, (1u << 16) | 0x20u);
+-	cam_wr(vfe, 0xC78u, 0x0u);
+-
+-	cam_wr(vfe, 0xA0u + 0x04u, (uint32_t)pa);
+-	cam_wr(vfe, 0xA0u + 0x08u, (uint32_t)(pa + CAM_VFE_TC_SIZE));
+-	cam_wr(vfe, 0xA0u + 0x0Cu, (uint32_t)pa);
+-	cam_wr(vfe, 0xA0u + 0x10u, (uint32_t)(pa + CAM_VFE_TC_SIZE));
+-	cam_wr(vfe, 0xA0u + 0x14u, 0x0u);
+-	cam_wr(vfe, 0xA0u + 0x1Cu,
+-	    (1u << 16) | (CAM_VFE_TC_LINES - 1u));
+-	cam_wr(vfe, 0xA0u + 0x20u, 3u | ((CAM_VFE_TC_LINES - 1u) << 2) |
+-	    (4u << 16));
+-	cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
+-	/* 1026: frame-drop pattern 1 with period 1 (NO_SKIP); 0 dropped all. */
+-	cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
+-	cam_wr(vfe, 0x90u, 0x1u);
+-	/* 1032: the composite mask 0x74 = 1 that 1031 added is removed too. */
+-	printf("SWEET CAM: F2b: bus_err %08x, 0x88 %08x xbar %08x\n",
+-	    cam_rd(vfe, 0xC94u), cam_rd(vfe, 0x88u),
+-	    cam_rd(vfe, 0x90u));
+-	v = cam_rd(vfe, 0xCECu);
+-	cam_wr(vfe, 0xCECu, v | 0x2u);
+-	cam_wr(vfe, 0x4ACu, 0x1u);
+-	/* 1022: reload_wm for WM0 (mask 1) before the CAMIF starts. */
+-	cam_wr(vfe, 0x80u, 0x1u);
+-	/* 1024/1032: WM UB allocation (msm_vfe47_cfg_axi_ub) for the image
+-	 * WMs: back to the 1030 1184-line slice; the other image WMs are
+-	 * zeroed. */
+-	for (i = 1; i < 7u; i++) {
+-		cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u);
+-	}
+-	cam_wr(vfe, 0xA0u + 0x18u, (576u << 16) | (1184u - 1u));
+-	/* 1025: VFE48 PIX module config as mainline camss-vfe-4-8 does for a
+-	 * 64x256 RAW8 line: module enables, demux defaults, scale 1:1, crop
+-	 * full frame, clamp. Without these the xbar gets no pixels. */
+-	v = cam_rd(vfe, 0x40u);
+-	cam_wr(vfe, 0x40u, v | 0xCu);
+-	v = cam_rd(vfe, 0x4Cu);
+-	cam_wr(vfe, 0x4Cu, v | 0x6u);
+-	cam_wr(vfe, 0x560u, 0x3u);
+-	cam_wr(vfe, 0x564u, 0x00800080u);
+-	cam_wr(vfe, 0x568u, 0x00800080u);
+-	cam_wr(vfe, 0x574u, 0xc9cau);
+-	cam_wr(vfe, 0x578u, 0xc9cau);
+-	cam_wr(vfe, 0x91Cu, 0x3u);
+-	cam_wr(vfe, 0x920u, 0x003F003Fu);
+-	cam_wr(vfe, 0x924u, 0x30020000u);
+-	cam_wr(vfe, 0x934u, 0x00FF00FFu);
+-	cam_wr(vfe, 0x938u, 0x30020000u);
+-	cam_wr(vfe, 0x948u, 0x3u);
+-	cam_wr(vfe, 0x94Cu, 0x001F003Fu);
+-	cam_wr(vfe, 0x950u, 0x30041084u);
+-	cam_wr(vfe, 0x960u, 0x00FF00FFu);
+-	cam_wr(vfe, 0x964u, 0x30020000u);
+-	cam_wr(vfe, 0x974u, 0x0000003Fu);
+-	cam_wr(vfe, 0x978u, 0x000000FFu);
+-	cam_wr(vfe, 0x97Cu, 0x0000001Fu);
+-	cam_wr(vfe, 0x980u, 0x000000FFu);
+-	cam_wr(vfe, 0x984u, 0x00FFFFFFu);
+-	cam_wr(vfe, 0x988u, 0x00000000u);
+-	/* 1020: stock update_camif_state(ENABLE_CAMIF): enable the CAMIF
+-	 * IRQs (0x1F/0x91), 0x47C vfe_en bit6, CAMIF start 0x478 = 4 then 1,
+-	 * testgen GO 0xC58 = 1, WM0 CGC override and one more reg update. */
+-	v = cam_rd(vfe, 0x64u);
+-	cam_wr(vfe, 0x64u, v | 0x1Fu);
+-	v = cam_rd(vfe, 0x68u);
+-	cam_wr(vfe, 0x68u, v | 0x91u);
+-	cam_wr(vfe, 0x58u, 1u);
+-	cam_wr(vfe, 0x5Cu, cam_rd(vfe, 0x64u));
+-	cam_wr(vfe, 0x60u, cam_rd(vfe, 0x68u));
+-	v = cam_rd(vfe, 0x47Cu);
+-	cam_wr(vfe, 0x47Cu, (v & ~0xC0u) | 0x40u);
+-	cam_wr(vfe, 0x3Cu, cam_rd(vfe, 0x3Cu) | 0x1u);
+-	cam_wr(vfe, 0x478u, 0x4u);
+-	cam_wr(vfe, 0x478u, 0x1u);
+-	cam_wr(vfe, 0xC58u, 1u);
+-	cam_wr(vfe, 0x4ACu, 0x1u);
++	/* 1038: 1037's sentinel readback showed WM0 writes the full 16 KB
++	 * frame as zeros (sentinel 0 zero 4096 other 0) yet still raises
++	 * bus_err 0xC94 bit0. Run several VFE testgen -> WM0 variants in one
++	 * boot to find the path that delivers testgen pixels:
++	 *   v0 pix-vf        xbar 0x1 (1037 config: PIX_VIEWFINDER, modules on)
++	 *   v1 pix-vf-burst1 v0 with testgen burst_num_frame 1 (0xC5C)
++	 *   v2 pix-luma0     xbar 0x0 (mainline LUMA select)
++	 *   v3 camif-raw     xbar 0x300, PIX modules off, CAMIF bus_en (0x47C
++	 *                    0x80)
++	 *   v4 camif-raw-fb  v3 with frame-based WM (ADDR_CFG 2, BUFFER_CFG 2,
++	 *                    UB 0/682) like the stock raw/RDI WM
++	 *   v5 ideal-raw     xbar 0x400, modules off, 0x88 pack MIPI (0x801)
++	 *   v6 pix-comp      v0 + COMPOSITE_REG_UPDATE_EN (0x50 bit4) + 0x74=1
++	 *                    + mask bit25, the mainline PIX reg-update mode
++	 * Every pass refills the 0xA5A5A5A5 sentinel and starts with a VFE
++	 * global reset (0x18 = 0x3F7). */
++	{
++		static const char *const names[] = {
++			"pix-vf", "pix-vf-burst1", "pix-luma0", "camif-raw",
++			"camif-raw-fb", "ideal-raw", "pix-comp",
++		};
++		uint32_t xbarv, mods, cmux, wmfb, ubv, iofmt, burst, comp;
++		uint32_t wmask;
++		unsigned pass;
++
++		for (pass = 0; pass < CAM_NITEMS(names); pass++) {
++			xbarv = 0x1u;
++			mods = 1u;
++			cmux = 0x40u;
++			wmfb = 0u;
++			ubv = (576u << 16) | (1184u - 1u);
++			iofmt = 0x800u;
++			burst = 0u;
++			comp = 0u;
++			switch (pass) {
++			case 1u:
++				burst = 1u;
++				break;
++			case 2u:
++				xbarv = 0x0u;
++				break;
++			case 3u:
++				xbarv = 0x300u;
++				mods = 0u;
++				cmux = 0x80u;
++				break;
++			case 4u:
++				xbarv = 0x300u;
++				mods = 0u;
++				cmux = 0x80u;
++				wmfb = 1u;
++				ubv = 682u;
++				break;
++			case 5u:
++				xbarv = 0x400u;
++				mods = 0u;
++				cmux = 0x40u;
++				iofmt = 0x801u;
++				break;
++			case 6u:
++				comp = 1u;
++				break;
++			default:
++				break;
++			}
++			wmask = 0x1Fu;
++			if (comp) {
++				wmask |= 1u << 25;
++			}
+ 
+-	for (i = 0; i < 500; i++) {
+-		s0 = cam_rd(vfe, 0x6Cu);
+-		s1 = cam_rd(vfe, 0x70u);
+-		if (s0 & 0x100u) {
+-			break;
+-		}
+-		cam_wait(1);
+-	}
+-	printf("SWEET CAM: F2b: irq0 %08x irq1 %08x after %u ms\n", s0, s1, i);
+-	pp0 = cam_rd(vfe, 0x338u);
+-	/* 1027: give the last DMA beat time to land before reading. */
+-	cam_wait(20);
+-	pp1 = cam_rd(vfe, 0x338u);
+-	flush_dcache64((addr64_t)va, (unsigned)CAM_VFE_TC_SIZE, 0);
+-	for (i = 0; i < CAM_VFE_TC_SIZE; i += 4u) {
+-		v = *(volatile uint32_t *)(va + i);
+-		if (v == 0xA5A5A5A5u) {
+-			ns++;
+-		} else if (v == 0u) {
+-			nz++;
+-		} else {
+-			no++;
++			for (i = 0; i < CAM_VFE_TC_SIZE; i += 4u) {
++				*(volatile uint32_t *)(va + i) = 0xA5A5A5A5u;
++			}
++			flush_dcache64((addr64_t)va, (unsigned)CAM_VFE_TC_SIZE, 0);
++
++			cam_wr(vfe, 0x18u, 0x3F7u);
++			cam_wait(10);
++			cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
++			cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
++			cam_wr(vfe, 0x58u, 1u);
++			cam_wr(vfe, 0x84u, 0x101u);
++			cam_wr(vbif, 0x124u, 0x3u);
++			cam_wr(vbif, 0xacu, 0x40u);
++			cam_wr(vbif, 0xd0u, 0x1010u);
++			for (i = 0; i < 8u; i++) {
++				cam_wr(vfe, 0x404u + 4u * i, cam_vfe_qos[i]);
++			}
++			for (i = 0; i < 17u; i++) {
++				cam_wr(vfe, 0x424u + 4u * i, cam_vfe_ds[i]);
++			}
++			cam_wr(vfe, 0x3Cu, 0x80000001u);
++			cam_wr(vfe, 0x50u, (1u << 5) | (1u << 22) |
++			    (0x20u << 8) | (comp ? (1u << 4) : 0u));
++			cam_wr(vfe, 0x74u, comp ? 1u : 0u);
++			cam_wr(vfe, 0xC5Cu, burst);
++			v = ((CAM_VFE_TC_LINES - 1u) << 16) |
++			    (CAM_VFE_TC_PIXELS - 1u);
++			cam_wr(vfe, 0xC60u, v);
++			cam_wr(vfe, 0x484u, v);
++			cam_wr(vfe, 0x488u, CAM_VFE_TC_PIXELS - 1u);
++			cam_wr(vfe, 0x48Cu, CAM_VFE_TC_LINES - 1u);
++			cam_wr(vfe, 0x490u, 0x0u);
++			cam_wr(vfe, 0x494u, 0x0u);
++			cam_wr(vfe, 0x498u, 0xFFFFFFFFu);
++			cam_wr(vfe, 0x49Cu, 0xFFFFFFFFu);
++			cam_wr(vfe, 0x4A0u, 0x140000u | (CAM_VFE_TC_LINES - 50u));
++			cam_wr(vfe, 0x88u, iofmt);
++			cam_wr(vfe, 0x46Cu, cam_rd(vfe, 0x46Cu) | 0x3u);
++			cam_wr(vfe, 0xC70u, (1u << 16) | 0x20u);
++			cam_wr(vfe, 0xC78u, 0x0u);
++
++			cam_wr(vfe, 0xA0u + 0x04u, (uint32_t)pa);
++			cam_wr(vfe, 0xA0u + 0x08u, (uint32_t)(pa + CAM_VFE_TC_SIZE));
++			cam_wr(vfe, 0xA0u + 0x0Cu, (uint32_t)pa);
++			cam_wr(vfe, 0xA0u + 0x10u, (uint32_t)(pa + CAM_VFE_TC_SIZE));
++			if (wmfb) {
++				cam_wr(vfe, 0xA0u + 0x14u, 0x2u);
++				cam_wr(vfe, 0xA0u + 0x1Cu, 0x0u);
++				cam_wr(vfe, 0xA0u + 0x20u, 0x2u);
++			} else {
++				cam_wr(vfe, 0xA0u + 0x14u, 0x0u);
++				cam_wr(vfe, 0xA0u + 0x1Cu, (1u << 16) |
++				    (CAM_VFE_TC_LINES - 1u));
++				cam_wr(vfe, 0xA0u + 0x20u, 3u |
++				    ((CAM_VFE_TC_LINES - 1u) << 2) | (4u << 16));
++			}
++			cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
++			cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
++			cam_wr(vfe, 0x90u, xbarv);
++			for (i = 1u; i < 7u; i++) {
++				cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u);
++			}
++			cam_wr(vfe, 0xA0u + 0x18u, ubv);
++			v = cam_rd(vfe, 0x40u);
++			cam_wr(vfe, 0x40u, mods ? (v | 0xCu) : (v & ~0xCu));
++			v = cam_rd(vfe, 0x4Cu);
++			cam_wr(vfe, 0x4Cu, mods ? (v | 0x6u) : (v & ~0x6u));
++			if (mods) {
++				cam_wr(vfe, 0x560u, 0x3u);
++				cam_wr(vfe, 0x564u, 0x00800080u);
++				cam_wr(vfe, 0x568u, 0x00800080u);
++				cam_wr(vfe, 0x574u, 0xc9cau);
++				cam_wr(vfe, 0x578u, 0xc9cau);
++				cam_wr(vfe, 0x91Cu, 0x3u);
++				cam_wr(vfe, 0x920u, 0x003F003Fu);
++				cam_wr(vfe, 0x924u, 0x30020000u);
++				cam_wr(vfe, 0x934u, 0x00FF00FFu);
++				cam_wr(vfe, 0x938u, 0x30020000u);
++				cam_wr(vfe, 0x948u, 0x3u);
++				cam_wr(vfe, 0x94Cu, 0x001F003Fu);
++				cam_wr(vfe, 0x950u, 0x30041084u);
++				cam_wr(vfe, 0x960u, 0x00FF00FFu);
++				cam_wr(vfe, 0x964u, 0x30020000u);
++				cam_wr(vfe, 0x974u, 0x0000003Fu);
++				cam_wr(vfe, 0x978u, 0x000000FFu);
++				cam_wr(vfe, 0x97Cu, 0x0000001Fu);
++				cam_wr(vfe, 0x980u, 0x000000FFu);
++				cam_wr(vfe, 0x984u, 0x00FFFFFFu);
++				cam_wr(vfe, 0x988u, 0x00000000u);
++			}
++			v = cam_rd(vfe, 0xCECu);
++			cam_wr(vfe, 0xCECu, v | 0x2u);
++			cam_wr(vfe, 0x4ACu, 0x1u);
++			cam_wr(vfe, 0x80u, 0x1u);
++			cam_wr(vfe, 0x5Cu, wmask);
++			cam_wr(vfe, 0x60u, 0x91u);
++			cam_wr(vfe, 0x58u, 1u);
++			v = cam_rd(vfe, 0x47Cu);
++			cam_wr(vfe, 0x47Cu, (v & ~0xC0u) | cmux);
++			cam_wr(vfe, 0x478u, 0x4u);
++			cam_wr(vfe, 0x478u, 0x1u);
++			cam_wr(vfe, 0xC58u, 1u);
++			cam_wr(vfe, 0x4ACu, 0x1u);
++
++			for (i = 0; i < 300u; i++) {
++				s0 = cam_rd(vfe, 0x6Cu);
++				s1 = cam_rd(vfe, 0x70u);
++				if (s0 & 0x100u) {
++					break;
++				}
++				cam_wait(1);
++			}
++			pp0 = cam_rd(vfe, 0x338u);
++			cam_wait(20);
++			pp1 = cam_rd(vfe, 0x338u);
++			flush_dcache64((addr64_t)va, (unsigned)CAM_VFE_TC_SIZE, 0);
++			ns = 0;
++			nz = 0;
++			no = 0;
++			for (i = 0; i < CAM_VFE_TC_SIZE; i += 4u) {
++				v = *(volatile uint32_t *)(va + i);
++				if (v == 0xA5A5A5A5u) {
++					ns++;
++				} else if (v == 0u) {
++					nz++;
++				} else {
++					no++;
++				}
++			}
++			printf("SWEET CAM: F2b[%u] %s: irq0 %08x irq1 %08x wait %u ms; "
++			    "sentinel %u zero %u other %u; first %08x %08x %08x "
++			    "%08x %08x %08x %08x %08x; bus %08x pp %08x -> %08x "
++			    "338 %08x xbar %08x 47c %08x 50 %08x 88 %08x wm a4 "
++			    "%08x a8 %08x b8 %08x bc %08x c0 %08x\n", pass,
++			    names[pass], s0, s1, i, ns, nz, no,
++			    *(volatile uint32_t *)(va),
++			    *(volatile uint32_t *)(va + 4),
++			    *(volatile uint32_t *)(va + 8),
++			    *(volatile uint32_t *)(va + 12),
++			    *(volatile uint32_t *)(va + 16),
++			    *(volatile uint32_t *)(va + 20),
++			    *(volatile uint32_t *)(va + 24),
++			    *(volatile uint32_t *)(va + 28),
++			    cam_rd(vfe, 0xC94u), pp0, pp1, cam_rd(vfe, 0x338u),
++			    cam_rd(vfe, 0x90u), cam_rd(vfe, 0x47Cu),
++			    cam_rd(vfe, 0x50u), cam_rd(vfe, 0x88u),
++			    cam_rd(vfe, 0xA4u), cam_rd(vfe, 0xA8u),
++			    cam_rd(vfe, 0xB8u), cam_rd(vfe, 0xBCu),
++			    cam_rd(vfe, 0xC0u));
+ 		}
+ 	}
+-	printf("SWEET CAM: F2b: words sentinel %u zero %u other %u (of %u), "
+-	    "first %08x %08x %08x %08x %08x %08x %08x %08x\n", ns, nz, no,
+-	    CAM_VFE_TC_SIZE / 4u,
+-	    *(volatile uint32_t *)(va), *(volatile uint32_t *)(va + 4),
+-	    *(volatile uint32_t *)(va + 8), *(volatile uint32_t *)(va + 12),
+-	    *(volatile uint32_t *)(va + 16), *(volatile uint32_t *)(va + 20),
+-	    *(volatile uint32_t *)(va + 24), *(volatile uint32_t *)(va + 28));
+-	printf("SWEET CAM: F2b: wm0 a0 %08x a4 %08x a8 %08x ac %08x b0 %08x "
+-	    "b4 %08x b8 %08x bc %08x c0 %08x c4 %08x c8 %08x 338 %08x "
+-	    "46c %08x\n", cam_rd(vfe, 0xA0u), cam_rd(vfe, 0xA4u),
+-	    cam_rd(vfe, 0xA8u), cam_rd(vfe, 0xACu), cam_rd(vfe, 0xB0u),
+-	    cam_rd(vfe, 0xB4u), cam_rd(vfe, 0xB8u), cam_rd(vfe, 0xBCu),
+-	    cam_rd(vfe, 0xC0u), cam_rd(vfe, 0xC4u), cam_rd(vfe, 0xC8u),
+-	    cam_rd(vfe, 0x338u), cam_rd(vfe, 0x46Cu));
+ 	printf("SWEET CAM: F2b: post smmu gfsr %08x gfsynr %08x %08x %08x "
+-	    "cb%u cbfsr %08x\n", cam_rd(smmu_mmss, CAM_SMMU_SGFSR),
++	    "cb%u cbfsr %08x cb0 fsr %08x far %08x frsynra %08x\n",
++	    cam_rd(smmu_mmss, CAM_SMMU_SGFSR),
+ 	    cam_rd(smmu_mmss, CAM_SMMU_SGFSYNR0),
+ 	    cam_rd(smmu_mmss, CAM_SMMU_SGFSYNR1),
+ 	    cam_rd(smmu_mmss, CAM_SMMU_SGFSYNR2), cam_smmu_cb,
+ 	    cam_smmu_cb != 0 ? cam_rd(smmu_mmss + CAM_SMMU_CB_BASE +
+-	    CAM_SMMU_CB_STRIDE * cam_smmu_cb, CAM_SMMU_CB_FSR) : 0u);
+-	printf("SWEET CAM: F2b: after irq0 %08x irq1 %08x bus_err %08x "
+-	    "pp %08x -> %08x camif 4a4 %08x\n",
+-	    cam_rd(vfe, 0x6Cu), cam_rd(vfe, 0x70u), cam_rd(vfe, 0xC94u),
+-	    pp0, pp1, cam_rd(vfe, 0x4A4u));
+-	printf("SWEET CAM: F2b: pix 3c %08x 40 %08x 4c %08x 50 %08x 74 %08x "
+-	    "88 %08x 47c %08x; tg C58 %08x C5C %08x C60 %08x C70 %08x "
+-	    "C78 %08x\n", cam_rd(vfe, 0x3Cu), cam_rd(vfe, 0x40u),
+-	    cam_rd(vfe, 0x4Cu), cam_rd(vfe, 0x50u), cam_rd(vfe, 0x74u),
+-	    cam_rd(vfe, 0x88u), cam_rd(vfe, 0x47Cu), cam_rd(vfe, 0xC58u),
+-	    cam_rd(vfe, 0xC5Cu), cam_rd(vfe, 0xC60u), cam_rd(vfe, 0xC70u),
+-	    cam_rd(vfe, 0xC78u));
+-	/* 1033: fault record of CB0 (SMR0 used to point here) and CB1. */
+-	printf("SWEET CAM: F2b: cb0 fsr %08x far %08x fsynr %08x frsynra %08x "
+-	    "cb1 frsynra %08x\n",
++	    CAM_SMMU_CB_STRIDE * cam_smmu_cb, CAM_SMMU_CB_FSR) : 0u,
+ 	    cam_rd(smmu_mmss + CAM_SMMU_CB_BASE, CAM_SMMU_CB_FSR),
+ 	    cam_rd(smmu_mmss + CAM_SMMU_CB_BASE, CAM_SMMU_CB_FAR),
+-	    cam_rd(smmu_mmss + CAM_SMMU_CB_BASE, CAM_SMMU_CB_FSYNR0),
+-	    cam_rd(smmu_mmss, CAM_SMMU_CBFRSYNRA(0)),
+-	    cam_rd(smmu_mmss, CAM_SMMU_CBFRSYNRA(cam_smmu_cb)));
++	    cam_rd(smmu_mmss, CAM_SMMU_CBFRSYNRA(0)));
+ 
+ 	v = cam_rd(vfe, 0xCECu);
+ 	cam_wr(vfe, 0xCECu, v & ~0x2u);
