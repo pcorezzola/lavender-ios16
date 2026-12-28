@@ -24,7 +24,8 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2b (1023): 64x256 frame (valid epoch for the reg_update),
+ *   lvcam=6         F2b (1024): WM0 UB allocation before the CAMIF enable,
+ *                   64x256 frame (valid epoch for the reg_update),
  *                   VFE48 0xca10000, line-based WM0 (frame_based=0,
  *                   WR_IMAGE_SIZE 0x1002f, WR_BUFFER_CFG 0x400bf), reload_wm
  *                   0x80 = 1, testgen
@@ -1724,6 +1725,13 @@ cam_f2b(void)
 	cam_wr(vfe, 0x4ACu, 0x1u);
 	/* 1022: reload_wm for WM0 (mask 1) before the CAMIF starts. */
 	cam_wr(vfe, 0x80u, 0x1u);
+	/* 1024: WM UB allocation (msm_vfe47_cfg_axi_ub) for the image WMs:
+	 * WM0 gets ub_offset 576 (6*96, the six RDI reservations) and a
+	 * 1184-line slice; the other image WMs are zeroed. */
+	for (i = 1; i < 7u; i++) {
+		cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u);
+	}
+	cam_wr(vfe, 0xA0u + 0x18u, (576u << 16) | (1184u - 1u));
 	/* 1020: stock update_camif_state(ENABLE_CAMIF): enable the CAMIF
 	 * IRQs (0x1F/0x91), 0x47C vfe_en bit6, CAMIF start 0x478 = 4 then 1,
 	 * testgen GO 0xC58 = 1, WM0 CGC override and one more reg update. */
