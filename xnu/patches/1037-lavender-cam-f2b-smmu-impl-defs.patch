@@ -1,0 +1,170 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 18b7128..b4f8d55 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -24,11 +24,14 @@
+  *                   this at lvcam=3). 1011 prints one line before every
+  *                   access and gives the flusher 300 ms, so the last line
+  *                   of a frozen boot names the access that wedged it.
+- *   lvcam=6         F2b (1036): SMMU stage-1 context built exactly like
+- *                   stock (TCR2 SEP=7|PASIZE, TCR EPD1/SH_OS, MAIR0
+- *                   0x04ff44, TTBR0 ASID, SCTLR 0x1067, block desc
+- *                   nG/AP_RW/AttrIndx1/SH_OS), ATOS under SMMU halt;
+- *                   keeps vfe0 576 MHz, RPM MMAXI vote, ACTLR, VMID;
++ *   lvcam=6         F2b (1037): program the QCOM MMSS SMMU
++ *                   attach-impl-defs from the DTB (stock
++ *                   arm_smmu_impl_def_programming) under the micro-MMU
++ *                   halt, turn on the stock sCR0 fault-report bits,
++ *                   sentinel-fill (0xA5A5A5A5) the capture buffer with
++ *                   sentinel/zero/other counts; keeps the stock-exact
++ *                   stage-1 CB, 576 MHz vfe0, RPM MMAXI vote, ACTLR,
++ *                   VMID;
+  *                   cache clean/invalidate around the VFE DMA
+  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
+  *                   module config (demux/scale/crop/clamp)
+@@ -1103,18 +1106,91 @@ cam_rpm_vote_mmaxi(void)
+  * +0x20000, stride 0x1000. */
+ static uint32_t cam_smmu_cb;
+ 
++/* 1037: the QCOM MMSS SMMU attach-impl-defs table from the DTB
++ * (/soc/arm,smmu-mmss@cd00000). Stock arm-smmu writes these under the
++ * SMMU local halt on the first domain attach
++ * (arm_smmu_impl_def_programming); they configure the TBU/NoC side of
++ * the SMMU, and nothing in this port had written them yet (the only
++ * impl-def1 register touched was 0x6000, and 0x2378 is its reset
++ * value). */
++static const uint32_t cam_smmu_impl_defs_tbl[][2] = {
++	{ 0x6000u, 0x2378u }, { 0x6060u, 0x1055u }, { 0x678cu, 0x28u },
++	{ 0x6794u, 0xe0u }, { 0x6800u, 0x6u }, { 0x6900u, 0x3ffu },
++	{ 0x6924u, 0x204u }, { 0x6928u, 0x11002u }, { 0x6930u, 0x800u },
++	{ 0x6960u, 0xffffffffu }, { 0x6964u, 0xffffffffu },
++	{ 0x6968u, 0xffffffffu }, { 0x696cu, 0xffffffffu },
++	{ 0x6b48u, 0x330330u }, { 0x6b4cu, 0x81u }, { 0x6b50u, 0x3333u },
++	{ 0x6b54u, 0x3333u }, { 0x6b64u, 0x1a5555u },
++	{ 0x6b68u, 0xbaaa892au }, { 0x6b70u, 0x10100202u },
++	{ 0x6b74u, 0x10100202u }, { 0x6b78u, 0x10100000u },
++	{ 0x6b80u, 0x20042004u }, { 0x6b84u, 0x20042004u },
++};
++
++static void
++cam_smmu_impl_defs(void)
++{
++	static const uint16_t probe[] = {
++		0x6060u, 0x678cu, 0x6794u, 0x6800u, 0x6900u, 0x6924u,
++		0x6928u, 0x6930u, 0x6b48u, 0x6b4cu, 0x6b50u, 0x6b54u,
++		0x6b64u, 0x6b68u, 0x6b70u, 0x6b74u, 0x6b78u, 0x6b80u,
++		0x6b84u,
++	};
++	uint32_t def1, v;
++	unsigned i;
++
++	printf("SWEET CAM: smmu: impl-defs before:");
++	for (i = 0; i < CAM_NITEMS(probe); i++) {
++		printf(" %x=%08x", probe[i], cam_rd(smmu_mmss, probe[i]));
++	}
++	printf("\n");
++	/* arm_smmu_halt(): micro_mmu_ctrl bit2 = local halt request,
++	 * bit3 = idle. */
++	def1 = cam_rd(smmu_mmss, 0x6000u);
++	cam_wr(smmu_mmss, 0x6000u, def1 | (1u << 2));
++	for (i = 0; i < 1000u; i++) {
++		if (cam_rd(smmu_mmss, 0x6000u) & (1u << 3)) {
++			break;
++		}
++		cam_wait(1);
++	}
++	printf("SWEET CAM: smmu: impl halt def1 %08x idle after %u ms\n",
++	    cam_rd(smmu_mmss, 0x6000u), i);
++	for (i = 0; i < CAM_NITEMS(cam_smmu_impl_defs_tbl); i++) {
++		cam_wr(smmu_mmss, cam_smmu_impl_defs_tbl[i][0],
++		    cam_smmu_impl_defs_tbl[i][1]);
++	}
++	v = cam_rd(smmu_mmss, 0x6000u);
++	cam_wr(smmu_mmss, 0x6000u, v & ~(1u << 2));
++	printf("SWEET CAM: smmu: impl-defs after:");
++	for (i = 0; i < CAM_NITEMS(probe); i++) {
++		printf(" %x=%08x", probe[i], cam_rd(smmu_mmss, probe[i]));
++	}
++	printf(" def1 %08x\n", cam_rd(smmu_mmss, 0x6000u));
++}
++
+ static void
+ cam_smmu_vfe_translate(void)
+ {
+ 	static const uint32_t sids[] = { 0x000u, 0xc00u, 0xc01u, 0xc02u, 0xc03u };
+ 	uint32_t idr0, idr1, idr2, nsmr, ncb, gfsr, g0, g1, g2, smr;
+-	uint32_t mask, id, sctl[24];
++	uint32_t mask, id, sctl[24], scr0;
+ 	vm_offset_t ptva = 0, cb;
+ 	uint64_t ptpa = 0;
+ 	ppnum_t pn;
+ 	unsigned i, n, slot, c;
+ 	int found;
+ 
++	/* 1037: stock order: device reset state, then the attach-impl-defs,
++	 * then the context bank. */
++	cam_smmu_impl_defs();
++	scr0 = cam_rd(smmu_mmss, CAM_SMMU_SCR0);
++	printf("SWEET CAM: smmu: scr0 %08x (clientpd %u usfcfg %u)\n",
++	    scr0, scr0 & 1u, (scr0 >> 10) & 1u);
++	if ((scr0 & 0x36u) != 0x36u) {
++		cam_wr(smmu_mmss, CAM_SMMU_SCR0, scr0 | 0x36u);
++		printf("SWEET CAM: smmu: scr0 after %08x (fault report bits)\n",
++		    cam_rd(smmu_mmss, CAM_SMMU_SCR0));
++	}
+ 	idr0 = cam_rd(smmu_mmss, CAM_SMMU_IDR0);
+ 	idr1 = cam_rd(smmu_mmss, CAM_SMMU_IDR1);
+ 	idr2 = cam_rd(smmu_mmss, CAM_SMMU_IDR2);
+@@ -2320,7 +2396,7 @@ cam_f2b(void)
+ 	uint64_t pa = 0;
+ 	ppnum_t pn;
+ 	uint32_t v, s0 = 0, s1 = 0, pp0 = 0, pp1 = 0;
+-	unsigned i, nz = 0;
++	unsigned i, ns = 0, nz = 0, no = 0;
+ 
+ 	printf("SWEET CAM: F2b: VFE48 testgen -> WM0 -> DRAM\n");
+ 	cam_rpm_vote_mmaxi();
+@@ -2428,9 +2504,13 @@ cam_f2b(void)
+ 	pa = ptoa_64(pn);
+ 	printf("SWEET CAM: F2b: buffer va %#lx pa %#llx size %u\n",
+ 	    (unsigned long)va, (unsigned long long)pa, CAM_VFE_TC_SIZE);
+-	/* 1027: KMA_ZERO left the zeros dirty in the CPU cache; clean and
+-	 * invalidate now (before the VFE writes DRAM) so a later eviction
+-	 * cannot clobber the frame and the reads below fetch from DRAM. */
++	/* 1037: fill the buffer with a sentinel and clean+invalidate to DRAM
++	 * so the readback tells "no write at all" (all sentinel) from
++	 * "wrote zeros" from "wrote data". flush_dcache64 really is
++	 * FlushPoC_DcacheRegion on this non-coherent board. */
++	for (i = 0; i < CAM_VFE_TC_SIZE; i += 4u) {
++		*(volatile uint32_t *)(va + i) = 0xA5A5A5A5u;
++	}
+ 	flush_dcache64((addr64_t)va, (unsigned)CAM_VFE_TC_SIZE, 0);
+ 
+ 	cam_wr(vfe, 0x18u, 0x3F7u);
+@@ -2570,14 +2650,22 @@ cam_f2b(void)
+ 	pp1 = cam_rd(vfe, 0x338u);
+ 	flush_dcache64((addr64_t)va, (unsigned)CAM_VFE_TC_SIZE, 0);
+ 	for (i = 0; i < CAM_VFE_TC_SIZE; i += 4u) {
+-		if (*(volatile uint32_t *)(va + i) != 0) {
++		v = *(volatile uint32_t *)(va + i);
++		if (v == 0xA5A5A5A5u) {
++			ns++;
++		} else if (v == 0u) {
+ 			nz++;
++		} else {
++			no++;
+ 		}
+ 	}
+-	printf("SWEET CAM: F2b: non-zero words %u/%u, first %08x %08x %08x "
+-	    "%08x\n", nz, CAM_VFE_TC_SIZE / 4u,
++	printf("SWEET CAM: F2b: words sentinel %u zero %u other %u (of %u), "
++	    "first %08x %08x %08x %08x %08x %08x %08x %08x\n", ns, nz, no,
++	    CAM_VFE_TC_SIZE / 4u,
+ 	    *(volatile uint32_t *)(va), *(volatile uint32_t *)(va + 4),
+-	    *(volatile uint32_t *)(va + 8), *(volatile uint32_t *)(va + 12));
++	    *(volatile uint32_t *)(va + 8), *(volatile uint32_t *)(va + 12),
++	    *(volatile uint32_t *)(va + 16), *(volatile uint32_t *)(va + 20),
++	    *(volatile uint32_t *)(va + 24), *(volatile uint32_t *)(va + 28));
+ 	printf("SWEET CAM: F2b: wm0 a0 %08x a4 %08x a8 %08x ac %08x b0 %08x "
+ 	    "b4 %08x b8 %08x bc %08x c0 %08x c4 %08x c8 %08x 338 %08x "
+ 	    "46c %08x\n", cam_rd(vfe, 0xA0u), cam_rd(vfe, 0xA4u),
