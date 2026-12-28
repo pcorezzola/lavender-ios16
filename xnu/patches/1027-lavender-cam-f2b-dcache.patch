@@ -1,0 +1,43 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 2d2e7f2..13e7afe 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -24,7 +24,8 @@
+  *                   this at lvcam=3). 1011 prints one line before every
+  *                   access and gives the flusher 300 ms, so the last line
+  *                   of a frozen boot names the access that wedged it.
+- *   lvcam=6         F2b (1026): WM0 frame-drop pattern 1 (NO_SKIP), PIX
++ *   lvcam=6         F2b (1027): cache clean/invalidate around the VFE DMA
++ *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
+  *                   module config (demux/scale/crop/clamp)
+  *                   before the CAMIF, WM0 UB allocation,
+  *                   64x256 frame (valid epoch for the reg_update),
+@@ -114,6 +115,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern void flush_dcache64(addr64_t addr, unsigned length, int phys);
+ 
+ #define CAM_NITEMS(a)   (sizeof(a) / sizeof((a)[0]))
+ 
+@@ -1668,6 +1670,10 @@ cam_f2b(void)
+ 	pa = ptoa_64(pn);
+ 	printf("SWEET CAM: F2b: buffer va %#lx pa %#llx size %u\n",
+ 	    (unsigned long)va, (unsigned long long)pa, CAM_VFE_TC_SIZE);
++	/* 1027: KMA_ZERO left the zeros dirty in the CPU cache; clean and
++	 * invalidate now (before the VFE writes DRAM) so a later eviction
++	 * cannot clobber the frame and the reads below fetch from DRAM. */
++	flush_dcache64((addr64_t)va, (unsigned)CAM_VFE_TC_SIZE, 0);
+ 
+ 	cam_wr(vfe, 0x18u, 0x3F7u);
+ 	cam_wait(10);
+@@ -1791,6 +1797,9 @@ cam_f2b(void)
+ 		cam_wait(1);
+ 	}
+ 	printf("SWEET CAM: F2b: irq0 %08x irq1 %08x after %u ms\n", s0, s1, i);
++	/* 1027: give the last DMA beat time to land before reading. */
++	cam_wait(20);
++	flush_dcache64((addr64_t)va, (unsigned)CAM_VFE_TC_SIZE, 0);
+ 	for (i = 0; i < CAM_VFE_TC_SIZE; i += 4u) {
+ 		if (*(volatile uint32_t *)(va + i) != 0) {
+ 			nz++;
