@@ -1,0 +1,109 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 830bd76..30621b8 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -24,9 +24,10 @@
+  *                   this at lvcam=3). 1011 prints one line before every
+  *                   access and gives the flusher 300 ms, so the last line
+  *                   of a frozen boot names the access that wedged it.
+- *   lvcam=6         F2b (1034): RPM GLINK client votes MMSSNOC_AXI_CLK
+- *                   (RPM resource 0x69786d6d id 0) before the VFE run;
+- *                   CB gets QCOM ACTLR and VMID cbndx+2 like stock;
++ *   lvcam=6         F2b (1035): raise vfe0_clk_src from 120 MHz to
++ *                   576 MHz (MMPLL10, stock needs >= 404 MHz), SMMU ATOS
++ *                   translation probe; keeps the RPM MMAXI vote, ACTLR
++ *                   and VMID;
+  *                   cache clean/invalidate around the VFE DMA
+  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
+  *                   module config (demux/scale/crop/clamp)
+@@ -1208,6 +1209,25 @@ cam_smmu_vfe_translate(void)
+ 	    cam_rd(cb, CAM_SMMU_CB_TTBR0 + 4u), cam_rd(cb, CAM_SMMU_CB_TTBR0),
+ 	    cam_rd(cb, CAM_SMMU_CB_MAIR0), cam_rd(cb, CAM_SMMU_CB_SCTLR),
+ 	    cam_rd(cb, CAM_SMMU_CB_FSR));
++	/* 1035: ATOS translation probe (0x80000000 should map to itself). */
++	{
++		uint32_t atsr = 0, parlo, parhi;
++
++		*(volatile uint64_t *)(cb + 0x800u) = 0x80000000ull;
++		__asm__ volatile("dsb sy" ::: "memory");
++		for (i = 0; i < 200u; i++) {
++			atsr = cam_rd(cb, 0x8f0u);
++			if ((atsr & 1u) == 0) {
++				break;
++			}
++			cam_wait(1);
++		}
++		parlo = cam_rd(cb, 0x50u);
++		parhi = cam_rd(cb, 0x54u);
++		printf("SWEET CAM: smmu: cb%u atos 80000000 -> %08x%08x "
++		    "atsr %08x fault %u\n", slot, parhi, parlo, atsr,
++		    parlo & 1u);
++	}
+ 	for (i = 0; i < CAM_NITEMS(sids); i++) {
+ 		id = sids[i];
+ 		found = 0;
+@@ -2066,6 +2086,7 @@ cam_f1(void)
+ #define CAM_MMCC_VFE0_CLK_SRC       0x3600u
+ #define CAM_MMCC_CSI0_CLK_SRC       0x3090u
+ #define CAM_CFG_VFE0_120MHZ         0x0609u  /* div 5 (field 9), src GPLL0=6 */
++#define CAM_CFG_VFE0_576MHZ         0x0401u  /* div 1 (field 1), src MMPLL10=4 */
+ #define CAM_CFG_CSI0_200MHZ         0x0505u  /* div 3 (field 5), src GPLL0=5 */
+ #define CAM_CSID0_OFF               0x00030000u
+ 
+@@ -2213,6 +2234,42 @@ static const uint32_t cam_vfe_ds[17] = {
+     0x00000110u
+ };
+ 
++/* 1035: VFE0 core clock from MMPLL10 at 576 MHz (stock requests 404 MHz
++ * in the DTB; at 120 MHz the WM stalls/errors). Same MMPLL10 setup as the
++ * MCLK path in F1; then vfe0_clk_src = MMPLL10 / 1 (CFG 0x0401). */
++static void
++cam_vfe_clk_576(void)
++{
++	uint32_t v;
++	unsigned i;
++
++	printf("SWEET CAM: F2b: MMPLL10 576 MHz -> vfe0_clk_src\n");
++	cam_wr(mmcc, CAM_MMCC_MMPLL10_L_VAL, 0x1eu);
++	cam_wr(mmcc, CAM_MMCC_MMPLL10_CONFIG_CTL, 0x00004289u);
++	v = cam_rd(mmcc, CAM_MMCC_MMPLL10_USER_CTL);
++	cam_wr(mmcc, CAM_MMCC_MMPLL10_USER_CTL, v | CAM_PLL_USER_MAIN_OUT);
++	v = cam_rd(mmcc, CAM_MMCC_MMPLL10_MODE);
++	cam_wr(mmcc, CAM_MMCC_MMPLL10_MODE, v | CAM_PLL_BYPASSNL);
++	cam_spin_us(5);
++	v = cam_rd(mmcc, CAM_MMCC_MMPLL10_MODE);
++	cam_wr(mmcc, CAM_MMCC_MMPLL10_MODE, v | CAM_PLL_RESET_N);
++	for (i = 0; i < 1000u; i++) {
++		if (cam_rd(mmcc, CAM_MMCC_MMPLL10_MODE) & CAM_PLL_LOCK_DET) {
++			break;
++		}
++		cam_wait(1);
++	}
++	if (i == 1000u) {
++		printf("SWEET CAM: F2b: MMPLL10 did not lock (mode %08x)\n",
++		    cam_rd(mmcc, CAM_MMCC_MMPLL10_MODE));
++		return;
++	}
++	v = cam_rd(mmcc, CAM_MMCC_MMPLL10_MODE);
++	cam_wr(mmcc, CAM_MMCC_MMPLL10_MODE, v | CAM_PLL_OUTCTRL);
++	printf("SWEET CAM: F2b: MMPLL10 mode %08x (locked)\n",
++	    cam_rd(mmcc, CAM_MMCC_MMPLL10_MODE));
++}
++
+ /*
+  * 1018, F2b: VFE48 TESTGEN -> WM0 -> DRAM. The stock driver's own test
+  * generator feeds the CAMIF/PIX path, so no CSID or sensor is needed to
+@@ -2248,8 +2305,12 @@ cam_f2b(void)
+ 		(void)cam_poll(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR,
+ 		    CAM_GDSC_PWR_ON, CAM_GDSC_PWR_ON, 20);
+ 	}
+-	cam_rcg_on(CAM_MMCC_VFE0_CLK_SRC, CAM_CFG_VFE0_120MHZ);
++	cam_vfe_clk_576();
++	cam_rcg_on(CAM_MMCC_VFE0_CLK_SRC, CAM_CFG_VFE0_576MHZ);
+ 	cam_rcg_on(CAM_MMCC_CSI0_CLK_SRC, CAM_CFG_CSI0_200MHZ);
++	printf("SWEET CAM: F2b: vfe0_src cmd %08x cfg %08x\n",
++	    cam_rd(mmcc, CAM_MMCC_VFE0_CLK_SRC),
++	    cam_rd(mmcc, CAM_MMCC_VFE0_CLK_SRC + 4u));
+ 	(void)cam_branch_on(0x3668u);
+ 	(void)cam_branch_on(0x36a8u);
+ 	(void)cam_branch_on(0x3720u);
