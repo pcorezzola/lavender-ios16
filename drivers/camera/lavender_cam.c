@@ -24,7 +24,8 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2b (1027): cache clean/invalidate around the VFE DMA
+ *   lvcam=6         F2b (1028): RDI_CFG_0 MIPI enable bits (0x3) + WM0 dump,
+ *                   cache clean/invalidate around the VFE DMA
  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
  *                   module config (demux/scale/crop/clamp)
  *                   before the CAMIF, WM0 UB allocation,
@@ -1710,7 +1711,8 @@ cam_f2b(void)
 	 * v_blank/bayer/unicolor registers and 0x46C (CAMIF_MIPI_RAW = 0). */
 	v = cam_rd(vfe, 0x88u);
 	cam_wr(vfe, 0x88u, v | (4u << 9));
-	cam_wr(vfe, 0x46Cu, cam_rd(vfe, 0x46Cu) | 0x0u);
+	/* 1028: RDI_CFG_0 MIPI enable bits (mainline RDI_CFG_x_MIPI_EN_BITS = 3) */
+	cam_wr(vfe, 0x46Cu, cam_rd(vfe, 0x46Cu) | 0x3u);
 	cam_wr(vfe, 0xC70u, (1u << 16) | 0x20u);
 	cam_wr(vfe, 0xC78u, 0x0u);
 
@@ -1809,6 +1811,13 @@ cam_f2b(void)
 	    "%08x\n", nz, CAM_VFE_TC_SIZE / 4u,
 	    *(volatile uint32_t *)(va), *(volatile uint32_t *)(va + 4),
 	    *(volatile uint32_t *)(va + 8), *(volatile uint32_t *)(va + 12));
+	printf("SWEET CAM: F2b: wm0 a0 %08x a4 %08x a8 %08x ac %08x b0 %08x "
+	    "b4 %08x b8 %08x bc %08x c0 %08x c4 %08x c8 %08x 338 %08x "
+	    "46c %08x\n", cam_rd(vfe, 0xA0u), cam_rd(vfe, 0xA4u),
+	    cam_rd(vfe, 0xA8u), cam_rd(vfe, 0xACu), cam_rd(vfe, 0xB0u),
+	    cam_rd(vfe, 0xB4u), cam_rd(vfe, 0xB8u), cam_rd(vfe, 0xBCu),
+	    cam_rd(vfe, 0xC0u), cam_rd(vfe, 0xC4u), cam_rd(vfe, 0xC8u),
+	    cam_rd(vfe, 0x338u), cam_rd(vfe, 0x46Cu));
 
 	v = cam_rd(vfe, 0xCECu);
 	cam_wr(vfe, 0xCECu, v & ~0x2u);
