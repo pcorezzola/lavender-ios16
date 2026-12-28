@@ -24,7 +24,8 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2b (1024): WM0 UB allocation before the CAMIF enable,
+ *   lvcam=6         F2b (1025): PIX module config (demux/scale/crop/clamp)
+ *                   before the CAMIF, WM0 UB allocation,
  *                   64x256 frame (valid epoch for the reg_update),
  *                   VFE48 0xca10000, line-based WM0 (frame_based=0,
  *                   WR_IMAGE_SIZE 0x1002f, WR_BUFFER_CFG 0x400bf), reload_wm
@@ -1732,6 +1733,34 @@ cam_f2b(void)
 		cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u);
 	}
 	cam_wr(vfe, 0xA0u + 0x18u, (576u << 16) | (1184u - 1u));
+	/* 1025: VFE48 PIX module config as mainline camss-vfe-4-8 does for a
+	 * 64x256 RAW8 line: module enables, demux defaults, scale 1:1, crop
+	 * full frame, clamp. Without these the xbar gets no pixels. */
+	v = cam_rd(vfe, 0x40u);
+	cam_wr(vfe, 0x40u, v | 0xCu);
+	v = cam_rd(vfe, 0x4Cu);
+	cam_wr(vfe, 0x4Cu, v | 0x6u);
+	cam_wr(vfe, 0x560u, 0x3u);
+	cam_wr(vfe, 0x564u, 0x00800080u);
+	cam_wr(vfe, 0x568u, 0x00800080u);
+	cam_wr(vfe, 0x574u, 0xc9cau);
+	cam_wr(vfe, 0x578u, 0xc9cau);
+	cam_wr(vfe, 0x91Cu, 0x3u);
+	cam_wr(vfe, 0x920u, 0x003F003Fu);
+	cam_wr(vfe, 0x924u, 0x30020000u);
+	cam_wr(vfe, 0x934u, 0x00FF00FFu);
+	cam_wr(vfe, 0x938u, 0x30020000u);
+	cam_wr(vfe, 0x948u, 0x3u);
+	cam_wr(vfe, 0x94Cu, 0x001F003Fu);
+	cam_wr(vfe, 0x950u, 0x30041084u);
+	cam_wr(vfe, 0x960u, 0x00FF00FFu);
+	cam_wr(vfe, 0x964u, 0x30020000u);
+	cam_wr(vfe, 0x974u, 0x0000003Fu);
+	cam_wr(vfe, 0x978u, 0x000000FFu);
+	cam_wr(vfe, 0x97Cu, 0x0000001Fu);
+	cam_wr(vfe, 0x980u, 0x000000FFu);
+	cam_wr(vfe, 0x984u, 0x00FFFFFFu);
+	cam_wr(vfe, 0x988u, 0x00000000u);
 	/* 1020: stock update_camif_state(ENABLE_CAMIF): enable the CAMIF
 	 * IRQs (0x1F/0x91), 0x47C vfe_en bit6, CAMIF start 0x478 = 4 then 1,
 	 * testgen GO 0xC58 = 1, WM0 CGC override and one more reg update. */
