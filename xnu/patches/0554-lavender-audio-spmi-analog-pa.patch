@@ -1,0 +1,128 @@
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index 23ccc0a..943316e 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -2971,38 +2971,68 @@ pm660l_update(uint16_t reg, uint8_t mask, uint8_t val)
+  * widget): analog clock on, VBAT LDO/power stage, RX_EAR enable, then the
+  * SPKR_DRV_CTL power-up and the PA enable bit.
+  */
++/* Write a PM660L register, then read it back and log the result. */
++static void
++pm660l_wr(uint16_t reg, uint8_t mask, uint8_t val, const char *what)
++{
++	uint8_t v = 0;
++	int e = pm660l_update(reg, mask, val);
++
++	(void)sweet_spmi_lavender_read(3, 0xf000u + reg, &v);
++	printf("SWEET AUDIO: PM660L w %04x m %02x v %02x -> %02x (%d) %s\n",
++	    reg, mask, val, v, e, what);
++}
++
++/*
++ * F4: vendor PM660L speaker power-up for codec version 2.0 (CAJON_2_0):
++ * clock block, msm_anlg_cdc_boost_on (SEC_ACCESS, PERPH_RESET_CTL3,
++ * CURRENT_LIMIT 0xA2, SPKR_DRV*, SLOPE_COMP, DAC/OCP, BOOST_EN_CTL) and
++ * the SPK PA PRE/POST_PMU sequence.
++ */
+ static void
+ audio_pm660l_speaker(void)
+ {
+ 	if (audio_step != 14) {
+ 		return;
+ 	}
+-	audio_announce("PM660L clock block + speaker PA/boost enable");
+-	/* The audio_ext_clk MCLK enable register (qcom,mclk-clk-reg). */
++	audio_announce("PM660L clock block + speaker boost/PA enable (vendor 2.0)");
+ 	audio_wr(mclk, 0x18, 1);
+ 	printf("SWEET AUDIO: LPASS MCLK 0x15020018 -> %08x\n",
+ 	    audio_rd(mclk, 0x18));
+ 	audio_wait(5);
+-	(void)pm660l_update(0x0146, 0x30, 0x30);   /* MASTER_BIAS_CTL */
+-	(void)pm660l_update(0x0046, 0x80, 0x80);   /* CDC_RST_CTL */
+-	(void)pm660l_update(0x0048, 0x0c, 0x0c);   /* CDC_TOP_CLK_CTL */
++	pm660l_wr(0x0146, 0xff, 0x30, "MASTER_BIAS_CTL=0x30");
++	pm660l_wr(0x0046, 0x80, 0x80, "CDC_RST_CTL");
++	pm660l_wr(0x0048, 0x0c, 0x0c, "CDC_TOP_CLK_CTL");
+ 	audio_wait(2);
+-	/* Vendor DAPM "SPK DAC": SPKR_DAC_CTL bit 7 = 0 enables the DAC; the
+-	 * current limit goes back to the vendor default 0x82. */
+-	(void)pm660l_update(0x00b0, 0x03, 0x03);   /* SPKR_DAC_CTL */
+-	(void)pm660l_update(0x00c0, 0x82, 0x82);   /* CURRENT_LIMIT */
++	/* msm_anlg_cdc_boost_on, version >= CAJON_2_0 */
++	pm660l_wr(0x00da, 0x0f, 0x0f, "DIGITAL_PERPH_RESET_CTL3");
++	pm660l_wr(0x01d0, 0xff, 0xa5, "ANALOG_SEC_ACCESS=0xA5");
++	pm660l_wr(0x01da, 0xff, 0x0f, "ANALOG_PERPH_RESET_CTL3");
++	pm660l_wr(0x01c0, 0xff, 0xa2, "CURRENT_LIMIT=0xA2");
++	pm660l_wr(0x01b2, 0x69, 0x69, "SPKR_DRV_CTL|=0x69");
++	pm660l_wr(0x01b7, 0x01, 0x01, "SPKR_DRV_DBG|=0x01");
++	pm660l_wr(0x01c4, 0x88, 0x88, "SLOPE_COMP_IP_ZERO|=0x88");
++	pm660l_wr(0x01b0, 0x03, 0x03, "SPKR_DAC_CTL|=0x03");
++	pm660l_wr(0x01b4, 0xe1, 0xe1, "SPKR_OCP_CTL|=0xE1");
++	pm660l_wr(0x01c3, 0x40, 0x00, "BOOST_EN_CTL clear 0x40");
++	pm660l_wr(0x004a, 0x20, 0x20, "DIG_CLK_CTL|=0x20");
++	pm660l_wr(0x01c3, 0x80, 0x80, "BOOST_EN_CTL|=0x80");
+ 	audio_wait(1);
+-	(void)pm660l_update(0x0049, 0x10, 0x10);   /* CDC_ANA_CLK_CTL */
+-	(void)pm660l_update(0x01b5, 0x01, 0x01);   /* SPKR_PWRSTG_CTL */
++	pm660l_wr(0x01c3, 0x40, 0x40, "BOOST_EN_CTL|=0x40");
+ 	audio_wait(2);
+-	(void)pm660l_update(0x01b5, 0xe0, 0xe0);
+-	(void)pm660l_update(0x019e, 0x01, 0x01);   /* RX_EAR_CTL */
++	printf("SWEET AUDIO: PM660L boost sequence done\n");
++	/* SPK PA PRE_PMU / POST_PMU */
++	pm660l_wr(0x0049, 0x10, 0x10, "ANA_CLK_CTL|=0x10");
++	pm660l_wr(0x01b5, 0x01, 0x01, "SPKR_PWRSTG_CTL|=0x01");
+ 	audio_wait(2);
+-	(void)pm660l_update(0x01b2, 0xef, 0xef);   /* SPKR_DRV_CTL */
+-	(void)pm660l_update(0x01b2, 0x80, 0x80);   /* SPK PA enable */
++	pm660l_wr(0x01b5, 0xe0, 0xe0, "SPKR_PWRSTG_CTL|=0xE0");
++	pm660l_wr(0x019e, 0x01, 0x01, "RX_EAR_CTL|=0x01");
++	audio_wait(2);
++	pm660l_wr(0x01b2, 0xef, 0xef, "SPKR_DRV_CTL|=0xEF");
++	pm660l_wr(0x01b2, 0x80, 0x80, "SPK PA enable bit7");
++	pm660l_wr(0x01b0, 0x80, 0x80, "SPK DAC enable bit7");
+ 	printf("SWEET AUDIO: PM660L speaker PA writes done\n");
+ }
+-
+ /*
+  * F4 read-only: the PM660L clock-block and speaker registers plus the LPASS
+  * MCLK/pinctrl state, so the next write sequence is based on what is on.
+@@ -3117,9 +3147,9 @@ audio_dig_early_init(void)
+ 	audio_wr8(codec, 0x00c, 0x33);   /* 48k, 16-bit, RX I2S clock on */
+ 	printf("SWEET AUDIO: DIG w 0a4 (TOP 9.6)\n");
+ 	audio_wr8(codec, 0x0a4, 0x01);   /* TOP_CTL: 9.6 MHz MCLK */
+-	printf("SWEET AUDIO: DIG w 094/198/09c\n");
++	printf("SWEET AUDIO: DIG w 094/198=05/09c\n");
+ 	audio_wr8(codec, 0x094, 0x00);   /* RX3_B6_CTL: unmute */
+-	audio_wr8(codec, 0x198, 0x03);   /* CONN_RX3_B1: INP1 = RX3 */
++	audio_wr8(codec, 0x198, 0x05);   /* CONN_RX3_B1: INP1 = RX3 (mux idx 5) */
+ 	audio_wr8(codec, 0x09c, 0x00);   /* RX3_VOL: 0 dB */
+ 	audio_wait(2);
+ 	printf("SWEET AUDIO: DIG init 01c=%02x 024=%02x 028=%02x 00c=%02x "
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index 396210d..98a29eb 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -278,15 +278,17 @@ sweet_spmi_lavender_write(unsigned sid, unsigned addr, uint8_t val)
+ 	vm_offset_t chan;
+ 	uint32_t cmd, status;
+ 
+-	if (lsp_init() != 0 || sid != 3 || (addr >> 8) != 0xf0) {
++	if (lsp_init() != 0 || sid != 3 ||
++	    ((addr >> 8) != 0xf0 && (addr >> 8) != 0xf1)) {
+ 		return -1;
+ 	}
+ 	uint8_t lo = (uint8_t)(addr & 0xffu);
+ 	bool allowed = (lo >= 0x70u && lo <= 0x72u) || lo == 0x46u ||
+-	    lo == 0x48u || lo == 0x49u || lo == 0x9eu || lo == 0xb0u ||
+-	    lo == 0xb2u || lo == 0xb3u || lo == 0xb4u || lo == 0xb5u ||
+-	    lo == 0xb6u || lo == 0xc0u || lo == 0xc1u || lo == 0xc3u ||
+-	    addr == 0xf146u;
++	    lo == 0x48u || lo == 0x49u || lo == 0x4au || lo == 0x9eu ||
++	    lo == 0xb0u || lo == 0xb2u || lo == 0xb3u || lo == 0xb4u ||
++	    lo == 0xb5u || lo == 0xb6u || lo == 0xb7u || lo == 0xc0u ||
++	    lo == 0xc1u || lo == 0xc3u || lo == 0xc4u || lo == 0xd0u ||
++	    lo == 0xdau;
+ 	if (!allowed) {
+ 		return -1;
+ 	}

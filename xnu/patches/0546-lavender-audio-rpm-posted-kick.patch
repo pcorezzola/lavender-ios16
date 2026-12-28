@@ -1,0 +1,50 @@
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index 1b7955a..1ce2f38 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -141,6 +141,9 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ #define RPM_KEY_SWEN        0x6e657773u
+ #define RPM_KEY_UV          0x00007675u
+ #define RPM_KEY_MA          0x0000616du
++#ifndef VM_WIMG_POSTED
++#define VM_WIMG_POSTED      0x27u
++#endif
+ #define Q6SS_PA             0x15700000u
+ #define Q6SS_SIZE           0x00001000u
+ #define LPASS_SMMU_PA       0x05100000u
+@@ -3544,6 +3547,7 @@ audio_rpm_smem_probe(void)
+ 
+ struct rpm_s4_state {
+ 	vm_offset_t va;
++	vm_offset_t apcs_posted;
+ 	uint32_t tx_off, tx_len, rx_off, rx_len;
+ 	uint32_t tx_head, rx_tail;
+ 	uint32_t ri_id[RPM_RI_MAX], ri_size[RPM_RI_MAX], ri_used[RPM_RI_MAX];
+@@ -3620,7 +3624,15 @@ rpm_tx_frame(struct rpm_s4_state *s, const void *hdr, uint32_t hlen,
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	printf("SWEET AUDIO: RPM tx head write %x\n", s->tx_head);
+ 	audio_wr(s->va, s->tx_off + 4, s->tx_head);
+-	printf("SWEET AUDIO: RPM tx head written, kick skipped (polling only)\n");
++	printf("SWEET AUDIO: RPM tx head written, kick posted\n");
++	if (s->apcs_posted != 0) {
++		__asm__ volatile("dmb ishst" ::: "memory");
++		*(volatile uint32_t *)(s->apcs_posted + 0x008) =
++		    1u << RPM_IRQ_BIT;
++		printf("SWEET AUDIO: RPM tx kicked posted\n");
++	} else {
++		printf("SWEET AUDIO: RPM tx no posted APCS, kick skipped\n");
++	}
+ 	s->tx_msgs++;
+ 	return 1;
+ }
+@@ -3821,6 +3833,10 @@ rpm_glink_open(struct rpm_s4_state *s)
+ 		printf("SWEET AUDIO: RPM GLINK map failed\n");
+ 		return 0;
+ 	}
++	s->apcs_posted = ml_io_map_unmappable(APCS_IPC_PA, APCS_IPC_SIZE,
++	    VM_WIMG_POSTED);
++	printf("SWEET AUDIO: RPM APCS posted map %lx\n",
++	    (unsigned long)s->apcs_posted);
+ 	printf("SWEET AUDIO: RPM TOC read start\n");
+ 	magic = audio_rd(s->va, toc);
+ 	count = audio_rd(s->va, toc + 4);

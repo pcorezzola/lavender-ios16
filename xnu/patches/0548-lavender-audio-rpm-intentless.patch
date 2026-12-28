@@ -1,0 +1,89 @@
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index 243ed2a..4ed0383 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -3923,42 +3923,10 @@ rpm_glink_open(struct rpm_s4_state *s)
+ 		return 0;
+ 	}
+ 
+-	{
+-		struct {
+-			struct glink_msg m;
+-			uint32_t pair[4];
+-		} __attribute__((packed)) in;
+-
+-		memset(&in, 0, sizeof(in));
+-		in.m.cmd = GCMD_INTENT;
+-		in.m.p1 = RPM_LCID;
+-		in.m.p2 = 2;
+-		in.pair[0] = 256;
+-		in.pair[1] = 1;
+-		in.pair[2] = 256;
+-		in.pair[3] = 2;
+-		(void)rpm_tx_frame(s, &in, sizeof(in), NULL, 0);
+-	}
+-	for (t = 0; t < 2000 && s->ri_count == 0; t += 10) {
+-		rpm_rx_poll(s);
+-		audio_wait(10);
+-	}
+-	printf("SWEET AUDIO: RPM GLINK remote intents %u after %u ms\n",
+-	    s->ri_count, t);
+-	if (s->ri_count == 0) {
+-		memset(&m, 0, sizeof(m));
+-		m.cmd = GCMD_RX_INTENT_REQ;
+-		m.p1 = RPM_LCID;
+-		m.p2 = 128;
+-		(void)rpm_tx_frame(s, &m, sizeof(m), NULL, 0);
+-		for (t = 0; t < 1000 && s->ri_count == 0; t += 10) {
+-			rpm_rx_poll(s);
+-			audio_wait(10);
+-		}
+-		printf("SWEET AUDIO: RPM GLINK remote intents %u after req\n",
+-		    s->ri_count);
+-	}
+-	return s->ri_count != 0;
++	/* The stock glink_rpm_native transport sets einfo->intentless = true:
++	 * no INTENT exchange and no RX_INTENT_REQ; TX_DATA uses p2 = 0. */
++	printf("SWEET AUDIO: RPM GLINK is intentless (stock intentless=true); skipping intents\n");
++	return 1;
+ }
+ 
+ static int
+@@ -3969,23 +3937,12 @@ rpm_reg_write(struct rpm_s4_state *s, uint32_t key, uint32_t value)
+ 	uint32_t *w = (uint32_t *)(frame + sizeof(*h));
+ 	uint32_t id = ++s->msg_id;
+ 	uint32_t prev_ack = s->ack_seen, prev_err = s->err_seen;
+-	int idx = -1;
+ 	uint32_t t;
+ 
+-	for (uint32_t i = 0; i < s->ri_count; i++) {
+-		if (!s->ri_used[i]) {
+-			idx = (int)i;
+-			break;
+-		}
+-	}
+-	if (idx < 0) {
+-		printf("SWEET AUDIO: RPM no free remote intent\n");
+-		return 0;
+-	}
+ 	memset(frame, 0, sizeof(frame));
+ 	h->m.cmd = GCMD_TX_DATA;
+ 	h->m.p1 = RPM_LCID;
+-	h->m.p2 = s->ri_id[idx];
++	h->m.p2 = 0;      /* intentless RPM GLINK: no remote RX intent */
+ 	h->chunk = 40;
+ 	h->left = 0;
+ 	w[0] = RPM_SVC_REQUEST;     /* qcom_rpm_header.service_type */
+@@ -3998,10 +3955,9 @@ rpm_reg_write(struct rpm_s4_state *s, uint32_t key, uint32_t value)
+ 	w[7] = key;
+ 	w[8] = 4;
+ 	w[9] = value;
+-	s->ri_used[idx] = 1;
+ 	(void)rpm_tx_frame(s, frame, sizeof(*h) + 40, NULL, 0);
+-	printf("SWEET AUDIO: RPM -> S4 key %08x val %u msg %u intent %u\n",
+-	    key, value, id, s->ri_id[idx]);
++	printf("SWEET AUDIO: RPM -> S4 key %08x val %u msg %u (intentless)\n",
++	    key, value, id);
+ 	for (t = 0; t < 1500; t += 10) {
+ 		rpm_rx_poll(s);
+ 		if (s->ack_seen > prev_ack || s->err_seen > prev_err) {

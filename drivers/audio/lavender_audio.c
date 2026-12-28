@@ -47,9 +47,9 @@
  *                   peripheral 0xf0) read-only
  *   lavaud=9        also test the guarded SPMI write path on the PM660L DIG
  *                   spare register 0xf070 (write/read-back/restore)
- *   lavaud=10       also configure and start the AFE INT4_MI2S_RX port 0x1036
+ *   lavaud=10       also configure and start the AFE INT0_MI2S_RX port 0x102E
  *                   over APR (I2S 48 kHz/16-bit/SD0, then DEVICE_START)
- *   lavaud=11       also open an ADM playback device path (COPP) to 0x1036
+ *   lavaud=11       also open an ADM playback device path (COPP) to 0x102E
  *   lavaud=12       also open the ASM stream, route it to the COPP, set the
  *                   media format and run it
  *   lavaud=13       also map a 16 KiB tone buffer and write it with ASM
@@ -141,6 +141,9 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 #define RPM_KEY_SWEN        0x6e657773u
 #define RPM_KEY_UV          0x00007675u
 #define RPM_KEY_MA          0x0000616du
+#ifndef VM_WIMG_POSTED
+#define VM_WIMG_POSTED      0x27u
+#endif
 #define Q6SS_PA             0x15700000u
 #define Q6SS_SIZE           0x00001000u
 #define LPASS_SMMU_PA       0x05100000u
@@ -336,12 +339,13 @@ struct smp2p_entry {
 #define AFE_PARAM_ID_I2S_CONFIG        0x0001020Du
 #define AFE_MODULE_CLOCK_SET           0x0001028Fu
 #define AFE_PARAM_ID_CLOCK_SET         0x00010290u
-#define AFE_CLK_INT4_MI2S_IBIT         0x00000113u
+#define AFE_CLK_INT0_MI2S_IBIT         0x0000010Fu
+#define AFE_CLK_INT_MCLK_0             0x00000305u
 #define AFE_CLK_INT_MCLK_1             0x00000306u
 #define AFE_CLK_SWR_NPL                0x00000307u
 #define AFE_CLK_MCLK_1                 0x00000300u
 #define AFE_PARAM_ID_LPASS_CORE_SHARED_CLOCK 0x0001028Cu
-#define AFE_PORT_INT4_MI2S_RX          0x1036u
+#define AFE_PORT_INT0_MI2S_RX          0x102Eu
 
 /* ADM, F6: the playback device path (COPP) to the AFE port. */
 #define APR_SVC_ASM                    7u
@@ -2557,7 +2561,7 @@ audio_glink_apr(void)
 static void audio_dig_early_init(void);
 
 /*
- * F5: AFE INT4_MI2S_RX. SET_PARAM_V2 carries the I2S configuration (48 kHz,
+ * F5: AFE INT0_MI2S_RX (0x102E, internal codec). SET_PARAM_V2 carries the I2S configuration (48 kHz,
  * 16-bit, SD0, stereo, internal WS), then DEVICE_START starts the port.
  */
 static void
@@ -2579,7 +2583,7 @@ audio_afe_port(void)
 	} __attribute__((packed)) pkt;
 	struct {
 		uint16_t port_id, reserved;
-	} __attribute__((packed)) start = { AFE_PORT_INT4_MI2S_RX, 0 };
+	} __attribute__((packed)) start = { AFE_PORT_INT0_MI2S_RX, 0 };
 	struct {
 		uint16_t port_id, payload_size;
 		uint32_t mem[3];
@@ -2600,7 +2604,7 @@ audio_afe_port(void)
 	if (audio_step < 10) {
 		return;
 	}
-	audio_announce("AFE INT4_MI2S_RX (0x1036) clock, I2S config and start");
+	audio_announce("AFE INT0_MI2S_RX (0x102E) clock, I2S config and start");
 
 	/* The MI2S bit clock: 48 kHz * 16 bits * 2 channels = 1.536 MHz. */
 	memset(&clk_pkt, 0, sizeof(clk_pkt));
@@ -2609,7 +2613,7 @@ audio_afe_port(void)
 	clk_pkt.param = AFE_PARAM_ID_CLOCK_SET;
 	clk_pkt.size = sizeof(clk_pkt.clk);
 	clk_pkt.clk.version = 1;
-	clk_pkt.clk.id = AFE_CLK_INT4_MI2S_IBIT;
+	clk_pkt.clk.id = AFE_CLK_INT0_MI2S_IBIT;
 	clk_pkt.clk.hz = 48000 * 16 * 2;
 	clk_pkt.clk.attribute = 4;      /* INVERT_COUPLE_NO */
 	clk_pkt.clk.root = 0;
@@ -2621,10 +2625,10 @@ audio_afe_port(void)
 		}
 		audio_wait(10);
 	}
-	printf("SWEET AUDIO: AFE MI2S clock 0x113 at %u Hz sent\n", 1536000u);
+	printf("SWEET AUDIO: AFE INT0 MI2S clock 0x10F at %u Hz sent\n", 1536000u);
 
 	memset(&pkt, 0, sizeof(pkt));
-	pkt.port_id = AFE_PORT_INT4_MI2S_RX;
+	pkt.port_id = AFE_PORT_INT0_MI2S_RX;
 	pkt.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
 	pkt.param = AFE_PARAM_ID_I2S_CONFIG;
 	pkt.size = sizeof(pkt.cfg);
@@ -2646,7 +2650,7 @@ audio_afe_port(void)
 		}
 		audio_wait(10);
 	}
-	printf("SWEET AUDIO: AFE 0x1036 I2S config sent (16-bit 48k SD0)\n");
+	printf("SWEET AUDIO: AFE 0x102E I2S config sent (16-bit 48k SD0 stereo)\n");
 
 	if (!glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_DEVICE_START,
 	    &start, sizeof(start), 4)) {
@@ -2658,7 +2662,7 @@ audio_afe_port(void)
 		}
 		audio_wait(10);
 	}
-	printf("SWEET AUDIO: AFE 0x1036 start sent (tx %u rx %u)\n",
+	printf("SWEET AUDIO: AFE 0x102E start sent (tx %u rx %u)\n",
 	    glink_tx_msgs, glink_rx_msgs);
 
 	/*
@@ -2674,10 +2678,11 @@ audio_afe_port(void)
 	} sdw_clks[] = {
 		{ AFE_CLK_SWR_NPL, 153600000u },
 		{ AFE_CLK_INT_MCLK_1, 9600000u },
+		{ AFE_CLK_INT_MCLK_0, 9600000u },
 		{ AFE_CLK_MCLK_1, 11289600u },
 	};
 
-	for (uint32_t ci = 0; ci < 3; ci++) {
+	for (uint32_t ci = 0; ci < 4; ci++) {
 		uint32_t id = sdw_clks[ci].id;
 		uint32_t hz = sdw_clks[ci].hz;
 
@@ -2707,7 +2712,7 @@ audio_afe_port(void)
 	/* Stock afe_enable_lpass_core_shared_clock: unlocks the LPASS core
 	 * clock that the SWR master / digital codec need, in-band on the port. */
 	memset(&sc, 0, sizeof(sc));
-	sc.port_id = AFE_PORT_INT4_MI2S_RX;
+	sc.port_id = AFE_PORT_INT0_MI2S_RX;
 	sc.payload_size = 12 + 8;
 	sc.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
 	sc.param = AFE_PARAM_ID_LPASS_CORE_SHARED_CLOCK;
@@ -2726,7 +2731,7 @@ audio_afe_port(void)
 	/* Stock afe_set_lpass_internal_digital_codec_clock: the digital codec
 	 * root clock (11.2896 MHz, DIGT_CDC_ROOT). */
 	memset(&dc, 0, sizeof(dc));
-	dc.port_id = AFE_PORT_INT4_MI2S_RX;
+	dc.port_id = AFE_PORT_INT0_MI2S_RX;
 	dc.payload_size = 12 + 12;
 	dc.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
 	dc.param = 0x00010239u;   /* AFE_PARAM_ID_INTERNAL_DIGIATL_CDC_CLK */
@@ -2765,14 +2770,14 @@ audio_adm_open(void)
 	if (audio_step < 11) {
 		return;
 	}
-	audio_announce("ADM device open (COPP) for INT4_MI2S_RX 0x1036");
+	audio_announce("ADM device open (COPP) for INT0_MI2S_RX 0x102E");
 	memset(&open, 0, sizeof(open));
 	open.mode = ADM_PATH_PLAYBACK;
-	open.endpoint1 = AFE_PORT_INT4_MI2S_RX;
+	open.endpoint1 = AFE_PORT_INT0_MI2S_RX;
 	open.endpoint2 = 0xffff;
 	open.topology = ADM_TOPOLOGY_NONE;
 	open.channels = 2;
-	open.bits = 24;
+	open.bits = 16;
 	open.rate = 48000;
 	open.map[0] = 1;                /* PCM_CHANNEL_FL */
 	open.map[1] = 2;                /* PCM_CHANNEL_FR */
@@ -2786,7 +2791,7 @@ audio_adm_open(void)
 		}
 		audio_wait(10);
 	}
-	printf("SWEET AUDIO: ADM open for 0x1036 sent (tx %u rx %u)\n",
+	printf("SWEET AUDIO: ADM open for 0x102E sent (tx %u rx %u)\n",
 	    glink_tx_msgs, glink_rx_msgs);
 }
 
@@ -2966,38 +2971,68 @@ pm660l_update(uint16_t reg, uint8_t mask, uint8_t val)
  * widget): analog clock on, VBAT LDO/power stage, RX_EAR enable, then the
  * SPKR_DRV_CTL power-up and the PA enable bit.
  */
+/* Write a PM660L register, then read it back and log the result. */
+static void
+pm660l_wr(uint16_t reg, uint8_t mask, uint8_t val, const char *what)
+{
+	uint8_t v = 0;
+	int e = pm660l_update(reg, mask, val);
+
+	(void)sweet_spmi_lavender_read(3, 0xf000u + reg, &v);
+	printf("SWEET AUDIO: PM660L w %04x m %02x v %02x -> %02x (%d) %s\n",
+	    reg, mask, val, v, e, what);
+}
+
+/*
+ * F4: vendor PM660L speaker power-up for codec version 2.0 (CAJON_2_0):
+ * clock block, msm_anlg_cdc_boost_on (SEC_ACCESS, PERPH_RESET_CTL3,
+ * CURRENT_LIMIT 0xA2, SPKR_DRV*, SLOPE_COMP, DAC/OCP, BOOST_EN_CTL) and
+ * the SPK PA PRE/POST_PMU sequence.
+ */
 static void
 audio_pm660l_speaker(void)
 {
 	if (audio_step != 14) {
 		return;
 	}
-	audio_announce("PM660L clock block + speaker PA/boost enable");
-	/* The audio_ext_clk MCLK enable register (qcom,mclk-clk-reg). */
+	audio_announce("PM660L clock block + speaker boost/PA enable (vendor 2.0)");
 	audio_wr(mclk, 0x18, 1);
 	printf("SWEET AUDIO: LPASS MCLK 0x15020018 -> %08x\n",
 	    audio_rd(mclk, 0x18));
 	audio_wait(5);
-	(void)pm660l_update(0x0146, 0x30, 0x30);   /* MASTER_BIAS_CTL */
-	(void)pm660l_update(0x0046, 0x80, 0x80);   /* CDC_RST_CTL */
-	(void)pm660l_update(0x0048, 0x0c, 0x0c);   /* CDC_TOP_CLK_CTL */
+	pm660l_wr(0x0146, 0xff, 0x30, "MASTER_BIAS_CTL=0x30");
+	pm660l_wr(0x0046, 0x80, 0x80, "CDC_RST_CTL");
+	pm660l_wr(0x0048, 0x0c, 0x0c, "CDC_TOP_CLK_CTL");
 	audio_wait(2);
-	/* Vendor DAPM "SPK DAC": SPKR_DAC_CTL bit 7 = 0 enables the DAC; the
-	 * current limit goes back to the vendor default 0x82. */
-	(void)pm660l_update(0x00b0, 0x03, 0x03);   /* SPKR_DAC_CTL */
-	(void)pm660l_update(0x00c0, 0x82, 0x82);   /* CURRENT_LIMIT */
+	/* msm_anlg_cdc_boost_on, version >= CAJON_2_0 */
+	pm660l_wr(0x00da, 0x0f, 0x0f, "DIGITAL_PERPH_RESET_CTL3");
+	pm660l_wr(0x01d0, 0xff, 0xa5, "ANALOG_SEC_ACCESS=0xA5");
+	pm660l_wr(0x01da, 0xff, 0x0f, "ANALOG_PERPH_RESET_CTL3");
+	pm660l_wr(0x01c0, 0xff, 0xa2, "CURRENT_LIMIT=0xA2");
+	pm660l_wr(0x01b2, 0x69, 0x69, "SPKR_DRV_CTL|=0x69");
+	pm660l_wr(0x01b7, 0x01, 0x01, "SPKR_DRV_DBG|=0x01");
+	pm660l_wr(0x01c4, 0x88, 0x88, "SLOPE_COMP_IP_ZERO|=0x88");
+	pm660l_wr(0x01b0, 0x03, 0x03, "SPKR_DAC_CTL|=0x03");
+	pm660l_wr(0x01b4, 0xe1, 0xe1, "SPKR_OCP_CTL|=0xE1");
+	pm660l_wr(0x01c3, 0x40, 0x00, "BOOST_EN_CTL clear 0x40");
+	pm660l_wr(0x004a, 0x20, 0x20, "DIG_CLK_CTL|=0x20");
+	pm660l_wr(0x01c3, 0x80, 0x80, "BOOST_EN_CTL|=0x80");
 	audio_wait(1);
-	(void)pm660l_update(0x0049, 0x10, 0x10);   /* CDC_ANA_CLK_CTL */
-	(void)pm660l_update(0x01b5, 0x01, 0x01);   /* SPKR_PWRSTG_CTL */
+	pm660l_wr(0x01c3, 0x40, 0x40, "BOOST_EN_CTL|=0x40");
 	audio_wait(2);
-	(void)pm660l_update(0x01b5, 0xe0, 0xe0);
-	(void)pm660l_update(0x019e, 0x01, 0x01);   /* RX_EAR_CTL */
+	printf("SWEET AUDIO: PM660L boost sequence done\n");
+	/* SPK PA PRE_PMU / POST_PMU */
+	pm660l_wr(0x0049, 0x10, 0x10, "ANA_CLK_CTL|=0x10");
+	pm660l_wr(0x01b5, 0x01, 0x01, "SPKR_PWRSTG_CTL|=0x01");
 	audio_wait(2);
-	(void)pm660l_update(0x01b2, 0xef, 0xef);   /* SPKR_DRV_CTL */
-	(void)pm660l_update(0x01b2, 0x80, 0x80);   /* SPK PA enable */
+	pm660l_wr(0x01b5, 0xe0, 0xe0, "SPKR_PWRSTG_CTL|=0xE0");
+	pm660l_wr(0x019e, 0x01, 0x01, "RX_EAR_CTL|=0x01");
+	audio_wait(2);
+	pm660l_wr(0x01b2, 0xef, 0xef, "SPKR_DRV_CTL|=0xEF");
+	pm660l_wr(0x01b2, 0x80, 0x80, "SPK PA enable bit7");
+	pm660l_wr(0x01b0, 0x80, 0x80, "SPK DAC enable bit7");
 	printf("SWEET AUDIO: PM660L speaker PA writes done\n");
 }
-
 /*
  * F4 read-only: the PM660L clock-block and speaker registers plus the LPASS
  * MCLK/pinctrl state, so the next write sequence is based on what is on.
@@ -3101,14 +3136,31 @@ audio_dig_early_init(void)
 	if (audio_step < 2) {
 		return;
 	}
-		audio_announce("LPASS digital codec ID probe (read only)");
-	printf("SWEET AUDIO: DIG id 000=%02x 004=%02x 008=%02x 00c=%02x "
-	    "024=%02x 028=%02x 0a4=%02x 094=%02x 198=%02x\n",
-	    audio_rd8(codec, 0x000), audio_rd8(codec, 0x004),
-	    audio_rd8(codec, 0x008), audio_rd8(codec, 0x00c),
-	    audio_rd8(codec, 0x024), audio_rd8(codec, 0x028),
+	audio_announce("LPASS digital codec/PDM RX3 init");
+	printf("SWEET AUDIO: DIG w 01c (CDC_CONN)\n");
+	audio_wr8(codec, 0x01c, 0x04);   /* CLK_OTHR_CTL: CDC_CONN */
+	printf("SWEET AUDIO: DIG w 024 (CLK_MCLK)\n");
+	audio_wr8(codec, 0x024, 0x01);   /* CLK_MCLK_CTL: MCLK on */
+	printf("SWEET AUDIO: DIG w 028 (PDM)\n");
+	audio_wr8(codec, 0x028, 0x03);   /* CLK_PDM_CTL: PDM clock on */
+	printf("SWEET AUDIO: DIG w 00c (RX I2S)\n");
+	audio_wr8(codec, 0x00c, 0x33);   /* 48k, 16-bit, RX I2S clock on */
+	printf("SWEET AUDIO: DIG w 0a4 (TOP 9.6)\n");
+	audio_wr8(codec, 0x0a4, 0x01);   /* TOP_CTL: 9.6 MHz MCLK */
+	printf("SWEET AUDIO: DIG w 094/198=05/09c\n");
+	audio_wr8(codec, 0x094, 0x00);   /* RX3_B6_CTL: unmute */
+	audio_wr8(codec, 0x198, 0x05);   /* CONN_RX3_B1: INP1 = RX3 (mux idx 5) */
+	audio_wr8(codec, 0x09c, 0x00);   /* RX3_VOL: 0 dB */
+	printf("SWEET AUDIO: DIG w 020 (CLK_RX_B1 RX3)\n");
+	audio_wr8(codec, 0x020, 0x04);   /* CLK_RX_B1_CTL: RX3 interpolator clock */
+	audio_wait(2);
+	printf("SWEET AUDIO: DIG init 01c=%02x 024=%02x 028=%02x 00c=%02x "
+	    "0a4=%02x 094=%02x 198=%02x 09c=%02x 020=%02x\n",
+	    audio_rd8(codec, 0x01c), audio_rd8(codec, 0x024),
+	    audio_rd8(codec, 0x028), audio_rd8(codec, 0x00c),
 	    audio_rd8(codec, 0x0a4), audio_rd8(codec, 0x094),
-	    audio_rd8(codec, 0x198));
+	    audio_rd8(codec, 0x198), audio_rd8(codec, 0x09c),
+	    audio_rd8(codec, 0x020));
 }
 /* F5 read-only: the LPASS digital codec registers that feed PDM_OUT_RX3. */
 static void
@@ -3544,6 +3596,7 @@ audio_rpm_smem_probe(void)
 
 struct rpm_s4_state {
 	vm_offset_t va;
+	vm_offset_t apcs_posted;
 	uint32_t tx_off, tx_len, rx_off, rx_len;
 	uint32_t tx_head, rx_tail;
 	uint32_t ri_id[RPM_RI_MAX], ri_size[RPM_RI_MAX], ri_used[RPM_RI_MAX];
@@ -3620,7 +3673,15 @@ rpm_tx_frame(struct rpm_s4_state *s, const void *hdr, uint32_t hlen,
 	__asm__ volatile("dsb sy" ::: "memory");
 	printf("SWEET AUDIO: RPM tx head write %x\n", s->tx_head);
 	audio_wr(s->va, s->tx_off + 4, s->tx_head);
-	printf("SWEET AUDIO: RPM tx head written, kick skipped (polling only)\n");
+	printf("SWEET AUDIO: RPM tx head written, kick posted\n");
+	if (s->apcs_posted != 0) {
+		__asm__ volatile("dmb ishst" ::: "memory");
+		*(volatile uint32_t *)(s->apcs_posted + 0x008) =
+		    1u << RPM_IRQ_BIT;
+		printf("SWEET AUDIO: RPM tx kicked posted\n");
+	} else {
+		printf("SWEET AUDIO: RPM tx no posted APCS, kick skipped\n");
+	}
 	s->tx_msgs++;
 	return 1;
 }
@@ -3639,13 +3700,20 @@ rpm_rx_peek(struct rpm_s4_state *s, uint32_t off, void *dst, uint32_t n)
 {
 	uint8_t *d = dst;
 	uint32_t p = s->rx_tail + off;
+	uint32_t i = 0;
 
 	if (p >= s->rx_len) {
 		p -= s->rx_len;
 	}
-	while (n--) {
-		*d++ = audio_rd8(s->va, s->rx_off + 8 + p);
-		if (++p >= s->rx_len) {
+	/* The RPM message RAM only services 32-bit accesses; read words. */
+	while (i < n) {
+		uint32_t w = audio_rd(s->va, s->rx_off + 8 + p);
+		uint32_t take = (n - i) < 4u ? (n - i) : 4u;
+
+		memcpy(d + i, &w, take);
+		i += take;
+		p += 4;
+		if (p >= s->rx_len) {
 			p = 0;
 		}
 	}
@@ -3821,6 +3889,10 @@ rpm_glink_open(struct rpm_s4_state *s)
 		printf("SWEET AUDIO: RPM GLINK map failed\n");
 		return 0;
 	}
+	s->apcs_posted = ml_io_map_unmappable(APCS_IPC_PA, APCS_IPC_SIZE,
+	    VM_WIMG_POSTED);
+	printf("SWEET AUDIO: RPM APCS posted map %lx\n",
+	    (unsigned long)s->apcs_posted);
 	printf("SWEET AUDIO: RPM TOC read start\n");
 	magic = audio_rd(s->va, toc);
 	count = audio_rd(s->va, toc + 4);
@@ -3900,42 +3972,10 @@ rpm_glink_open(struct rpm_s4_state *s)
 		return 0;
 	}
 
-	{
-		struct {
-			struct glink_msg m;
-			uint32_t pair[4];
-		} __attribute__((packed)) in;
-
-		memset(&in, 0, sizeof(in));
-		in.m.cmd = GCMD_INTENT;
-		in.m.p1 = RPM_LCID;
-		in.m.p2 = 2;
-		in.pair[0] = 256;
-		in.pair[1] = 1;
-		in.pair[2] = 256;
-		in.pair[3] = 2;
-		(void)rpm_tx_frame(s, &in, sizeof(in), NULL, 0);
-	}
-	for (t = 0; t < 2000 && s->ri_count == 0; t += 10) {
-		rpm_rx_poll(s);
-		audio_wait(10);
-	}
-	printf("SWEET AUDIO: RPM GLINK remote intents %u after %u ms\n",
-	    s->ri_count, t);
-	if (s->ri_count == 0) {
-		memset(&m, 0, sizeof(m));
-		m.cmd = GCMD_RX_INTENT_REQ;
-		m.p1 = RPM_LCID;
-		m.p2 = 128;
-		(void)rpm_tx_frame(s, &m, sizeof(m), NULL, 0);
-		for (t = 0; t < 1000 && s->ri_count == 0; t += 10) {
-			rpm_rx_poll(s);
-			audio_wait(10);
-		}
-		printf("SWEET AUDIO: RPM GLINK remote intents %u after req\n",
-		    s->ri_count);
-	}
-	return s->ri_count != 0;
+	/* The stock glink_rpm_native transport sets einfo->intentless = true:
+	 * no INTENT exchange and no RX_INTENT_REQ; TX_DATA uses p2 = 0. */
+	printf("SWEET AUDIO: RPM GLINK is intentless (stock intentless=true); skipping intents\n");
+	return 1;
 }
 
 static int
@@ -3946,23 +3986,12 @@ rpm_reg_write(struct rpm_s4_state *s, uint32_t key, uint32_t value)
 	uint32_t *w = (uint32_t *)(frame + sizeof(*h));
 	uint32_t id = ++s->msg_id;
 	uint32_t prev_ack = s->ack_seen, prev_err = s->err_seen;
-	int idx = -1;
 	uint32_t t;
 
-	for (uint32_t i = 0; i < s->ri_count; i++) {
-		if (!s->ri_used[i]) {
-			idx = (int)i;
-			break;
-		}
-	}
-	if (idx < 0) {
-		printf("SWEET AUDIO: RPM no free remote intent\n");
-		return 0;
-	}
 	memset(frame, 0, sizeof(frame));
 	h->m.cmd = GCMD_TX_DATA;
 	h->m.p1 = RPM_LCID;
-	h->m.p2 = s->ri_id[idx];
+	h->m.p2 = 0;      /* intentless RPM GLINK: no remote RX intent */
 	h->chunk = 40;
 	h->left = 0;
 	w[0] = RPM_SVC_REQUEST;     /* qcom_rpm_header.service_type */
@@ -3975,10 +4004,9 @@ rpm_reg_write(struct rpm_s4_state *s, uint32_t key, uint32_t value)
 	w[7] = key;
 	w[8] = 4;
 	w[9] = value;
-	s->ri_used[idx] = 1;
 	(void)rpm_tx_frame(s, frame, sizeof(*h) + 40, NULL, 0);
-	printf("SWEET AUDIO: RPM -> S4 key %08x val %u msg %u intent %u\n",
-	    key, value, id, s->ri_id[idx]);
+	printf("SWEET AUDIO: RPM -> S4 key %08x val %u msg %u (intentless)\n",
+	    key, value, id);
 	for (t = 0; t < 1500; t += 10) {
 		rpm_rx_poll(s);
 		if (s->ack_seen > prev_ack || s->err_seen > prev_err) {
@@ -4000,16 +4028,45 @@ audio_rpm_s4(void)
 	if (audio_step < 1) {
 		return;
 	}
-	audio_announce("RPM GLINK handshake and PM660 S4 vote");
+	audio_announce("RPM GLINK handshake and PM660 S4 vote (single request, paced)");
 	if (!rpm_glink_open(&st)) {
 		printf("SWEET AUDIO: RPM GLINK open failed\n");
 		return;
 	}
+	printf("SWEET AUDIO: RPM GLINK intentless open OK; pausing 1 s before swen\n");
+	audio_wait(1000);
 	(void)rpm_reg_write(&st, RPM_KEY_SWEN, 1);
-	(void)rpm_reg_write(&st, RPM_KEY_UV, 0x1F20C0u);
-	(void)rpm_reg_write(&st, RPM_KEY_MA, 0x3F7A0u);
-	printf("SWEET AUDIO: RPM S4 vote done (acks %u errs %u tx %u rx %u)\n",
+	printf("SWEET AUDIO: RPM S4 swen-only step done (acks %u errs %u tx %u rx %u)\n",
 	    st.ack_seen, st.err_seen, st.tx_msgs, st.rx_msgs);
+}
+
+/*
+ * Read-only SPMI probe of the PM660 S4 SMPS (mainline qcom_spmi-regulator:
+ * PM660 SID 0, S4 base 0x1d00; common regs type 0x04, subtype 0x05,
+ * voltage range 0x40, voltage set 0x41, mode 0x45, enable 0x46).
+ */
+static void
+audio_pm660_s4_probe(void)
+{
+	static const uint16_t regs[] = {
+		0x01, 0x04, 0x05, 0x40, 0x41, 0x45, 0x46, 0x48, 0x4c, 0x61,
+	};
+
+	if (audio_step < 1) {
+		return;
+	}
+	audio_announce("read PM660 S4 SMPS registers over SPMI (SID 0/1, base 0x1d00)");
+	for (uint32_t sid = 0; sid <= 1; sid++) {
+		for (uint32_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+			uint8_t v = 0;
+			int err = sweet_spmi_lavender_read(sid,
+			    0x1d00u + regs[i], &v);
+
+			printf("SWEET AUDIO: PM660 S4 sid %u reg 1d%02x = %02x (%d)\n",
+			    sid, regs[i], v, err);
+			audio_wait(10);
+		}
+	}
 }
 
 static void
@@ -4033,7 +4090,8 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 	audio_gcc();
 	audio_rpm_probe();
 	audio_rpm_smem_probe();
-	audio_rpm_s4();
+	/* audio_rpm_s4() disabled: the RPM GLINK handshake wedged the system. */
+	audio_pm660_s4_probe();
 
 	if (audio_step >= 2) {
 		(void)audio_power_up();
@@ -4128,6 +4186,7 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 	if (audio_step >= 15) {
 		audio_pm660l_state();
 		audio_swr_state();
+		audio_dig_state();
 	}
 
 	printf("SWEET AUDIO: probe done (lavaud=%u)\n", audio_step);

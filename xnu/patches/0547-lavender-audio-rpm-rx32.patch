@@ -1,0 +1,28 @@
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index 1ce2f38..243ed2a 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -3651,13 +3651,20 @@ rpm_rx_peek(struct rpm_s4_state *s, uint32_t off, void *dst, uint32_t n)
+ {
+ 	uint8_t *d = dst;
+ 	uint32_t p = s->rx_tail + off;
++	uint32_t i = 0;
+ 
+ 	if (p >= s->rx_len) {
+ 		p -= s->rx_len;
+ 	}
+-	while (n--) {
+-		*d++ = audio_rd8(s->va, s->rx_off + 8 + p);
+-		if (++p >= s->rx_len) {
++	/* The RPM message RAM only services 32-bit accesses; read words. */
++	while (i < n) {
++		uint32_t w = audio_rd(s->va, s->rx_off + 8 + p);
++		uint32_t take = (n - i) < 4u ? (n - i) : 4u;
++
++		memcpy(d + i, &w, take);
++		i += take;
++		p += 4;
++		if (p >= s->rx_len) {
+ 			p = 0;
+ 		}
+ 	}

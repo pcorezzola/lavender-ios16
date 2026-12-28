@@ -1,0 +1,144 @@
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index 943316e..c586294 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -47,9 +47,9 @@
+  *                   peripheral 0xf0) read-only
+  *   lavaud=9        also test the guarded SPMI write path on the PM660L DIG
+  *                   spare register 0xf070 (write/read-back/restore)
+- *   lavaud=10       also configure and start the AFE INT4_MI2S_RX port 0x1036
++ *   lavaud=10       also configure and start the AFE INT0_MI2S_RX port 0x102E
+  *                   over APR (I2S 48 kHz/16-bit/SD0, then DEVICE_START)
+- *   lavaud=11       also open an ADM playback device path (COPP) to 0x1036
++ *   lavaud=11       also open an ADM playback device path (COPP) to 0x102E
+  *   lavaud=12       also open the ASM stream, route it to the COPP, set the
+  *                   media format and run it
+  *   lavaud=13       also map a 16 KiB tone buffer and write it with ASM
+@@ -339,13 +339,13 @@ struct smp2p_entry {
+ #define AFE_PARAM_ID_I2S_CONFIG        0x0001020Du
+ #define AFE_MODULE_CLOCK_SET           0x0001028Fu
+ #define AFE_PARAM_ID_CLOCK_SET         0x00010290u
+-#define AFE_CLK_INT4_MI2S_IBIT         0x00000113u
++#define AFE_CLK_INT0_MI2S_IBIT         0x0000010Fu
+ #define AFE_CLK_INT_MCLK_0             0x00000305u
+ #define AFE_CLK_INT_MCLK_1             0x00000306u
+ #define AFE_CLK_SWR_NPL                0x00000307u
+ #define AFE_CLK_MCLK_1                 0x00000300u
+ #define AFE_PARAM_ID_LPASS_CORE_SHARED_CLOCK 0x0001028Cu
+-#define AFE_PORT_INT4_MI2S_RX          0x1036u
++#define AFE_PORT_INT0_MI2S_RX          0x102Eu
+ 
+ /* ADM, F6: the playback device path (COPP) to the AFE port. */
+ #define APR_SVC_ASM                    7u
+@@ -2561,7 +2561,7 @@ audio_glink_apr(void)
+ static void audio_dig_early_init(void);
+ 
+ /*
+- * F5: AFE INT4_MI2S_RX. SET_PARAM_V2 carries the I2S configuration (48 kHz,
++ * F5: AFE INT0_MI2S_RX (0x102E, internal codec). SET_PARAM_V2 carries the I2S configuration (48 kHz,
+  * 16-bit, SD0, stereo, internal WS), then DEVICE_START starts the port.
+  */
+ static void
+@@ -2583,7 +2583,7 @@ audio_afe_port(void)
+ 	} __attribute__((packed)) pkt;
+ 	struct {
+ 		uint16_t port_id, reserved;
+-	} __attribute__((packed)) start = { AFE_PORT_INT4_MI2S_RX, 0 };
++	} __attribute__((packed)) start = { AFE_PORT_INT0_MI2S_RX, 0 };
+ 	struct {
+ 		uint16_t port_id, payload_size;
+ 		uint32_t mem[3];
+@@ -2604,7 +2604,7 @@ audio_afe_port(void)
+ 	if (audio_step < 10) {
+ 		return;
+ 	}
+-	audio_announce("AFE INT4_MI2S_RX (0x1036) clock, I2S config and start");
++	audio_announce("AFE INT0_MI2S_RX (0x102E) clock, I2S config and start");
+ 
+ 	/* The MI2S bit clock: 48 kHz * 16 bits * 2 channels = 1.536 MHz. */
+ 	memset(&clk_pkt, 0, sizeof(clk_pkt));
+@@ -2613,7 +2613,7 @@ audio_afe_port(void)
+ 	clk_pkt.param = AFE_PARAM_ID_CLOCK_SET;
+ 	clk_pkt.size = sizeof(clk_pkt.clk);
+ 	clk_pkt.clk.version = 1;
+-	clk_pkt.clk.id = AFE_CLK_INT4_MI2S_IBIT;
++	clk_pkt.clk.id = AFE_CLK_INT0_MI2S_IBIT;
+ 	clk_pkt.clk.hz = 48000 * 16 * 2;
+ 	clk_pkt.clk.attribute = 4;      /* INVERT_COUPLE_NO */
+ 	clk_pkt.clk.root = 0;
+@@ -2625,10 +2625,10 @@ audio_afe_port(void)
+ 		}
+ 		audio_wait(10);
+ 	}
+-	printf("SWEET AUDIO: AFE MI2S clock 0x113 at %u Hz sent\n", 1536000u);
++	printf("SWEET AUDIO: AFE INT0 MI2S clock 0x10F at %u Hz sent\n", 1536000u);
+ 
+ 	memset(&pkt, 0, sizeof(pkt));
+-	pkt.port_id = AFE_PORT_INT4_MI2S_RX;
++	pkt.port_id = AFE_PORT_INT0_MI2S_RX;
+ 	pkt.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
+ 	pkt.param = AFE_PARAM_ID_I2S_CONFIG;
+ 	pkt.size = sizeof(pkt.cfg);
+@@ -2650,7 +2650,7 @@ audio_afe_port(void)
+ 		}
+ 		audio_wait(10);
+ 	}
+-	printf("SWEET AUDIO: AFE 0x1036 I2S config sent (16-bit 48k SD0)\n");
++	printf("SWEET AUDIO: AFE 0x102E I2S config sent (16-bit 48k SD0 stereo)\n");
+ 
+ 	if (!glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_DEVICE_START,
+ 	    &start, sizeof(start), 4)) {
+@@ -2662,7 +2662,7 @@ audio_afe_port(void)
+ 		}
+ 		audio_wait(10);
+ 	}
+-	printf("SWEET AUDIO: AFE 0x1036 start sent (tx %u rx %u)\n",
++	printf("SWEET AUDIO: AFE 0x102E start sent (tx %u rx %u)\n",
+ 	    glink_tx_msgs, glink_rx_msgs);
+ 
+ 	/*
+@@ -2712,7 +2712,7 @@ audio_afe_port(void)
+ 	/* Stock afe_enable_lpass_core_shared_clock: unlocks the LPASS core
+ 	 * clock that the SWR master / digital codec need, in-band on the port. */
+ 	memset(&sc, 0, sizeof(sc));
+-	sc.port_id = AFE_PORT_INT4_MI2S_RX;
++	sc.port_id = AFE_PORT_INT0_MI2S_RX;
+ 	sc.payload_size = 12 + 8;
+ 	sc.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
+ 	sc.param = AFE_PARAM_ID_LPASS_CORE_SHARED_CLOCK;
+@@ -2731,7 +2731,7 @@ audio_afe_port(void)
+ 	/* Stock afe_set_lpass_internal_digital_codec_clock: the digital codec
+ 	 * root clock (11.2896 MHz, DIGT_CDC_ROOT). */
+ 	memset(&dc, 0, sizeof(dc));
+-	dc.port_id = AFE_PORT_INT4_MI2S_RX;
++	dc.port_id = AFE_PORT_INT0_MI2S_RX;
+ 	dc.payload_size = 12 + 12;
+ 	dc.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
+ 	dc.param = 0x00010239u;   /* AFE_PARAM_ID_INTERNAL_DIGIATL_CDC_CLK */
+@@ -2770,14 +2770,14 @@ audio_adm_open(void)
+ 	if (audio_step < 11) {
+ 		return;
+ 	}
+-	audio_announce("ADM device open (COPP) for INT4_MI2S_RX 0x1036");
++	audio_announce("ADM device open (COPP) for INT0_MI2S_RX 0x102E");
+ 	memset(&open, 0, sizeof(open));
+ 	open.mode = ADM_PATH_PLAYBACK;
+-	open.endpoint1 = AFE_PORT_INT4_MI2S_RX;
++	open.endpoint1 = AFE_PORT_INT0_MI2S_RX;
+ 	open.endpoint2 = 0xffff;
+ 	open.topology = ADM_TOPOLOGY_NONE;
+ 	open.channels = 2;
+-	open.bits = 24;
++	open.bits = 16;
+ 	open.rate = 48000;
+ 	open.map[0] = 1;                /* PCM_CHANNEL_FL */
+ 	open.map[1] = 2;                /* PCM_CHANNEL_FR */
+@@ -2791,7 +2791,7 @@ audio_adm_open(void)
+ 		}
+ 		audio_wait(10);
+ 	}
+-	printf("SWEET AUDIO: ADM open for 0x1036 sent (tx %u rx %u)\n",
++	printf("SWEET AUDIO: ADM open for 0x102E sent (tx %u rx %u)\n",
+ 	    glink_tx_msgs, glink_rx_msgs);
+ }
+ 

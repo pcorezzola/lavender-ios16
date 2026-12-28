@@ -1,0 +1,23 @@
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index c586294..82d5db2 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -3151,13 +3151,16 @@ audio_dig_early_init(void)
+ 	audio_wr8(codec, 0x094, 0x00);   /* RX3_B6_CTL: unmute */
+ 	audio_wr8(codec, 0x198, 0x05);   /* CONN_RX3_B1: INP1 = RX3 (mux idx 5) */
+ 	audio_wr8(codec, 0x09c, 0x00);   /* RX3_VOL: 0 dB */
++	printf("SWEET AUDIO: DIG w 020 (CLK_RX_B1 RX3)\n");
++	audio_wr8(codec, 0x020, 0x04);   /* CLK_RX_B1_CTL: RX3 interpolator clock */
+ 	audio_wait(2);
+ 	printf("SWEET AUDIO: DIG init 01c=%02x 024=%02x 028=%02x 00c=%02x "
+-	    "0a4=%02x 094=%02x 198=%02x 09c=%02x\n",
++	    "0a4=%02x 094=%02x 198=%02x 09c=%02x 020=%02x\n",
+ 	    audio_rd8(codec, 0x01c), audio_rd8(codec, 0x024),
+ 	    audio_rd8(codec, 0x028), audio_rd8(codec, 0x00c),
+ 	    audio_rd8(codec, 0x0a4), audio_rd8(codec, 0x094),
+-	    audio_rd8(codec, 0x198), audio_rd8(codec, 0x09c));
++	    audio_rd8(codec, 0x198), audio_rd8(codec, 0x09c),
++	    audio_rd8(codec, 0x020));
+ }
+ /* F5 read-only: the LPASS digital codec registers that feed PDM_OUT_RX3. */
+ static void

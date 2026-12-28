@@ -1,0 +1,50 @@
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index 1696256..55a1ebe 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -3991,6 +3991,35 @@ audio_rpm_s4(void)
+ 	    st.ack_seen, st.err_seen, st.tx_msgs, st.rx_msgs);
+ }
+ 
++/*
++ * Read-only SPMI probe of the PM660 S4 SMPS (mainline qcom_spmi-regulator:
++ * PM660 SID 0, S4 base 0x1d00; common regs type 0x04, subtype 0x05,
++ * voltage range 0x40, voltage set 0x41, mode 0x45, enable 0x46).
++ */
++static void
++audio_pm660_s4_probe(void)
++{
++	static const uint16_t regs[] = {
++		0x01, 0x04, 0x05, 0x40, 0x41, 0x45, 0x46, 0x48, 0x4c, 0x61,
++	};
++
++	if (audio_step < 1) {
++		return;
++	}
++	audio_announce("read PM660 S4 SMPS registers over SPMI (SID 0/1, base 0x1d00)");
++	for (uint32_t sid = 0; sid <= 1; sid++) {
++		for (uint32_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
++			uint8_t v = 0;
++			int err = sweet_spmi_lavender_read(sid,
++			    0x1d00u + regs[i], &v);
++
++			printf("SWEET AUDIO: PM660 S4 sid %u reg 1d%02x = %02x (%d)\n",
++			    sid, regs[i], v, err);
++			audio_wait(10);
++		}
++	}
++}
++
+ static void
+ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -4012,7 +4041,8 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 	audio_gcc();
+ 	audio_rpm_probe();
+ 	audio_rpm_smem_probe();
+-	audio_rpm_s4();
++	/* audio_rpm_s4() disabled: the RPM GLINK handshake wedged the system. */
++	audio_pm660_s4_probe();
+ 
+ 	if (audio_step >= 2) {
+ 		(void)audio_power_up();

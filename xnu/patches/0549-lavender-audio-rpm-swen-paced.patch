@@ -1,0 +1,24 @@
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index 4ed0383..1696256 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -3979,15 +3979,15 @@ audio_rpm_s4(void)
+ 	if (audio_step < 1) {
+ 		return;
+ 	}
+-	audio_announce("RPM GLINK handshake and PM660 S4 vote");
++	audio_announce("RPM GLINK handshake and PM660 S4 vote (single request, paced)");
+ 	if (!rpm_glink_open(&st)) {
+ 		printf("SWEET AUDIO: RPM GLINK open failed\n");
+ 		return;
+ 	}
++	printf("SWEET AUDIO: RPM GLINK intentless open OK; pausing 1 s before swen\n");
++	audio_wait(1000);
+ 	(void)rpm_reg_write(&st, RPM_KEY_SWEN, 1);
+-	(void)rpm_reg_write(&st, RPM_KEY_UV, 0x1F20C0u);
+-	(void)rpm_reg_write(&st, RPM_KEY_MA, 0x3F7A0u);
+-	printf("SWEET AUDIO: RPM S4 vote done (acks %u errs %u tx %u rx %u)\n",
++	printf("SWEET AUDIO: RPM S4 swen-only step done (acks %u errs %u tx %u rx %u)\n",
+ 	    st.ack_seen, st.err_seen, st.tx_msgs, st.rx_msgs);
+ }
+ 

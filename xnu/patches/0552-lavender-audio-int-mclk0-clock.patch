@@ -1,0 +1,25 @@
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index fd43458..9292027 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -340,6 +340,7 @@ struct smp2p_entry {
+ #define AFE_MODULE_CLOCK_SET           0x0001028Fu
+ #define AFE_PARAM_ID_CLOCK_SET         0x00010290u
+ #define AFE_CLK_INT4_MI2S_IBIT         0x00000113u
++#define AFE_CLK_INT_MCLK_0             0x00000305u
+ #define AFE_CLK_INT_MCLK_1             0x00000306u
+ #define AFE_CLK_SWR_NPL                0x00000307u
+ #define AFE_CLK_MCLK_1                 0x00000300u
+@@ -2677,10 +2678,11 @@ audio_afe_port(void)
+ 	} sdw_clks[] = {
+ 		{ AFE_CLK_SWR_NPL, 153600000u },
+ 		{ AFE_CLK_INT_MCLK_1, 9600000u },
++		{ AFE_CLK_INT_MCLK_0, 9600000u },
+ 		{ AFE_CLK_MCLK_1, 11289600u },
+ 	};
+ 
+-	for (uint32_t ci = 0; ci < 3; ci++) {
++	for (uint32_t ci = 0; ci < 4; ci++) {
+ 		uint32_t id = sdw_clks[ci].id;
+ 		uint32_t hz = sdw_clks[ci].hz;
+ 
