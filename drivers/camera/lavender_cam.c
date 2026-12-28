@@ -24,11 +24,9 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2b (1033): 1032 showed bus_err 0xC94 bit0 (WM0 bus
- *                   error) with no SMMU fault; map SID 0 (SMR0) to the
- *                   identity context bank too, read/enable GCC
- *                   mmss_sys_noc_axi/cfg branches (0x9000/0x9004), and
- *                   dump CB0/CB1 fault regs after the frame;
+ *   lvcam=6         F2b (1034): RPM GLINK client votes MMSSNOC_AXI_CLK
+ *                   (RPM resource 0x69786d6d id 0) before the VFE run;
+ *                   CB gets QCOM ACTLR and VMID cbndx+2 like stock;
  *                   cache clean/invalidate around the VFE DMA
  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
  *                   module config (demux/scale/crop/clamp)
@@ -206,6 +204,7 @@ extern void flush_dcache64(addr64_t addr, unsigned length, int phys);
 #define CAM_SMMU_SGFSYNR2       0x00058u
 #define CAM_SMMU_SMR(n)         (0x00800u + 4u * (n))
 #define CAM_SMMU_S2CR(n)        (0x00c00u + 4u * (n))
+#define CAM_SMMU_CB_ACTLR       0x004u
 #define CAM_SMMU_CB_FAR         0x060u
 #define CAM_SMMU_CB_FSYNR0      0x068u
 #define CAM_SMMU_CBFRSYNRA(n)   (0x01400u + 4u * (n))
@@ -651,6 +650,447 @@ cam_smmu(void)
 	    idr0 & 0xffu, idr1, idr1 & 0xffu, (idr1 >> 16) & 0xffu, s2cr0);
 }
 
+/*
+ * 1034: RPM GLINK client for the MMSSNOC_AXI_CLK vote. The VFE's NoC AXI
+ * clock is an RPM voter clock (rpmcc id 60, QCOM_SMD_RPM_MMAXI_CLK) and
+ * nothing votes it in this port, so the VFE AXI write ends in bus_err
+ * before reaching the SMMU. Transport: qcom,glink-rpm-native-xprt msgram
+ * at 0x778000 (0x7000), TOC in the last 256 bytes, 8-byte aligned 32-bit
+ * word FIFOs, edge interrupt written to 0x17911008 (mask 1). Protocol:
+ * GLINK v1 intentless, channel "rpm_requests", RPM SMD V0 request (the
+ * DTB rpm-smd node has no reg, so the stock driver uses V0).
+ */
+#define CAM_RPM_MSGRAM_PA       0x00778000u
+#define CAM_RPM_MSGRAM_SIZE     0x00007000u
+#define CAM_RPM_IRQREG_PA       0x17911000u
+#define CAM_RPM_IRQREG_SIZE     0x00001000u
+#define CAM_RPM_IRQREG_OFF      0x008u
+#define CAM_RPM_TOC_ID          0x67727430u
+#define CAM_RPM_TX_FIFO_ID      0x61703272u
+#define CAM_RPM_RX_FIFO_ID      0x72326170u
+#define CAM_RPM_TOC_SIZE        256u
+#define CAM_RPM_MAX_TOC         20u
+#define CAM_RPM_RES_MMAXI       0x69786d6du
+#define CAM_RPM_KEY_RATE        0x007a484bu
+#define CAM_RPM_RATE_KHZ        2147484u
+#define CAM_RPM_LCID            1u
+#define CAM_RPM_CHAN_LEN        13u       /* "rpm_requests" + NUL */
+
+struct cam_rpm_state {
+	vm_offset_t msgram, irqreg;
+	uint32_t tx_off, tx_size, rx_off, rx_size;
+	uint32_t remote_version, version_ack, open_acked, rcid;
+	uint32_t next_riid, tx_msgs, rx_msgs;
+};
+
+static struct cam_rpm_state cam_rpm;
+
+static uint32_t
+cam_rpm_rd32(vm_offset_t base, uint32_t off)
+{
+	uint32_t v = *(volatile uint32_t *)(base + off);
+
+	__asm__ volatile("dsb ld" ::: "memory");
+	return v;
+}
+
+static void
+cam_rpm_wr32(vm_offset_t base, uint32_t off, uint32_t val)
+{
+	*(volatile uint32_t *)(base + off) = val;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static uint32_t
+cam_rpm_get32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void
+cam_rpm_put32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+	p[2] = (uint8_t)(v >> 16);
+	p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t
+cam_rpm_align8(uint32_t n)
+{
+	return (n + 7u) & ~7u;
+}
+
+static uint32_t
+cam_rpm_dsc(vm_offset_t msgram, uint32_t desc_off, uint32_t which)
+{
+	return cam_rpm_rd32(msgram, desc_off + 4u * which);
+}
+
+static uint32_t
+cam_rpm_rx_avail(void)
+{
+	uint32_t r, w;
+
+	if (cam_rpm.msgram == 0) {
+		return 0;
+	}
+	r = cam_rpm_dsc(cam_rpm.msgram, cam_rpm.rx_off, 0);
+	w = cam_rpm_dsc(cam_rpm.msgram, cam_rpm.rx_off, 1);
+	if (r >= cam_rpm.rx_size || w >= cam_rpm.rx_size) {
+		return 0;
+	}
+	return w >= r ? w - r : cam_rpm.rx_size - r + w;
+}
+
+static uint32_t
+cam_rpm_rx_peek32(uint32_t off)
+{
+	uint32_t r = cam_rpm_dsc(cam_rpm.msgram, cam_rpm.rx_off, 0);
+	uint32_t pos = r + off;
+
+	if (pos >= cam_rpm.rx_size) {
+		pos -= cam_rpm.rx_size;
+	}
+	return cam_rpm_rd32(cam_rpm.msgram, cam_rpm.rx_off + 8u + pos);
+}
+
+static void
+cam_rpm_rx_skip(uint32_t n)
+{
+	uint32_t r = cam_rpm_dsc(cam_rpm.msgram, cam_rpm.rx_off, 0);
+
+	r += n;
+	if (r >= cam_rpm.rx_size) {
+		r -= cam_rpm.rx_size;
+	}
+	cam_rpm_wr32(cam_rpm.msgram, cam_rpm.rx_off, r);
+}
+
+static int
+cam_rpm_tx(const uint8_t *pkt, uint32_t n)
+{
+	uint32_t head, tail, avail, i;
+	int tries;
+
+	if (cam_rpm.msgram == 0 || n == 0 || (n & 7u) != 0 ||
+	    n > cam_rpm.tx_size) {
+		return 0;
+	}
+	for (tries = 0; tries < 500; tries++) {
+		head = cam_rpm_dsc(cam_rpm.msgram, cam_rpm.tx_off, 1);
+		tail = cam_rpm_dsc(cam_rpm.msgram, cam_rpm.tx_off, 0);
+		if (head >= cam_rpm.tx_size || tail >= cam_rpm.tx_size) {
+			printf("SWEET CAM: rpm: tx desc %x/%x out of range "
+			    "(size %x)\n", head, tail, cam_rpm.tx_size);
+			return 0;
+		}
+		avail = tail <= head ? cam_rpm.tx_size - head + tail :
+		    tail - head;
+		if (avail >= n + 16u) {
+			break;
+		}
+		cam_wait(1);
+	}
+	if (tries == 500) {
+		printf("SWEET CAM: rpm: tx fifo full head %x tail %x\n",
+		    head, tail);
+		return 0;
+	}
+	for (i = 0; i < n; i += 4u) {
+		uint32_t pos = head + i;
+		if (pos >= cam_rpm.tx_size) {
+			pos -= cam_rpm.tx_size;
+		}
+		cam_rpm_wr32(cam_rpm.msgram, cam_rpm.tx_off + 8u + pos,
+		    cam_rpm_get32(pkt + i));
+	}
+	head += n;
+	if (head >= cam_rpm.tx_size) {
+		head -= cam_rpm.tx_size;
+	}
+	cam_rpm_wr32(cam_rpm.msgram, cam_rpm.tx_off + 4u, head);
+	cam_rpm_wr32(cam_rpm.irqreg, CAM_RPM_IRQREG_OFF, 1u);
+	cam_rpm.tx_msgs++;
+	return 1;
+}
+
+static int
+cam_rpm_send(uint16_t cmd, uint16_t p1, uint32_t p2, const uint8_t *data,
+    uint32_t dlen)
+{
+	uint8_t buf[128];
+	uint32_t total, i;
+
+	total = cam_rpm_align8(8u + dlen);
+	if (total > sizeof(buf)) {
+		return 0;
+	}
+	for (i = 0; i < total; i++) {
+		buf[i] = 0;
+	}
+	cam_rpm_put32(buf, (uint32_t)cmd | ((uint32_t)p1 << 16));
+	cam_rpm_put32(buf + 4, p2);
+	for (i = 0; i < dlen; i++) {
+		buf[8u + i] = data[i];
+	}
+	return cam_rpm_tx(buf, total);
+}
+
+static void
+cam_rpm_poll(void)
+{
+	struct cam_rpm_state *r = &cam_rpm;
+	uint32_t avail, w0, w1, cmd, p1, p2, total, i, j;
+	uint8_t name[32];
+
+	if (r->msgram == 0) {
+		return;
+	}
+	for (i = 0; i < 64u; i++) {
+		avail = cam_rpm_rx_avail();
+		if (avail < 8u) {
+			return;
+		}
+		w0 = cam_rpm_rx_peek32(0);
+		w1 = cam_rpm_rx_peek32(4);
+		cmd = w0 & 0xffffu;
+		p1 = w0 >> 16;
+		p2 = w1;
+		switch (cmd) {
+		case 0: /* VERSION */
+			printf("SWEET CAM: rpm: glink VERSION %u feat %x\n",
+			    p1, p2);
+			r->remote_version = 1;
+			(void)cam_rpm_send(1, 1, p2 & 4u, NULL, 0);
+			cam_rpm_rx_skip(8);
+			break;
+		case 1: /* VERSION_ACK */
+			printf("SWEET CAM: rpm: glink VERSION_ACK %u feat %x\n",
+			    p1, p2);
+			r->version_ack = 1;
+			cam_rpm_rx_skip(8);
+			break;
+		case 4: /* OPEN_ACK */
+			printf("SWEET CAM: rpm: glink OPEN_ACK rcid %u\n", p1);
+			r->rcid = p1;
+			r->open_acked = 1;
+			cam_rpm_rx_skip(8);
+			break;
+		case 2: /* OPEN */
+			total = cam_rpm_align8(8u + p2);
+			if (avail < total || total > r->rx_size) {
+				return;
+			}
+			for (j = 0; j < 8u && 8u + 4u * j < total; j++) {
+				cam_rpm_put32(name + 4u * j,
+				    cam_rpm_rx_peek32(8u + 4u * j));
+			}
+			name[31u] = 0;
+			printf("SWEET CAM: rpm: glink OPEN lcid %u len %u "
+			    "name %s\n", p1, p2, name);
+			(void)cam_rpm_send(4, (uint16_t)p1, 0, NULL, 0);
+			cam_rpm_rx_skip(total);
+			break;
+		case 9: /* TX_DATA */
+		case 12: /* TX_DATA_CONT */
+			if (avail < 16u) {
+				return;
+			}
+			w0 = cam_rpm_rx_peek32(8);
+			w1 = cam_rpm_rx_peek32(12);
+			total = 16u + cam_rpm_align8(w0);
+			if (total > r->rx_size) {
+				printf("SWEET CAM: rpm: rx data size %x too "
+				    "big\n", w0);
+				return;
+			}
+			if (avail < total) {
+				return;
+			}
+			printf("SWEET CAM: rpm: glink TX_DATA lcid %u riid %u "
+			    "size %u left %u", p1, p2, w0, w1);
+			if (w0 >= 16u) {
+				printf(" data %08x %08x %08x %08x",
+				    cam_rpm_rx_peek32(16),
+				    cam_rpm_rx_peek32(20),
+				    cam_rpm_rx_peek32(24),
+				    cam_rpm_rx_peek32(28));
+			}
+			printf("\n");
+			r->rx_msgs++;
+			cam_rpm_rx_skip(total);
+			break;
+		case 5: /* RX_INTENT */
+			total = 8u + 8u * p2;
+			if (avail < total || total > r->rx_size) {
+				return;
+			}
+			printf("SWEET CAM: rpm: glink RX_INTENT lcid %u n %u\n",
+			    p1, p2);
+			cam_rpm_rx_skip(total);
+			break;
+		case 3: case 6: case 7: case 8: case 11: case 13:
+		case 14: case 15:
+			printf("SWEET CAM: rpm: glink cmd %u p1 %u p2 %x\n",
+			    cmd, p1, p2);
+			cam_rpm_rx_skip(8);
+			break;
+		default:
+			printf("SWEET CAM: rpm: glink unknown cmd %u p1 %u "
+			    "p2 %x\n", cmd, p1, p2);
+			cam_rpm_rx_skip(8);
+			break;
+		}
+	}
+}
+
+static void
+cam_rpm_build_req(uint8_t *p, uint32_t msg_id, uint32_t set)
+{
+	cam_rpm_put32(p + 0, 0x00716572u);      /* service_type "req\0" */
+	cam_rpm_put32(p + 4, 32u);              /* request_len 20 + 12 */
+	cam_rpm_put32(p + 8, msg_id);
+	cam_rpm_put32(p + 12, set);             /* 0 active, 1 sleep */
+	cam_rpm_put32(p + 16, CAM_RPM_RES_MMAXI);
+	cam_rpm_put32(p + 20, 0u);
+	cam_rpm_put32(p + 24, 12u);             /* data_len: one KVP */
+	cam_rpm_put32(p + 28, CAM_RPM_KEY_RATE);
+	cam_rpm_put32(p + 32, 4u);
+	cam_rpm_put32(p + 36, CAM_RPM_RATE_KHZ);
+}
+
+static void
+cam_rpm_vote_mmaxi(void)
+{
+	static const char chan[CAM_RPM_CHAN_LEN] = "rpm_requests";
+	struct cam_rpm_state *r = &cam_rpm;
+	uint32_t toc[CAM_RPM_TOC_SIZE / 4u];
+	uint32_t i, n, id, off, size;
+	uint8_t data[CAM_RPM_CHAN_LEN];
+	uint8_t payload[48];
+	uint8_t pkt[40];
+
+	printf("SWEET CAM: rpm: asking RPM for the MMSSNOC_AXI_CLK vote\n");
+	r->msgram = ml_io_map(CAM_RPM_MSGRAM_PA, CAM_RPM_MSGRAM_SIZE);
+	r->irqreg = ml_io_map(CAM_RPM_IRQREG_PA, CAM_RPM_IRQREG_SIZE);
+	if (r->msgram == 0 || r->irqreg == 0) {
+		printf("SWEET CAM: rpm: map failed (msgram %#lx irqreg %#lx)\n",
+		    (unsigned long)r->msgram, (unsigned long)r->irqreg);
+		return;
+	}
+	for (i = 0; i < CAM_RPM_TOC_SIZE / 4u; i++) {
+		toc[i] = cam_rpm_rd32(r->msgram,
+		    CAM_RPM_MSGRAM_SIZE - CAM_RPM_TOC_SIZE + 4u * i);
+	}
+	printf("SWEET CAM: rpm: toc id %08x entries %u\n", toc[0], toc[1]);
+	if (toc[0] != CAM_RPM_TOC_ID || toc[1] == 0 ||
+	    toc[1] > CAM_RPM_MAX_TOC) {
+		printf("SWEET CAM: rpm: invalid TOC\n");
+		return;
+	}
+	n = toc[1];
+	for (i = 0; i < n; i++) {
+		id = toc[2u + 3u * i];
+		off = toc[3u + 3u * i];
+		size = toc[4u + 3u * i];
+		printf("SWEET CAM: rpm: toc[%u] id %08x off %x size %x\n",
+		    i, id, off, size);
+		if (id == CAM_RPM_TX_FIFO_ID) {
+			r->tx_off = off;
+			r->tx_size = size;
+		} else if (id == CAM_RPM_RX_FIFO_ID) {
+			r->rx_off = off;
+			r->rx_size = size;
+		}
+	}
+	if (r->tx_size == 0 || r->rx_size == 0 ||
+	    r->tx_off + 8u + r->tx_size > CAM_RPM_MSGRAM_SIZE ||
+	    r->rx_off + 8u + r->rx_size > CAM_RPM_MSGRAM_SIZE) {
+		printf("SWEET CAM: rpm: bad FIFOs (tx %x/%x rx %x/%x)\n",
+		    r->tx_off, r->tx_size, r->rx_off, r->rx_size);
+		return;
+	}
+	printf("SWEET CAM: rpm: fifo tx %x/%x rx %x/%x; desc tx %08x/%08x "
+	    "rx %08x/%08x\n", r->tx_off, r->tx_size, r->rx_off, r->rx_size,
+	    cam_rpm_dsc(r->msgram, r->tx_off, 0),
+	    cam_rpm_dsc(r->msgram, r->tx_off, 1),
+	    cam_rpm_dsc(r->msgram, r->rx_off, 0),
+	    cam_rpm_dsc(r->msgram, r->rx_off, 1));
+	/* Same reset the stock glink_rpm_native probe does: local write
+	 * index of tx and local read index of rx go to 0. */
+	cam_rpm_wr32(r->msgram, r->tx_off + 4u, 0u);
+	cam_rpm_wr32(r->msgram, r->rx_off, 0u);
+
+	if (!cam_rpm_send(0, 1, 4, NULL, 0)) {  /* VERSION 1, feat 4 */
+		printf("SWEET CAM: rpm: VERSION tx failed\n");
+		return;
+	}
+	for (i = 0; i < 200u; i++) {
+		cam_rpm_poll();
+		if (r->remote_version && r->version_ack) {
+			break;
+		}
+		cam_wait(1);
+	}
+	cam_rpm_poll();
+	printf("SWEET CAM: rpm: version remote %u ack %u\n",
+	    r->remote_version, r->version_ack);
+
+	for (i = 0; i < CAM_RPM_CHAN_LEN; i++) {
+		data[i] = (uint8_t)chan[i];
+	}
+	if (!cam_rpm_send(2, CAM_RPM_LCID, CAM_RPM_CHAN_LEN, data,
+	    CAM_RPM_CHAN_LEN)) {
+		printf("SWEET CAM: rpm: OPEN tx failed\n");
+		return;
+	}
+	for (i = 0; i < 200u; i++) {
+		cam_rpm_poll();
+		if (r->open_acked) {
+			break;
+		}
+		cam_wait(1);
+	}
+	printf("SWEET CAM: rpm: open %u (rcid %u after %u ms)\n",
+	    r->open_acked, r->rcid, i);
+	if (!r->open_acked) {
+		return;
+	}
+
+	for (n = 0; n < 2u; n++) {
+		cam_rpm_build_req(pkt, 0x1034u + n, n);
+		cam_rpm_put32(payload, 40u);    /* frag_size */
+		cam_rpm_put32(payload + 4, 0u); /* size_left */
+		for (i = 0; i < 40u; i++) {
+			payload[8u + i] = pkt[i];
+		}
+		r->next_riid++;
+		printf("SWEET CAM: rpm: tx MMAXI set %u msg %x\n",
+		    n, 0x1034u + n);
+		if (!cam_rpm_send(9, CAM_RPM_LCID, r->next_riid, payload,
+		    48u)) {
+			printf("SWEET CAM: rpm: vote tx failed\n");
+			break;
+		}
+		for (i = 0; i < 150u; i++) {
+			uint32_t before = r->rx_msgs;
+
+			cam_rpm_poll();
+			if (r->rx_msgs != before) {
+				break;
+			}
+			cam_wait(1);
+		}
+		printf("SWEET CAM: rpm: vote set %u done (rx %u)\n", n,
+		    r->rx_msgs);
+	}
+	printf("SWEET CAM: rpm: done tx %u rx %u\n", r->tx_msgs,
+	    r->rx_msgs);
+}
+
 /* 1030: 1029 showed this MMSS SMMU refuses S2CR TYPE=BYPASS (writing
  * 1<<16 reads back 2<<16 = FAULT, as the GPU's kgsl SMMU did), so translate
  * instead: pick a context bank whose SCTLR is 0, give it a stage 1 AArch64
@@ -739,8 +1179,12 @@ cam_smmu_vfe_translate(void)
 	    (unsigned long long)ptpa);
 	cb = smmu_mmss + CAM_SMMU_CB_BASE + CAM_SMMU_CB_STRIDE * slot;
 	cam_wr(smmu_mmss, CAM_SMMU_CBA2R(slot), 0x1u);
+	/* 1034: stock arm-smmu sets QCOM ACTLR ISH|OSH|NSH and VMID =
+	 * cbndx + 2 on a stage-1 context bank. */
 	cam_wr(smmu_mmss, CAM_SMMU_CBAR(slot),
-	    (1u << 16) | (0xfu << 12) | (3u << 8));
+	    (1u << 16) | (0xfu << 12) | (3u << 8) |
+	    ((slot + 2u) & 0xffu));
+	cam_wr(cb, CAM_SMMU_CB_ACTLR, 0x70000000u);
 	cam_wr(cb, CAM_SMMU_CB_TCR2, 0x1u);
 	cam_wr(cb, CAM_SMMU_CB_TCR, 25u | (1u << 8) | (1u << 10) |
 	    (3u << 12));
@@ -755,10 +1199,11 @@ cam_smmu_vfe_translate(void)
 		cam_wait(1);
 	}
 	cam_wr(cb, CAM_SMMU_CB_SCTLR, 0x67u);
-	printf("SWEET CAM: smmu: cb%u cbar %08x cba2r %08x tcr %08x tcr2 "
+	printf("SWEET CAM: smmu: cb%u cbar %08x cba2r %08x actlr %08x tcr %08x tcr2 "
 	    "%08x ttbr0 %08x%08x mair0 %08x sctlr %08x fsr %08x\n", slot,
 	    cam_rd(smmu_mmss, CAM_SMMU_CBAR(slot)),
 	    cam_rd(smmu_mmss, CAM_SMMU_CBA2R(slot)),
+	    cam_rd(cb, CAM_SMMU_CB_ACTLR),
 	    cam_rd(cb, CAM_SMMU_CB_TCR), cam_rd(cb, CAM_SMMU_CB_TCR2),
 	    cam_rd(cb, CAM_SMMU_CB_TTBR0 + 4u), cam_rd(cb, CAM_SMMU_CB_TTBR0),
 	    cam_rd(cb, CAM_SMMU_CB_MAIR0), cam_rd(cb, CAM_SMMU_CB_SCTLR),
@@ -1790,6 +2235,7 @@ cam_f2b(void)
 	unsigned i, nz = 0;
 
 	printf("SWEET CAM: F2b: VFE48 testgen -> WM0 -> DRAM\n");
+	cam_rpm_vote_mmaxi();
 	if (cam_domain_power_up() != 0) {
 		printf("SWEET CAM: F2b: camss_top did not come up\n");
 		return;
