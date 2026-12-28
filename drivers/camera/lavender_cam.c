@@ -24,7 +24,8 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2b (1025): PIX module config (demux/scale/crop/clamp)
+ *   lvcam=6         F2b (1026): WM0 frame-drop pattern 1 (NO_SKIP), PIX
+ *                   module config (demux/scale/crop/clamp)
  *                   before the CAMIF, WM0 UB allocation,
  *                   64x256 frame (valid epoch for the reg_update),
  *                   VFE48 0xca10000, line-based WM0 (frame_based=0,
@@ -1717,6 +1718,8 @@ cam_f2b(void)
 	cam_wr(vfe, 0xA0u + 0x20u, 3u | ((CAM_VFE_TC_LINES - 1u) << 2) |
 	    (4u << 16));
 	cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
+	/* 1026: frame-drop pattern 1 with period 1 (NO_SKIP); 0 dropped all. */
+	cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
 	cam_wr(vfe, 0x90u, 0x1u);
 	printf("SWEET CAM: F2b: bus_err %08x, 0x88 %08x xbar %08x\n",
 	    cam_rd(vfe, 0xC94u), cam_rd(vfe, 0x88u),
