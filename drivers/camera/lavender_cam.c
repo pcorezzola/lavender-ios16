@@ -24,9 +24,9 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2b (1029): map the VFE stream IDs 0xc00..0xc03 to
- *                   SMMU bypass (SMR + S2CR), RDI_CFG_0 MIPI enable
- *                   bits (0x3) + WM0 dump,
+ *   lvcam=6         F2b (1030): stage 1 identity context bank for the
+ *                   VFE stream IDs 0xc00..0xc03 (S2CR bypass reads back
+ *                   FAULT; SMR + S2CR = cbndx) + post-run SMMU faults,
  *                   cache clean/invalidate around the VFE DMA
  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
  *                   module config (demux/scale/crop/clamp)
@@ -204,6 +204,19 @@ extern void flush_dcache64(addr64_t addr, unsigned length, int phys);
 #define CAM_SMMU_SGFSYNR2       0x00058u
 #define CAM_SMMU_SMR(n)         (0x00800u + 4u * (n))
 #define CAM_SMMU_S2CR(n)        (0x00c00u + 4u * (n))
+#define CAM_SMMU_CBAR(n)        (0x01000u + 4u * (n))
+#define CAM_SMMU_CBA2R(n)       (0x01800u + 4u * (n))
+#define CAM_SMMU_CB_BASE        0x20000u
+#define CAM_SMMU_CB_STRIDE      0x01000u
+#define CAM_SMMU_CB_SCTLR       0x000u
+#define CAM_SMMU_CB_TCR2        0x010u
+#define CAM_SMMU_CB_TTBR0       0x020u
+#define CAM_SMMU_CB_TCR         0x030u
+#define CAM_SMMU_CB_MAIR0       0x038u
+#define CAM_SMMU_CB_FSR         0x058u
+#define CAM_SMMU_CB_TLBIALL     0x618u
+#define CAM_SMMU_CB_TLBSYNC     0x7f0u
+#define CAM_SMMU_CB_TLBSTATUS   0x7f4u
 
 /*
  * The AHB branches Linux enables before it reads a CAMSS block, in its
@@ -631,31 +644,108 @@ cam_smmu(void)
 	    idr0 & 0xffu, idr1, idr1 & 0xffu, (idr1 >> 16) & 0xffu, s2cr0);
 }
 
-/* 1029: the VFE writes through the MMSS SMMU (0xcd00000). The DTB's
- * msm_cam_smmu_cb1 ("vfe") lists its stream IDs as 0xc00..0xc03. sCR0 has
- * USFCFG=1 (unidentified streams abort) and the bootloader left no SMR for
- * them, so every VFE DMA write was dropped. Map the four SIDs to an S2CR
- * type BYPASS (1 << 16), allocating a free SMR when none matches (SMR =
- * VALID | sid; the stock arm-smmu writes the same pair on detach). */
+/* 1030: 1029 showed this MMSS SMMU refuses S2CR TYPE=BYPASS (writing
+ * 1<<16 reads back 2<<16 = FAULT, as the GPU's kgsl SMMU did), so translate
+ * instead: pick a context bank whose SCTLR is 0, give it a stage 1 AArch64
+ * table mapping the first 6 GB 1:1 (1 GB blocks, normal write-back), enable
+ * it, and point the VFE stream IDs 0xc00..0xc03 at it (SMR VALID|sid, S2CR =
+ * cbndx, TYPE=TRANS). Layout per the stock arm-smmu: GR1 at +0x1000, CBs at
+ * +0x20000, stride 0x1000. */
+static uint32_t cam_smmu_cb;
+
 static void
-cam_smmu_vfe_bypass(void)
+cam_smmu_vfe_translate(void)
 {
 	static const uint32_t sids[] = { 0xc00u, 0xc01u, 0xc02u, 0xc03u };
-	uint32_t idr0, nsmr, gfsr, g0, g1, g2, smr, s2cr, mask, id;
-	unsigned i, n, slot;
+	uint32_t idr0, idr1, nsmr, ncb, gfsr, g0, g1, g2, smr;
+	uint32_t mask, id, sctl[24];
+	vm_offset_t ptva = 0, cb;
+	uint64_t ptpa = 0;
+	ppnum_t pn;
+	unsigned i, n, slot, c;
 	int found;
 
 	idr0 = cam_rd(smmu_mmss, CAM_SMMU_IDR0);
+	idr1 = cam_rd(smmu_mmss, CAM_SMMU_IDR1);
 	nsmr = idr0 & 0xffu;
+	ncb = idr1 & 0xffu;
+	if (ncb > CAM_NITEMS(sctl)) {
+		ncb = CAM_NITEMS(sctl);
+	}
 	gfsr = cam_rd(smmu_mmss, CAM_SMMU_SGFSR);
 	g0 = cam_rd(smmu_mmss, CAM_SMMU_SGFSYNR0);
 	g1 = cam_rd(smmu_mmss, CAM_SMMU_SGFSYNR1);
 	g2 = cam_rd(smmu_mmss, CAM_SMMU_SGFSYNR2);
-	printf("SWEET CAM: smmu: nsmr %u gfsr %08x gfsynr %08x %08x %08x\n",
-	    nsmr, gfsr, g0, g1, g2);
+	printf("SWEET CAM: smmu: nsmr %u ncb %u smr0 %08x s2cr0 %08x gfsr "
+	    "%08x gfsynr %08x %08x %08x\n", nsmr, ncb,
+	    cam_rd(smmu_mmss, CAM_SMMU_SMR(0)),
+	    cam_rd(smmu_mmss, CAM_SMMU_S2CR(0)), gfsr, g0, g1, g2);
 	if (gfsr != 0) {
 		cam_wr(smmu_mmss, CAM_SMMU_SGFSR, gfsr);
 	}
+	slot = ncb;
+	for (c = 0; c < ncb; c++) {
+		sctl[c] = cam_rd(smmu_mmss, CAM_SMMU_CB_BASE +
+		    CAM_SMMU_CB_STRIDE * c + CAM_SMMU_CB_SCTLR);
+		if (sctl[c] == 0 && c != 0 && slot == ncb) {
+			slot = c;
+		}
+	}
+	printf("SWEET CAM: smmu: cb sctlr");
+	for (c = 0; c < ncb; c++) {
+		printf(" %x:%08x", c, sctl[c]);
+	}
+	printf("\n");
+	if (slot == ncb) {
+		printf("SWEET CAM: smmu: no free context bank\n");
+		return;
+	}
+	cam_smmu_cb = slot;
+	if (kmem_alloc_contig(kernel_map, &ptva, 0x1000u, PAGE_MASK, 0, 0,
+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
+	    KERN_SUCCESS) {
+		printf("SWEET CAM: smmu: no page for the table\n");
+		return;
+	}
+	pn = pmap_find_phys(kernel_pmap, (addr64_t)ptva);
+	if (pn == 0) {
+		printf("SWEET CAM: smmu: no phys for the table\n");
+		return;
+	}
+	ptpa = ptoa_64(pn);
+	for (i = 0; i < 6u; i++) {
+		((volatile uint64_t *)ptva)[i] = ((uint64_t)i << 30) |
+		    (1ull << 10) | (3ull << 8) | 1ull;
+	}
+	flush_dcache64((addr64_t)ptva, 0x1000u, 0);
+	printf("SWEET CAM: smmu: cb%u table pa %#llx\n", slot,
+	    (unsigned long long)ptpa);
+	cb = smmu_mmss + CAM_SMMU_CB_BASE + CAM_SMMU_CB_STRIDE * slot;
+	cam_wr(smmu_mmss, CAM_SMMU_CBA2R(slot), 0x1u);
+	cam_wr(smmu_mmss, CAM_SMMU_CBAR(slot),
+	    (1u << 16) | (0xfu << 12) | (3u << 8));
+	cam_wr(cb, CAM_SMMU_CB_TCR2, 0x1u);
+	cam_wr(cb, CAM_SMMU_CB_TCR, 25u | (1u << 8) | (1u << 10) |
+	    (3u << 12));
+	cam_wr(cb, CAM_SMMU_CB_MAIR0, 0xffu);
+	cam_wr(cb, CAM_SMMU_CB_TTBR0, (uint32_t)ptpa);
+	cam_wr(cb, CAM_SMMU_CB_TTBR0 + 4u, (uint32_t)(ptpa >> 32));
+	cam_wr(cb, CAM_SMMU_CB_FSR, 0xffffffffu);
+	cam_wr(cb, CAM_SMMU_CB_TLBIALL, 0x0u);
+	cam_wr(cb, CAM_SMMU_CB_TLBSYNC, 0x0u);
+	for (i = 0; i < 1000u && (cam_rd(cb, CAM_SMMU_CB_TLBSTATUS) &
+	    1u) != 0; i++) {
+		cam_wait(1);
+	}
+	cam_wr(cb, CAM_SMMU_CB_SCTLR, 0x67u);
+	printf("SWEET CAM: smmu: cb%u cbar %08x cba2r %08x tcr %08x tcr2 "
+	    "%08x ttbr0 %08x%08x mair0 %08x sctlr %08x fsr %08x\n", slot,
+	    cam_rd(smmu_mmss, CAM_SMMU_CBAR(slot)),
+	    cam_rd(smmu_mmss, CAM_SMMU_CBA2R(slot)),
+	    cam_rd(cb, CAM_SMMU_CB_TCR), cam_rd(cb, CAM_SMMU_CB_TCR2),
+	    cam_rd(cb, CAM_SMMU_CB_TTBR0 + 4u), cam_rd(cb, CAM_SMMU_CB_TTBR0),
+	    cam_rd(cb, CAM_SMMU_CB_MAIR0), cam_rd(cb, CAM_SMMU_CB_SCTLR),
+	    cam_rd(cb, CAM_SMMU_CB_FSR));
 	for (i = 0; i < CAM_NITEMS(sids); i++) {
 		id = sids[i];
 		found = 0;
@@ -668,33 +758,30 @@ cam_smmu_vfe_bypass(void)
 			if ((((smr & 0x7fffu) ^ id) & ~mask) != 0) {
 				continue;
 			}
-			s2cr = cam_rd(smmu_mmss, CAM_SMMU_S2CR(n));
-			cam_wr(smmu_mmss, CAM_SMMU_S2CR(n), 1u << 16);
-			printf("SWEET CAM: smmu: sid %04x smr%u %08x s2cr "
-			    "%08x -> bypass\n", id, n, smr, s2cr);
+			cam_wr(smmu_mmss, CAM_SMMU_S2CR(n), slot);
+			printf("SWEET CAM: smmu: sid %04x smr%u s2cr %08x\n",
+			    id, n, cam_rd(smmu_mmss, CAM_SMMU_S2CR(n)));
 			found = 1;
 			break;
 		}
 		if (found) {
 			continue;
 		}
-		slot = nsmr;
 		for (n = 0; n < nsmr; n++) {
 			if ((cam_rd(smmu_mmss, CAM_SMMU_SMR(n)) &
 			    0x80000000u) == 0) {
-				slot = n;
 				break;
 			}
 		}
-		if (slot == nsmr) {
+		if (n == nsmr) {
 			printf("SWEET CAM: smmu: sid %04x no free smr\n", id);
 			continue;
 		}
-		cam_wr(smmu_mmss, CAM_SMMU_S2CR(slot), 1u << 16);
-		cam_wr(smmu_mmss, CAM_SMMU_SMR(slot), 0x80000000u | id);
+		cam_wr(smmu_mmss, CAM_SMMU_S2CR(n), slot);
+		cam_wr(smmu_mmss, CAM_SMMU_SMR(n), 0x80000000u | id);
 		printf("SWEET CAM: smmu: sid %04x -> smr%u %08x s2cr %08x\n",
-		    id, slot, cam_rd(smmu_mmss, CAM_SMMU_SMR(slot)),
-		    cam_rd(smmu_mmss, CAM_SMMU_S2CR(slot)));
+		    id, n, cam_rd(smmu_mmss, CAM_SMMU_SMR(n)),
+		    cam_rd(smmu_mmss, CAM_SMMU_S2CR(n)));
 	}
 }
 
@@ -1739,7 +1826,7 @@ cam_f2b(void)
 		printf("SWEET CAM: F2b: MMSS SMMU map failed\n");
 		return;
 	}
-	cam_smmu_vfe_bypass();
+	cam_smmu_vfe_translate();
 	if (kmem_alloc_contig(kernel_map, &va, CAM_VFE_TC_SIZE, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
@@ -1901,6 +1988,13 @@ cam_f2b(void)
 	    cam_rd(vfe, 0xB4u), cam_rd(vfe, 0xB8u), cam_rd(vfe, 0xBCu),
 	    cam_rd(vfe, 0xC0u), cam_rd(vfe, 0xC4u), cam_rd(vfe, 0xC8u),
 	    cam_rd(vfe, 0x338u), cam_rd(vfe, 0x46Cu));
+	printf("SWEET CAM: F2b: post smmu gfsr %08x gfsynr %08x %08x %08x "
+	    "cb%u cbfsr %08x\n", cam_rd(smmu_mmss, CAM_SMMU_SGFSR),
+	    cam_rd(smmu_mmss, CAM_SMMU_SGFSYNR0),
+	    cam_rd(smmu_mmss, CAM_SMMU_SGFSYNR1),
+	    cam_rd(smmu_mmss, CAM_SMMU_SGFSYNR2), cam_smmu_cb,
+	    cam_smmu_cb != 0 ? cam_rd(smmu_mmss + CAM_SMMU_CB_BASE +
+	    CAM_SMMU_CB_STRIDE * cam_smmu_cb, CAM_SMMU_CB_FSR) : 0u);
 
 	v = cam_rd(vfe, 0xCECu);
 	cam_wr(vfe, 0xCECu, v & ~0x2u);
