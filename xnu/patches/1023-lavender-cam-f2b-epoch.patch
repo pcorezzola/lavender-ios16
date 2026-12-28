@@ -1,0 +1,39 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index dbd4d45..873dc0a 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -24,7 +24,8 @@
+  *                   this at lvcam=3). 1011 prints one line before every
+  *                   access and gives the flusher 300 ms, so the last line
+  *                   of a frozen boot names the access that wedged it.
+- *   lvcam=6         F2b (1022): VFE48 0xca10000, line-based WM0 (frame_based=0,
++ *   lvcam=6         F2b (1023): 64x256 frame (valid epoch for the reg_update),
++ *                   VFE48 0xca10000, line-based WM0 (frame_based=0,
+  *                   WR_IMAGE_SIZE 0x1002f, WR_BUFFER_CFG 0x400bf), reload_wm
+  *                   0x80 = 1, testgen
+  *                   CAMIF enable and testgen GO (0xC58); WM0 frame-based
+@@ -1590,9 +1591,9 @@ static const uint32_t cam_vfe_ds[17] = {
+  * both ping-pong slots, enable the WM (0xCEC), latch the config (0x4AC) and
+  * wait for the WM0 frame-done bit (irq0 bit 8, status 0x6C).
+  */
+-#define CAM_VFE_TC_LINES        48u
++#define CAM_VFE_TC_LINES        256u
+ #define CAM_VFE_TC_PIXELS       64u
+-#define CAM_VFE_TC_SIZE         0x2000u
++#define CAM_VFE_TC_SIZE         0x4000u
+ 
+ static void
+ cam_f2b(void)
+@@ -1709,8 +1710,10 @@ cam_f2b(void)
+ 	cam_wr(vfe, 0xA0u + 0x0Cu, (uint32_t)pa);
+ 	cam_wr(vfe, 0xA0u + 0x10u, (uint32_t)(pa + CAM_VFE_TC_SIZE));
+ 	cam_wr(vfe, 0xA0u + 0x14u, 0x0u);
+-	cam_wr(vfe, 0xA0u + 0x1Cu, 0x0001002Fu);
+-	cam_wr(vfe, 0xA0u + 0x20u, 0x000400BFu);
++	cam_wr(vfe, 0xA0u + 0x1Cu,
++	    (1u << 16) | (CAM_VFE_TC_LINES - 1u));
++	cam_wr(vfe, 0xA0u + 0x20u, 3u | ((CAM_VFE_TC_LINES - 1u) << 2) |
++	    (4u << 16));
+ 	cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
+ 	cam_wr(vfe, 0x90u, 0x1u);
+ 	printf("SWEET CAM: F2b: bus_err %08x, 0x88 %08x xbar %08x\n",
