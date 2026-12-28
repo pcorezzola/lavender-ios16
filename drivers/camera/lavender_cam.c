@@ -24,10 +24,11 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2b (1035): raise vfe0_clk_src from 120 MHz to
- *                   576 MHz (MMPLL10, stock needs >= 404 MHz), SMMU ATOS
- *                   translation probe; keeps the RPM MMAXI vote, ACTLR
- *                   and VMID;
+ *   lvcam=6         F2b (1036): SMMU stage-1 context built exactly like
+ *                   stock (TCR2 SEP=7|PASIZE, TCR EPD1/SH_OS, MAIR0
+ *                   0x04ff44, TTBR0 ASID, SCTLR 0x1067, block desc
+ *                   nG/AP_RW/AttrIndx1/SH_OS), ATOS under SMMU halt;
+ *                   keeps vfe0 576 MHz, RPM MMAXI vote, ACTLR, VMID;
  *                   cache clean/invalidate around the VFE DMA
  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
  *                   module config (demux/scale/crop/clamp)
@@ -198,6 +199,7 @@ extern void flush_dcache64(addr64_t addr, unsigned length, int phys);
 #define CAM_SMMU_SCR0           0x00000u
 #define CAM_SMMU_IDR0           0x00020u
 #define CAM_SMMU_IDR1           0x00024u
+#define CAM_SMMU_IDR2           0x00028u
 #define CAM_SMMU_S2CR0          0x00c00u
 #define CAM_SMMU_SGFSR          0x00048u
 #define CAM_SMMU_SGFSYNR0       0x00050u
@@ -1105,7 +1107,7 @@ static void
 cam_smmu_vfe_translate(void)
 {
 	static const uint32_t sids[] = { 0x000u, 0xc00u, 0xc01u, 0xc02u, 0xc03u };
-	uint32_t idr0, idr1, nsmr, ncb, gfsr, g0, g1, g2, smr;
+	uint32_t idr0, idr1, idr2, nsmr, ncb, gfsr, g0, g1, g2, smr;
 	uint32_t mask, id, sctl[24];
 	vm_offset_t ptva = 0, cb;
 	uint64_t ptpa = 0;
@@ -1115,6 +1117,9 @@ cam_smmu_vfe_translate(void)
 
 	idr0 = cam_rd(smmu_mmss, CAM_SMMU_IDR0);
 	idr1 = cam_rd(smmu_mmss, CAM_SMMU_IDR1);
+	idr2 = cam_rd(smmu_mmss, CAM_SMMU_IDR2);
+	printf("SWEET CAM: smmu: idr2 %08x (ias %u oas %u ubs %u)\n",
+	    idr2, idr2 & 0xfu, (idr2 >> 4) & 0xfu, (idr2 >> 8) & 0xfu);
 	nsmr = idr0 & 0xffu;
 	ncb = idr1 & 0xffu;
 	if (ncb > CAM_NITEMS(sctl)) {
@@ -1172,12 +1177,17 @@ cam_smmu_vfe_translate(void)
 	}
 	ptpa = ptoa_64(pn);
 	for (i = 0; i < 6u; i++) {
+		/* 1036: stock io-pgtable-arm S1 block descriptor: nG |
+		 * AF | SH_OS | AP_RW | AttrIndx 1 (WB) | block. */
 		((volatile uint64_t *)ptva)[i] = ((uint64_t)i << 30) |
-		    (1ull << 10) | (3ull << 8) | 1ull;
+		    (1ull << 11) | (1ull << 10) | (2ull << 8) |
+		    (1ull << 6) | (1ull << 2) | 1ull;
 	}
 	flush_dcache64((addr64_t)ptva, 0x1000u, 0);
-	printf("SWEET CAM: smmu: cb%u table pa %#llx\n", slot,
-	    (unsigned long long)ptpa);
+	printf("SWEET CAM: smmu: cb%u table pa %#llx e0 %016llx e2 %016llx\n",
+	    slot, (unsigned long long)ptpa,
+	    (unsigned long long)((volatile uint64_t *)ptva)[0],
+	    (unsigned long long)((volatile uint64_t *)ptva)[2]);
 	cb = smmu_mmss + CAM_SMMU_CB_BASE + CAM_SMMU_CB_STRIDE * slot;
 	cam_wr(smmu_mmss, CAM_SMMU_CBA2R(slot), 0x1u);
 	/* 1034: stock arm-smmu sets QCOM ACTLR ISH|OSH|NSH and VMID =
@@ -1186,12 +1196,19 @@ cam_smmu_vfe_translate(void)
 	    (1u << 16) | (0xfu << 12) | (3u << 8) |
 	    ((slot + 2u) & 0xffu));
 	cam_wr(cb, CAM_SMMU_CB_ACTLR, 0x70000000u);
-	cam_wr(cb, CAM_SMMU_CB_TCR2, 0x1u);
-	cam_wr(cb, CAM_SMMU_CB_TCR, 25u | (1u << 8) | (1u << 10) |
-	    (3u << 12));
-	cam_wr(cb, CAM_SMMU_CB_MAIR0, 0xffu);
+	/* 1036: stock S1 context (io-pgtable-arm + arm-smmu):
+	 * TTBCR2 = SEP 7 (bits 17:15) | PASIZE (IDR2.IAS);
+	 * TTBCR = EPD1 | SH_OS | WBWA | T0SZ 25;
+	 * MAIR0 = NC 0x44 @0, WB 0xff @1, DEV 0x04 @2;
+	 * TTBR0 = table pa | ASID (cbndx + 1) << 48;
+	 * SCTLR = M | TRE | AFE | CFIE | CFRE | S1_ASIDPNE (0x1067). */
+	cam_wr(cb, CAM_SMMU_CB_TCR2, (7u << 15) | (idr2 & 0xfu));
+	cam_wr(cb, CAM_SMMU_CB_TCR, 0x00802519u);
+	cam_wr(cb, CAM_SMMU_CB_MAIR0, 0x0004ff44u);
 	cam_wr(cb, CAM_SMMU_CB_TTBR0, (uint32_t)ptpa);
-	cam_wr(cb, CAM_SMMU_CB_TTBR0 + 4u, (uint32_t)(ptpa >> 32));
+	cam_wr(cb, CAM_SMMU_CB_TTBR0 + 4u,
+	    (uint32_t)(((uint64_t)ptpa) >> 32) |
+	    (((slot + 1u) & 0xffu) << 16));
 	cam_wr(cb, CAM_SMMU_CB_FSR, 0xffffffffu);
 	cam_wr(cb, CAM_SMMU_CB_TLBIALL, 0x0u);
 	cam_wr(cb, CAM_SMMU_CB_TLBSYNC, 0x0u);
@@ -1199,7 +1216,7 @@ cam_smmu_vfe_translate(void)
 	    1u) != 0; i++) {
 		cam_wait(1);
 	}
-	cam_wr(cb, CAM_SMMU_CB_SCTLR, 0x67u);
+	cam_wr(cb, CAM_SMMU_CB_SCTLR, 0x1067u);
 	printf("SWEET CAM: smmu: cb%u cbar %08x cba2r %08x actlr %08x tcr %08x tcr2 "
 	    "%08x ttbr0 %08x%08x mair0 %08x sctlr %08x fsr %08x\n", slot,
 	    cam_rd(smmu_mmss, CAM_SMMU_CBAR(slot)),
@@ -1209,10 +1226,23 @@ cam_smmu_vfe_translate(void)
 	    cam_rd(cb, CAM_SMMU_CB_TTBR0 + 4u), cam_rd(cb, CAM_SMMU_CB_TTBR0),
 	    cam_rd(cb, CAM_SMMU_CB_MAIR0), cam_rd(cb, CAM_SMMU_CB_SCTLR),
 	    cam_rd(cb, CAM_SMMU_CB_FSR));
-	/* 1035: ATOS translation probe (0x80000000 should map to itself). */
+	/* 1036: ATOS under the SMMU local halt (arm_smmu_verify_fault:
+	 * IMPL_DEF1 micro_mmu_ctrl at +0x6000, halt req bit2, idle bit3). */
 	{
-		uint32_t atsr = 0, parlo, parhi;
+		uint32_t atsr = 0, parlo, parhi, def1, def1b;
 
+		def1 = cam_rd(smmu_mmss, 0x6000u);
+		cam_wr(smmu_mmss, 0x6000u, def1 | (1u << 2));
+		for (i = 0; i < 1000u; i++) {
+			def1b = cam_rd(smmu_mmss, 0x6000u);
+			if (def1b & (1u << 3)) {
+				break;
+			}
+			cam_wait(1);
+		}
+		printf("SWEET CAM: smmu: impl_def1 %08x -> %08x (idle %u "
+		    "after %u ms)\n", def1, def1b, (def1b >> 3) & 1u, i);
+		cam_wr(cb, CAM_SMMU_CB_FSR, 0xffffffffu);
 		*(volatile uint64_t *)(cb + 0x800u) = 0x80000000ull;
 		__asm__ volatile("dsb sy" ::: "memory");
 		for (i = 0; i < 200u; i++) {
@@ -1224,6 +1254,7 @@ cam_smmu_vfe_translate(void)
 		}
 		parlo = cam_rd(cb, 0x50u);
 		parhi = cam_rd(cb, 0x54u);
+		cam_wr(smmu_mmss, 0x6000u, def1 & ~(1u << 2));
 		printf("SWEET CAM: smmu: cb%u atos 80000000 -> %08x%08x "
 		    "atsr %08x fault %u\n", slot, parhi, parlo, atsr,
 		    parlo & 1u);
