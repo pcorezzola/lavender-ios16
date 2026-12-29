@@ -1,0 +1,49 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 3100cfe..a2da2e3 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -24,13 +24,12 @@
+  *                   this at lvcam=3). 1011 prints one line before every
+  *                   access and gives the flusher 300 ms, so the last line
+  *                   of a frozen boot names the access that wedged it.
+- *   lvcam=6         F2c (1042): 1041 found the working CSID TG config
+- *                   (core_ctrl_0=0x32103, core_ctrl_1=0x9: ECC clean,
+- *                   ISPIF SOF + VFE RDI0 SOF); the frame-based RDI WM
+- *                   still wrote nothing because max was pa+16384 while
+- *                   the TG frame is 16000 B. 1042 sets max = pa+16000
+- *                   (ping/pong) and runs UB 0/682 then 0/192; keeps
+- *                   the F2b testgen passes;
++ *   lvcam=6         F2c (1043): 1042 (max = pa+16000, UB 682/192) still
++ *                   wrote nothing (VFE RDI0 SOF + WM0 bus overflow +
++ *                   bus_err). 1043 does NOT call cam_smmu_vfe_translate()
++ *                   again in F2c: it reuses the F2b CB1 mapping (the
++ *                   second call re-pointed SIDs to CB2 and re-halted the
++ *                   SMMU); keeps the F2b testgen passes;
+  *                   cache clean/invalidate around the VFE DMA
+  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
+  *                   module config (demux/scale/crop/clamp)
+@@ -2870,7 +2869,11 @@ cam_f2c(void)
+ 		printf("SWEET CAM: F2c: map failed\n");
+ 		return;
+ 	}
+-	cam_smmu_vfe_translate();
++	/* 1043: reuse the F2b SMMU CB1 mapping (SIDs 0, 0xc00..0xc03 →
++	 * CB1 identity table, proven by the F2b passes above). The second
++	 * cam_smmu_vfe_translate() in 1040-1042 re-halted the SMMU, rewrote
++	 * the impl-defs and re-pointed the SIDs to CB2. */
++	printf("SWEET CAM: F2c: reusing SMMU cb %u\n", cam_smmu_cb);
+ 	if (kmem_alloc_contig(kernel_map, &va, CAM_F2C_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
+ 	    KERN_SUCCESS) {
+@@ -2894,8 +2897,9 @@ cam_f2c(void)
+ 	 * SOF + reg_update ack), but the frame-based RDI WM wrote nothing and
+ 	 * raised WM0 bus overflow. In 1038 the frame-based WM wrote fine when
+ 	 * max = pa + frame bytes exactly; here the TG frame is 1600 x 10 =
+-	 * 16000 bytes but max was pa + 16384. Set max = pa + 16000 (both
+-	 * slots) and run UB 0/682 then 0/192. */
++	 * 16000 bytes but max was pa + 16384. 1042 set max = pa + 16000
++	 * and still got no write; 1043 keeps that and only drops the second
++	 * SMMU setup (CB1 from F2b). */
+ 	for (pass = 0; pass < 2u; pass++) {
+ 		ubv = pass == 0u ? (682u - 1u) : (192u - 1u);
+ 		for (i = 0; i < CAM_F2C_SIZE; i += 4u) {
