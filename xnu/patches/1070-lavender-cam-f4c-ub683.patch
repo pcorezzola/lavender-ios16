@@ -1,0 +1,25 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index b91c196..225fa68 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -3830,7 +3830,7 @@ cam_f4c_5mp(void)
+ 	cam_wr(vfe, 0xA0u + 0x20u, 0x2u);
+ 	cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
+ 	cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
+-	cam_wr(vfe, 0xA0u + 0x18u, 0xBFu);
++	cam_wr(vfe, 0xA0u + 0x18u, 0x2AAu); /* 683-block UB FIFO for 5MP */
+ 	for (i = 1u; i < 7u; i++) { cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u); }
+ 	cam_wr(vfe, 0x90u, 0xC00u);
+ 	cam_wr(vfe, 0x46Cu, 0x7u);
+@@ -3906,6 +3906,11 @@ cam_f4c_5mp(void)
+ 	    cam_rd(ispif, CAM_ISPIF_VFE0_RDISTAT0));
+ 	printf("SWEET CAM: F4c: p0 sent %u zero %u other %u (want %u) p1 sent %u zero %u other %u\n",
+ 	    ns0, nz0, no0, fsz / 4u, ns1, nz1, no1);
++	printf("SWEET CAM: F4c: r0 %08x %08x %08x %08x r1 %08x %08x %08x %08x\n",
++	    *(volatile uint32_t *)(va + 0u), *(volatile uint32_t *)(va + 4u),
++	    *(volatile uint32_t *)(va + 8u), *(volatile uint32_t *)(va + 12u),
++	    *(volatile uint32_t *)(va + 3240u), *(volatile uint32_t *)(va + 3244u),
++	    *(volatile uint32_t *)(va + 3248u), *(volatile uint32_t *)(va + 3252u));
+ 
+ 	if (no0 > 1000000u) {
+ 		/* Full-FOV 320x240 Bayer GRBG (pair step 16: x in [0..2545], y in [0..1905]). */
