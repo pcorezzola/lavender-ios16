@@ -5110,6 +5110,7 @@ cam_f6a_probe_others(void)
 	cam_wait(5);
 	saved_c2 = (cam_pad_save(CAM_PM660L_SID, 0xC2u, &pad_c2) == 0);
 	if (saved_c2) {
+		cam_dvdd = pad_c2;
 		(void)cam_pad_drive(CAM_PM660L_SID, 0xC2u, 1);
 	}
 	cam_wait(5);
@@ -5127,7 +5128,8 @@ cam_f6a_probe_others(void)
 		cam_pad_restore(CAM_PM660L_SID, 0xC2u, &pad_c2);
 	}
 	cam_tlmm_drive(46u, 0);
-	cam_wait(50);
+	printf("SWEET CAM: F6a: cam2 powered down\n");
+	cam_wait(300);
 
 	/* --- 2. camera@1 (rear main 48MP: MCLK3=gpio35, RESET3=gpio52,
 	 *        VAF=gpio50, VANA=gpio62, VDIG=PM660L pad 4 = 0xc3) --- */
@@ -5138,6 +5140,7 @@ cam_f6a_probe_others(void)
 	cam_wait(5);
 	saved_c3 = (cam_pad_save(CAM_PM660L_SID, 0xC3u, &pad_c3) == 0);
 	if (saved_c3) {
+		cam_dvdd = pad_c3;
 		(void)cam_pad_drive(CAM_PM660L_SID, 0xC3u, 1);
 	}
 	cam_wait(5);
