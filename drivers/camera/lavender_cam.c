@@ -24,14 +24,13 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2c (1044): 1043 (CB1 reuse) still wrote nothing.
- *                   Five F2c passes to isolate the RDI WM write:
- *                   P0 per-frame RDI reg_update (stock pseudo-SOF re-arm),
- *                   P1 line-based RDI WM (0x1C 0x00310009, 0x20 0x007D0027),
- *                   P2 reversed order (WM enabled after TG runs),
- *                   P3 stock order (enable -> reg_update -> reload),
- *                   P4 reset 0x3FF (includes BUS_BDG) + per-frame update;
- *                   keeps the F2b testgen passes;
+ *   lvcam=6         F2c (1045): 1044 (per-frame reg_update, line WM, start
+ *                   order, reset 0x3FF) all wrote nothing. A6L's passing
+ *                   fixed mode (a6l_wm=6) uses TWO distinct ping/pong
+ *                   buffers of PAGE_ALIGN(2*frame) each (32 KB here) with
+ *                   max = addr + 32 KB (not addr + frame). 1045 allocates
+ *                   64 KB: ping pa / max pa+0x8000, pong pa+0x8000 / max
+ *                   pa+0x10000, UB 682 (0x2aa) then 192-1; keeps F2b;
  *                   cache clean/invalidate around the VFE DMA
  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
  *                   module config (demux/scale/crop/clamp)
@@ -2814,6 +2813,9 @@ cam_f2b(void)
 #define CAM_ISPIF_VFE0_RDISTAT0 0x02d0u
 #define CAM_F2C_SIZE            0x4000u
 
+#define CAM_F2C_BUF 0x10000u
+#define CAM_F2C_SLOT 0x8000u
+
 static void
 cam_f2c(void)
 {
@@ -2821,10 +2823,8 @@ cam_f2c(void)
 	uint64_t pa = 0;
 	ppnum_t pn;
 	uint32_t v, s0 = 0, s1 = 0, pp0 = 0, pp1 = 0, ns = 0, nz = 0, no = 0;
-	uint32_t bpl = 1600u, lines = 10u, fbytes = 16000u, ubv = 681u;
-	uint32_t wm14, wm1c, wm20;
-	uint32_t rstv;
-	unsigned pass, i, waited, rup;
+	uint32_t bpl = 1600u, lines = 10u, ubv;
+	unsigned pass, i, waited;
 
 	printf("SWEET CAM: F2c: CSID0 TG -> ISPIF RDI0 -> VFE0 RDI0 -> WM0\n");
 	if (cam_domain_power_up() != 0) {
@@ -2874,7 +2874,7 @@ cam_f2c(void)
 		return;
 	}
 	printf("SWEET CAM: F2c: reusing SMMU cb %u\n", cam_smmu_cb);
-	if (kmem_alloc_contig(kernel_map, &va, CAM_F2C_SIZE, PAGE_MASK, 0, 0,
+	if (kmem_alloc_contig(kernel_map, &va, CAM_F2C_BUF, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
 		printf("SWEET CAM: F2c: contiguous buffer failed\n");
@@ -2887,37 +2887,23 @@ cam_f2c(void)
 	}
 	pa = ptoa_64(pn);
 	printf("SWEET CAM: F2c: buffer pa %#llx size %u\n",
-	    (unsigned long long)pa, CAM_F2C_SIZE);
+	    (unsigned long long)pa, CAM_F2C_BUF);
 
 	csid = camss + CAM_CSID0_OFF;
 	ispif = camss + CAM_ISPIF_OFF;
 
-	/* 1044: five variants, one per pass:
-	 * P0 frame-based, per-frame RDI reg_update (stock pseudo-SOF re-arm)
-	 * P1 line-based WM: 0x1C = ((wpl+3)/4-1)<<16 | (lines-1) with
-	 *    wpl = cal_word_per_line(SBGGR10, 1280 px) = 200 → 0x31;
-	 *    0x20 = 3 | (lines-1)<<2 | ((cal(stride 1600)+1)/2)<<16 →
-	 *    0x007D0027
-	 * P2 reversed order: WM0 enabled/reloaded/reg_updated 20 ms after
-	 *    the CSID TG is already streaming
-	 * P3 stock order: enable WM, reg_update, then reload
-	 * P4 reset 0x3FF (also BUS_BDG bit3) + per-frame reg_update */
-	for (pass = 0; pass < 5u; pass++) {
-		wm14 = 0x2u;
-		wm1c = 0x0u;
-		wm20 = 0x2u;
-		rstv = 0x3F7u;
-		if (pass == 1u) {
-			wm14 = 0x0u;
-			wm1c = 0x00310009u;
-			wm20 = 0x007D0027u;
-		} else if (pass == 4u) {
-			rstv = 0x3FFu;
-		}
-		for (i = 0; i < CAM_F2C_SIZE; i += 4u) {
+	/* 1045: A6L's passing fixed mode (a6l_wm=6) allocates TWO distinct
+	 * ping/pong buffers of PAGE_ALIGN(2 * frame) bytes each (32 KB for the
+	 * 16000-byte frame) and programs max = addr + that full size, NOT
+	 * addr + frame. 1045 uses 64 KB: ping pa / max pa+0x8000, pong
+	 * pa+0x8000 / max pa+0x10000. Pass 0 UB depth 682 (mainline 0x2aa),
+	 * pass 1 UB 192-1 (vendor RDI). */
+	for (pass = 0; pass < 2u; pass++) {
+		ubv = pass == 0u ? 682u : (192u - 1u);
+		for (i = 0; i < CAM_F2C_BUF; i += 4u) {
 			*(volatile uint32_t *)(va + i) = 0xA5A5A5A5u;
 		}
-		flush_dcache64((addr64_t)va, (unsigned)CAM_F2C_SIZE, 0);
+		flush_dcache64((addr64_t)va, (unsigned)CAM_F2C_BUF, 0);
 
 		cam_wr(csid, 0x10u, 0x7FFFu);
 		for (i = 0; i < 200u; i++) {
@@ -2973,7 +2959,7 @@ cam_f2c(void)
 		cam_wr(ispif, CAM_ISPIF_VFE0_MASK2, 0x00001249u);
 		cam_wr(ispif, CAM_ISPIF_IRQ_GCLR, 0x1u);
 
-		cam_wr(vfe, 0x18u, rstv);
+		cam_wr(vfe, 0x18u, 0x3F7u);
 		cam_wait(10);
 		cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
 		cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
@@ -2991,14 +2977,12 @@ cam_f2c(void)
 		}
 		cam_wr(vfe, 0x3Cu, 0x1u);
 		cam_wr(vfe, 0xA0u + 0x04u, (uint32_t)pa);
-		cam_wr(vfe, 0xA0u + 0x08u,
-		    (uint32_t)((pa + fbytes) & ~31ull));
-		cam_wr(vfe, 0xA0u + 0x0Cu, (uint32_t)pa);
-		cam_wr(vfe, 0xA0u + 0x10u,
-		    (uint32_t)((pa + fbytes) & ~31ull));
-		cam_wr(vfe, 0xA0u + 0x14u, wm14);
-		cam_wr(vfe, 0xA0u + 0x1Cu, wm1c);
-		cam_wr(vfe, 0xA0u + 0x20u, wm20);
+		cam_wr(vfe, 0xA0u + 0x08u, (uint32_t)(pa + CAM_F2C_SLOT));
+		cam_wr(vfe, 0xA0u + 0x0Cu, (uint32_t)(pa + CAM_F2C_SLOT));
+		cam_wr(vfe, 0xA0u + 0x10u, (uint32_t)(pa + 2u * CAM_F2C_SLOT));
+		cam_wr(vfe, 0xA0u + 0x14u, 0x2u);
+		cam_wr(vfe, 0xA0u + 0x1Cu, 0x0u);
+		cam_wr(vfe, 0xA0u + 0x20u, 0x2u);
 		cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
 		cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
 		cam_wr(vfe, 0xA0u + 0x18u, ubv);
@@ -3010,42 +2994,19 @@ cam_f2c(void)
 		cam_wr(vfe, 0x5Cu, 0x80000120u);
 		cam_wr(vfe, 0x60u, 0x20000380u);
 		cam_wr(vfe, 0x58u, 1u);
-		rup = 0;
-		if (pass != 2u) {
-			v = cam_rd(vfe, 0xCECu);
-			cam_wr(vfe, 0xCECu, v | 0x2u);
-			if (pass == 3u) {
-				cam_wr(vfe, 0x4ACu, 0x2u);
-				cam_wr(vfe, 0x80u, 0x1u);
-			} else {
-				cam_wr(vfe, 0x80u, 0x1u);
-				cam_wr(vfe, 0x4ACu, 0x2u);
-			}
-		}
+		v = cam_rd(vfe, 0xCECu);
+		cam_wr(vfe, 0xCECu, v | 0x2u);
+		cam_wr(vfe, 0x80u, 0x1u);
+		cam_wr(vfe, 0x4ACu, 0x2u);
 
 		cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFDFFu);
 		cam_wr(csid, 0xA8u, 0x00A06437u);
-		if (pass == 2u) {
-			cam_wait(20);
-			v = cam_rd(vfe, 0xCECu);
-			cam_wr(vfe, 0xCECu, v | 0x2u);
-			cam_wr(vfe, 0x80u, 0x1u);
-			cam_wr(vfe, 0x4ACu, 0x2u);
-		}
 
 		s0 = 0;
 		s1 = 0;
 		for (i = 0; i < 200u; i++) {
 			s0 = cam_rd(vfe, 0x6Cu);
 			s1 = cam_rd(vfe, 0x70u);
-			if (pass == 0u || pass == 4u) {
-				if (s0 & 0x20u) {
-					rup++;
-					cam_wr(vfe, 0x64u, 0x20u);
-					cam_wr(vfe, 0x58u, 1u);
-					cam_wr(vfe, 0x4ACu, 0x2u);
-				}
-			}
 			if (s0 & 0x100u) {
 				break;
 			}
@@ -3055,11 +3016,11 @@ cam_f2c(void)
 		pp0 = cam_rd(vfe, 0x338u);
 		cam_wait(20);
 		pp1 = cam_rd(vfe, 0x338u);
-		flush_dcache64((addr64_t)va, (unsigned)CAM_F2C_SIZE, 0);
+		flush_dcache64((addr64_t)va, (unsigned)CAM_F2C_BUF, 0);
 		ns = 0;
 		nz = 0;
 		no = 0;
-		for (i = 0; i < CAM_F2C_SIZE; i += 4u) {
+		for (i = 0; i < CAM_F2C_BUF; i += 4u) {
 			v = *(volatile uint32_t *)(va + i);
 			if (v == 0xA5A5A5A5u) {
 				ns++;
@@ -3069,23 +3030,26 @@ cam_f2c(void)
 				no++;
 			}
 		}
-		printf("SWEET CAM: F2c[%u] irq0 %08x irq1 %08x wait %u rup %u; "
-		    "sentinel %u zero %u other %u\n", pass, s0, s1, waited, rup,
-		    ns, nz, no);
-		printf("SWEET CAM: F2c[%u] first %08x %08x %08x %08x %08x "
+		printf("SWEET CAM: F2c[%u] ub %u: irq0 %08x irq1 %08x wait %u; "
+		    "sentinel %u zero %u other %u (of %u)\n", pass, ubv + 1u,
+		    s0, s1, waited, ns, nz, no, CAM_F2C_BUF / 4u);
+		printf("SWEET CAM: F2c[%u] ping %08x %08x %08x %08x pong %08x "
 		    "%08x %08x %08x\n", pass,
 		    *(volatile uint32_t *)(va),
 		    *(volatile uint32_t *)(va + 4),
 		    *(volatile uint32_t *)(va + 8),
 		    *(volatile uint32_t *)(va + 12),
-		    *(volatile uint32_t *)(va + 16),
-		    *(volatile uint32_t *)(va + 20),
-		    *(volatile uint32_t *)(va + 24),
-		    *(volatile uint32_t *)(va + 28));
+		    *(volatile uint32_t *)(va + CAM_F2C_SLOT),
+		    *(volatile uint32_t *)(va + CAM_F2C_SLOT + 4),
+		    *(volatile uint32_t *)(va + CAM_F2C_SLOT + 8),
+		    *(volatile uint32_t *)(va + CAM_F2C_SLOT + 12));
 		printf("SWEET CAM: F2c[%u] bus %08x pp %08x->%08x 338 %08x viol "
-		    "%08x csid %08x/%08x\n", pass, cam_rd(vfe, 0xC94u), pp0,
-		    pp1, cam_rd(vfe, 0x338u), cam_rd(vfe, 0x7Cu),
-		    cam_rd(csid, 0x6Cu), cam_rd(csid, 0x9Cu));
+		    "%08x\n", pass, cam_rd(vfe, 0xC94u), pp0, pp1,
+		    cam_rd(vfe, 0x338u), cam_rd(vfe, 0x7Cu));
+		printf("SWEET CAM: F2c[%u] wm a4 %08x a8 %08x ac %08x b0 %08x "
+		    "b8 %08x\n", pass, cam_rd(vfe, 0xA4u),
+		    cam_rd(vfe, 0xA8u), cam_rd(vfe, 0xACu),
+		    cam_rd(vfe, 0xB0u), cam_rd(vfe, 0xB8u));
 		cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFCFFu);
 		cam_wr(csid, 0xA8u, 0x00A06436u);
 		v = cam_rd(vfe, 0xCECu);
@@ -3095,9 +3059,9 @@ cam_f2c(void)
 	cam_branch_off(0xe008u);
 	cam_branch_off(0xe004u);
 	cam_branch_off(0x5024u);
+	cam_branch_off(0x3c3cu);
 	cam_branch_off(0x36bcu);
 	cam_branch_off(0x36b8u);
-	cam_branch_off(0x3c3cu);
 	cam_branch_off(0x3730u);
 	cam_branch_off(0x30d4u);
 	cam_branch_off(0x30e4u);
