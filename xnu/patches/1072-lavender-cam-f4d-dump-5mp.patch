@@ -1,0 +1,22 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 0c0e9f3..e45d3da 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -3982,7 +3982,7 @@ cam_f4c_5mp(void)
+ 	    *(volatile uint32_t *)(va + 3240u), *(volatile uint32_t *)(va + 3244u),
+ 	    *(volatile uint32_t *)(va + 3248u), *(volatile uint32_t *)(va + 3252u));
+ 
+-	if (cam_step == 12u && no0 != (fsz / 4u)) {
++	if (cam_step == 12u && no0 < (fsz / 4u)) {
+ 		/* 1071: 5MP overflowed -> try official 1296x972 (1.26MP, 1574640 B). */
+ 		const unsigned w1m = 1296u, h1m = 972u;
+ 		const unsigned fsz1m = w1m * h1m * 10u / 8u; /* 1574640 B */
+@@ -4030,7 +4030,7 @@ cam_f4c_5mp(void)
+ 			cam_f4_dump_bayer_ex("full1m", va, w1m, h1m, 0u, 0u, 320u, 240u, 8u, 8u);
+ 			cam_f4_dump_bayer_ex("crop1m", va, w1m, h1m, 568u, 426u, 160u, 120u, 2u, 2u);
+ 		}
+-	} else if (no0 > 1000000u) {
++	} else if (no0 >= (fsz / 4u)) {
+ 		/* Full-FOV 320x240 Bayer GRBG (pair step 16: x in [0..2545], y in [0..1905]). */
+ 		cam_f4_dump_bayer_ex("full5m", va, src_w, src_h, 0u, 0u, 320u, 240u, 16u, 16u);
+ 		/* True 1:1 native 5MP center crop 160x120 (zero downsampling!). */
