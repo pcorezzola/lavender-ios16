@@ -3400,7 +3400,7 @@ lavender_cam_probe(void)
 	}
 	cam_sel = sel;
 	(void)PE_parse_boot_argn("lvcamsmoke", &smoke, sizeof(smoke));
-	if (step >= 4 || smoke != 0) {
+	if (step == 4 || smoke != 0) {
 		cam_no_pmic = 1;
 	}
 	if (kernel_thread_start(lavender_cam_thread, NULL, &thread) ==
