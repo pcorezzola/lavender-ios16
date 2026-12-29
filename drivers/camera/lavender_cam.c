@@ -3310,16 +3310,17 @@ cam_csiphy0_lane_2ph(vm_offset_t p, uint32_t off, uint32_t settle, int is_clk)
 	cam_wr(p, off + 0x0Cu, 0xA5u);            /* cfg4: T_HS_CLK_MISS_660 */
 	cam_wr(p, off + 0x10u, 0x52u);            /* cfg5: HS_REC_EQ */
 	cam_wr(p, off + 0x1Cu, 0x0Au);            /* test_imp */
-	if (is_clk) {
-		cam_wr(p, off + 0x28u, 0x04u);    /* misc1: IS_CLKLANE */
-	}
+	cam_wr(p, off + 0x28u, is_clk ? 0x04u : 0x00u);
 }
 
 static void
 cam_csiphy0_start_2lane(vm_offset_t p, uint32_t settle)
 {
-	/* Clear and unmask CSIPHY interrupts (v3.5). */
+	/* 1056: msm_csiphy_3ph_reset() + exact v3.5 power-up sequence. */
+	cam_wr(p, 0x800u, 0x1u);
+	cam_wait(6);
 	cam_wr(p, 0x800u, 0x0u);
+	cam_wr(p, 0x814u, 0x0u);                  /* lanes off during cfg */
 	cam_wr(p, 0x818u, 0x1u);                  /* ctrl6: PWRDN_B */
 	cam_wr(p, 0x81Cu, 0x6u);                  /* ctrl7 */
 	cam_wr(p, 0x82Cu, 0xFFu);
@@ -3342,7 +3343,9 @@ cam_csiphy0_start_2lane(vm_offset_t p, uint32_t settle)
 	for (unsigned k = 0; k < 11u; k++) {
 		cam_wr(p, 0x858u + 4u * k, 0xFFu);
 	}
-	cam_wr(p, 0x828u, 0x01u);                 /* glbl_irq_cmd clear */
+	cam_wr(p, 0x828u, 0x01u);                 /* pulse IRQ clear */
+	cam_wait(1);
+	cam_wr(p, 0x828u, 0x00u);
 }
 
 
@@ -3668,10 +3671,10 @@ cam_f3b(void)
 		}
 		waited = i;
 		(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0005u, &fc1);
-		printf("SWEET CAM: F3b[p%u set=%02x] fc %u->%u csid tot %08x ecc %08x "
+		printf("SWEET CAM: F3b[p%u set=%02x] fc %u->%u csid sh %08x tot %08x ecc %08x "
 		    "st %08x irq0 %08x irq1 %08x\n",
 		    pass, settles[pass], fc0, fc1,
-		    cam_rd(csid, 0x98u), cam_rd(csid, 0x9Cu),
+		    cam_rd(csid, 0x78u), cam_rd(csid, 0x98u), cam_rd(csid, 0x9Cu),
 		    cam_rd(csid, 0x6Cu), s0, s1);
 		printf("SWEET CAM: F3b[p%u] phy st0-7 %02x %02x %02x %02x %02x %02x "
 		    "%02x %02x\n", pass,
