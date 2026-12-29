@@ -1454,8 +1454,8 @@ cam_smmu_vfe_translate(void)
 
 #define CAM_GPIO_RESET0         48u              /* camera@0 reset, low active */
 #define CAM_GPIO_AVDD0          46u              /* camera@0 cam_vana, high */
-#define CAM_GPIO_CCI_SDA0       36u              /* CCI master 0 data */
-#define CAM_GPIO_CCI_SCL0       37u              /* CCI master 0 clock */
+static unsigned cam_cci_sda = 36u;       /* CCI master 0=36, 1=38 */
+static unsigned cam_cci_scl = 37u;       /* CCI master 0=37, 1=39 */
 
 
 struct cam_pad {
@@ -1996,23 +1996,23 @@ cam_i2c_half(void)
 static void
 cam_i2c_start(void)
 {
-	cam_i2c_line(CAM_GPIO_CCI_SDA0, 1);
-	cam_i2c_line(CAM_GPIO_CCI_SCL0, 1);
+	cam_i2c_line(cam_cci_sda, 1);
+	cam_i2c_line(cam_cci_scl, 1);
 	cam_i2c_half();
-	cam_i2c_line(CAM_GPIO_CCI_SDA0, 0);
+	cam_i2c_line(cam_cci_sda, 0);
 	cam_i2c_half();
-	cam_i2c_line(CAM_GPIO_CCI_SCL0, 0);
+	cam_i2c_line(cam_cci_scl, 0);
 	cam_i2c_half();
 }
 
 static void
 cam_i2c_stop(void)
 {
-	cam_i2c_line(CAM_GPIO_CCI_SDA0, 0);
+	cam_i2c_line(cam_cci_sda, 0);
 	cam_i2c_half();
-	cam_i2c_line(CAM_GPIO_CCI_SCL0, 1);
+	cam_i2c_line(cam_cci_scl, 1);
 	cam_i2c_half();
-	cam_i2c_line(CAM_GPIO_CCI_SDA0, 1);
+	cam_i2c_line(cam_cci_sda, 1);
 	cam_i2c_half();
 }
 
@@ -2022,16 +2022,16 @@ cam_i2c_bit(int out)
 {
 	int in;
 
-	cam_i2c_line(CAM_GPIO_CCI_SDA0, out);
+	cam_i2c_line(cam_cci_sda, out);
 	cam_i2c_half();
-	cam_i2c_line(CAM_GPIO_CCI_SCL0, 1);
-	for (unsigned stretched = 0; !cam_i2c_level(CAM_GPIO_CCI_SCL0) &&
+	cam_i2c_line(cam_cci_scl, 1);
+	for (unsigned stretched = 0; !cam_i2c_level(cam_cci_scl) &&
 	    stretched < 100; stretched++) {
 		cam_i2c_half();
 	}
 	cam_i2c_half();
-	in = cam_i2c_level(CAM_GPIO_CCI_SDA0);
-	cam_i2c_line(CAM_GPIO_CCI_SCL0, 0);
+	in = cam_i2c_level(cam_cci_sda);
+	cam_i2c_line(cam_cci_scl, 0);
 	return in;
 }
 
@@ -2066,11 +2066,11 @@ cam_i2c_unwedge(void)
 	unsigned clocks;
 
 	for (clocks = 1; clocks <= 9; clocks++) {
-		cam_i2c_line(CAM_GPIO_CCI_SCL0, 0);
+		cam_i2c_line(cam_cci_scl, 0);
 		cam_i2c_half();
-		cam_i2c_line(CAM_GPIO_CCI_SCL0, 1);
+		cam_i2c_line(cam_cci_scl, 1);
 		cam_i2c_half();
-		if (cam_i2c_level(CAM_GPIO_CCI_SDA0)) {
+		if (cam_i2c_level(cam_cci_sda)) {
 			cam_i2c_stop();
 			printf("SWEET CAM: i2c data line came back after %u "
 			    "clock(s)\n", clocks);
@@ -2083,38 +2083,38 @@ cam_i2c_unwedge(void)
 static int
 cam_i2c_take(void)
 {
-	cam_sda_cfg = cam_rd(tlmm, CAM_GPIO_CCI_SDA0 * 0x1000u);
-	cam_sda_io = cam_rd(tlmm, CAM_GPIO_CCI_SDA0 * 0x1000u + 4u);
-	cam_scl_cfg = cam_rd(tlmm, CAM_GPIO_CCI_SCL0 * 0x1000u);
-	cam_scl_io = cam_rd(tlmm, CAM_GPIO_CCI_SCL0 * 0x1000u + 4u);
+	cam_sda_cfg = cam_rd(tlmm, cam_cci_sda * 0x1000u);
+	cam_sda_io = cam_rd(tlmm, cam_cci_sda * 0x1000u + 4u);
+	cam_scl_cfg = cam_rd(tlmm, cam_cci_scl * 0x1000u);
+	cam_scl_io = cam_rd(tlmm, cam_cci_scl * 0x1000u + 4u);
 	printf("SWEET CAM: i2c take sda gpio%u cfg %08x io %08x, scl gpio%u "
-	    "cfg %08x io %08x\n", CAM_GPIO_CCI_SDA0, cam_sda_cfg, cam_sda_io,
-	    CAM_GPIO_CCI_SCL0, cam_scl_cfg, cam_scl_io);
-	cam_i2c_line(CAM_GPIO_CCI_SDA0, 1);
-	cam_i2c_line(CAM_GPIO_CCI_SCL0, 1);
+	    "cfg %08x io %08x\n", cam_cci_sda, cam_sda_cfg, cam_sda_io,
+	    cam_cci_scl, cam_scl_cfg, cam_scl_io);
+	cam_i2c_line(cam_cci_sda, 1);
+	cam_i2c_line(cam_cci_scl, 1);
 	cam_i2c_half();
-	if (cam_i2c_level(CAM_GPIO_CCI_SDA0) &&
-	    cam_i2c_level(CAM_GPIO_CCI_SCL0)) {
+	if (cam_i2c_level(cam_cci_sda) &&
+	    cam_i2c_level(cam_cci_scl)) {
 		return 0;
 	}
-	if (cam_i2c_level(CAM_GPIO_CCI_SCL0) &&
-	    !cam_i2c_level(CAM_GPIO_CCI_SDA0) && cam_i2c_unwedge() == 0 &&
-	    cam_i2c_level(CAM_GPIO_CCI_SCL0)) {
+	if (cam_i2c_level(cam_cci_scl) &&
+	    !cam_i2c_level(cam_cci_sda) && cam_i2c_unwedge() == 0 &&
+	    cam_i2c_level(cam_cci_scl)) {
 		return 0;
 	}
 	printf("SWEET CAM: i2c bus is not at rest (sda %u scl %u): not "
-	    "touched\n", cam_i2c_level(CAM_GPIO_CCI_SDA0),
-	    cam_i2c_level(CAM_GPIO_CCI_SCL0));
+	    "touched\n", cam_i2c_level(cam_cci_sda),
+	    cam_i2c_level(cam_cci_scl));
 	return EIO;
 }
 
 static void
 cam_i2c_give(void)
 {
-	cam_wr(tlmm, CAM_GPIO_CCI_SDA0 * 0x1000u + 4u, cam_sda_io);
-	cam_wr(tlmm, CAM_GPIO_CCI_SCL0 * 0x1000u + 4u, cam_scl_io);
-	cam_wr(tlmm, CAM_GPIO_CCI_SDA0 * 0x1000u, cam_sda_cfg);
-	cam_wr(tlmm, CAM_GPIO_CCI_SCL0 * 0x1000u, cam_scl_cfg);
+	cam_wr(tlmm, cam_cci_sda * 0x1000u + 4u, cam_sda_io);
+	cam_wr(tlmm, cam_cci_scl * 0x1000u + 4u, cam_scl_io);
+	cam_wr(tlmm, cam_cci_sda * 0x1000u, cam_sda_cfg);
+	cam_wr(tlmm, cam_cci_scl * 0x1000u, cam_scl_cfg);
 }
 
 /* Write the out bytes, then read in_count after a repeated start. */
@@ -5023,6 +5023,144 @@ lvcam_dev_register(void)
 	printf("SWEET CAM: registered /dev/lvcam (major %d)\n", g_lvcam_cmajor);
 }
 
+
+/* === F6a: probe camera@2 (front) and camera@1 (rear main 48MP) on CCI1 === */
+
+static void
+cam_f6_mclk_set(unsigned rcg_off, unsigned cbcr_off, unsigned gpio, int on)
+{
+	uint32_t v;
+
+	if (!on) {
+		cam_branch_off(cbcr_off);
+		cam_wr(tlmm, gpio * 0x1000u, 0x01u); /* back to safe input */
+		return;
+	}
+	/* Ensure MMPLL10 is locked at 576 MHz (same as MCLK0). */
+	v = cam_rd(mmcc, 0x190u); /* MMPLL10_MODE */
+	if ((v & (1u << 31)) == 0u) {
+		cam_vfe_clk_576();
+	}
+	cam_wr(mmcc, rcg_off + CAM_RCG_M_REG, 0x00000001u);
+	cam_wr(mmcc, rcg_off + CAM_RCG_N_REG, 0x000000e8u);
+	cam_wr(mmcc, rcg_off + CAM_RCG_D_REG, 0x000000e7u);
+	cam_wr(mmcc, rcg_off + 0x04u, CAM_RCG_CFG_MCLK0_24MHZ);
+	cam_wr(mmcc, rcg_off, 0x1u);
+	(void)cam_poll(mmcc, rcg_off, 0x1u, 0u, 20);
+	(void)cam_branch_on(cbcr_off);
+	/* TLMM func 1 = cam_mclk, 2mA drive, no pull */
+	cam_wr(tlmm, gpio * 0x1000u, (1u << 2) | (0u << 6) | 0u);
+}
+
+static void
+cam_f6_scan_cci1(const char *label)
+{
+	unsigned addr, found = 0u;
+	uint8_t b0, b1, b2;
+
+	printf("SWEET CAM: F6a[%s]: scanning CCI1 (sda=gpio%u scl=gpio%u)\n",
+	    label, cam_cci_sda, cam_cci_scl);
+	if (cam_i2c_take() != 0) {
+		printf("SWEET CAM: F6a[%s]: CCI1 bus take failed\n", label);
+		return;
+	}
+	for (addr = 0x08u; addr <= 0x77u; addr++) {
+		/* Probe with a 1-byte read from reg 0x0000 (Samsung/Sony/EEPROM). */
+		b0 = b1 = b2 = 0xFFu;
+		if (cam_i2c_rd8((uint8_t)addr, 0x0000u, &b0) == 0) {
+			(void)cam_i2c_rd8((uint8_t)addr, 0x0001u, &b1);
+			printf("SWEET CAM: F6a[%s]: ACK 0x%02x  reg00=%02x%02x",
+			    label, addr, b0, b1);
+			b0 = b1 = b2 = 0xFFu;
+			if (cam_i2c_rd8((uint8_t)addr, 0x300Au, &b0) == 0 &&
+			    cam_i2c_rd8((uint8_t)addr, 0x300Bu, &b1) == 0) {
+				(void)cam_i2c_rd8((uint8_t)addr, 0x300Cu, &b2);
+				printf("  ov300a=%02x%02x%02x", b0, b1, b2);
+			}
+			printf("\n");
+			found++;
+		}
+	}
+	printf("SWEET CAM: F6a[%s]: %u device(s) ACKed\n", label, found);
+	cam_i2c_give();
+}
+
+static void
+cam_f6a_probe_others(void)
+{
+	struct cam_pad_state pad_c2, pad_c3;
+	int saved_c2 = 0, saved_c3 = 0;
+	unsigned orig_sda = cam_cci_sda, orig_scl = cam_cci_scl;
+
+	if (mmcc == 0) { mmcc = ml_io_map(CAM_MMCC_PA, CAM_MMCC_SIZE); }
+	if (tlmm == 0) { tlmm = ml_io_map(CAM_TLMM_SOUTH_PA, CAM_TLMM_SOUTH_SIZE); }
+	if (mmcc == 0 || tlmm == 0) {
+		printf("SWEET CAM: F6a: mmcc/tlmm map failed\n");
+		return;
+	}
+	cam_cci_sda = 38u;
+	cam_cci_scl = 39u;
+
+	/* --- 1. camera@2 (front: MCLK1=gpio33, RESET1=gpio47, STBY1=gpio45,
+	 *        VANA=gpio46, VDIG=PM660L pad 3 = 0xc2) --- */
+	printf("SWEET CAM: F6a: powering camera@2 (front, csiphy2/csid2)\n");
+	cam_tlmm_drive(47u, 0); /* RESET1 low */
+	cam_tlmm_drive(45u, 0); /* STBY1 low */
+	cam_tlmm_drive(46u, 1); /* VANA 2.8V on */
+	cam_wait(5);
+	saved_c2 = (cam_pad_save(CAM_PM660L_SID, 0xC2u, &pad_c2) == 0);
+	if (saved_c2) {
+		(void)cam_pad_drive(CAM_PM660L_SID, 0xC2u, 1);
+	}
+	cam_wait(5);
+	cam_f6_mclk_set(0x3390u, 0x33B4u, 33u, 1); /* MCLK1 24 MHz */
+	cam_wait(5);
+	cam_tlmm_drive(45u, 1); /* STBY1 high */
+	cam_wait(5);
+	cam_tlmm_drive(47u, 1); /* RESET1 high */
+	cam_wait(20);
+	cam_f6_scan_cci1("cam2-front");
+	cam_tlmm_drive(47u, 0);
+	cam_tlmm_drive(45u, 0);
+	cam_f6_mclk_set(0x3390u, 0x33B4u, 33u, 0);
+	if (saved_c2) {
+		cam_pad_restore(CAM_PM660L_SID, 0xC2u, &pad_c2);
+	}
+	cam_tlmm_drive(46u, 0);
+	cam_wait(50);
+
+	/* --- 2. camera@1 (rear main 48MP: MCLK3=gpio35, RESET3=gpio52,
+	 *        VAF=gpio50, VANA=gpio62, VDIG=PM660L pad 4 = 0xc3) --- */
+	printf("SWEET CAM: F6a: powering camera@1 (rear main 48MP, csiphy1/csid1)\n");
+	cam_tlmm_drive(52u, 0); /* RESET3 low */
+	cam_tlmm_drive(50u, 0); /* VAF low */
+	cam_tlmm_drive(62u, 1); /* VANA 2.8V on */
+	cam_wait(5);
+	saved_c3 = (cam_pad_save(CAM_PM660L_SID, 0xC3u, &pad_c3) == 0);
+	if (saved_c3) {
+		(void)cam_pad_drive(CAM_PM660L_SID, 0xC3u, 1);
+	}
+	cam_wait(5);
+	cam_f6_mclk_set(0x33F0u, 0x3414u, 35u, 1); /* MCLK3 24 MHz */
+	cam_wait(5);
+	cam_tlmm_drive(50u, 1); /* VAF on */
+	cam_wait(5);
+	cam_tlmm_drive(52u, 1); /* RESET3 high */
+	cam_wait(20);
+	cam_f6_scan_cci1("cam1-rear48m");
+	cam_tlmm_drive(52u, 0);
+	cam_tlmm_drive(50u, 0);
+	cam_f6_mclk_set(0x33F0u, 0x3414u, 35u, 0);
+	if (saved_c3) {
+		cam_pad_restore(CAM_PM660L_SID, 0xC3u, &pad_c3);
+	}
+	cam_tlmm_drive(62u, 0);
+
+	cam_cci_sda = orig_sda;
+	cam_cci_scl = orig_scl;
+	printf("SWEET CAM: F6a done\n");
+}
+
 static void
 lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -5101,6 +5239,8 @@ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
 		cam_f3b();
 	} else if (cam_step == 11 || cam_step == 12) {
 		cam_f4c_5mp();
+	} else if (cam_step == 14) {
+		cam_f6a_probe_others();
 	} else if (cam_step == 13) {
 		struct lvcam_capture_req req = { .mode = LVCAM_MODE_640x480, .tp = 0, .exp = 0, .again = 0 };
 		int err = lvcam_dev_capture(&req);
