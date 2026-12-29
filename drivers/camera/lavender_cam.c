@@ -3432,6 +3432,39 @@ cam_s5k_write_table(const struct cam_s5k_reg *t, unsigned n)
 }
 
 static void
+cam_f4_dump_bayer(const char *tag, vm_offset_t va, unsigned out_h)
+{
+	static const char hex[] = "0123456789abcdef";
+	char line[161];
+	unsigned oy, ox, half, pos, chunk = 0u;
+
+	printf("SWEET CAM: CAMIMG_BEGIN %s 160 %u\n", tag, out_h);
+	for (oy = 0u; oy < out_h; oy++) {
+		unsigned sy = (oy >> 1) * (480u / (out_h >> 1)) + (oy & 1u);
+		if (out_h <= 4u) {
+			sy = oy;
+		}
+		for (half = 0u; half < 2u; half++) {
+			pos = 0u;
+			for (ox = half * 80u; ox < (half + 1u) * 80u; ox++) {
+				unsigned sx = (ox >> 1) * 8u + (ox & 1u);
+				unsigned off = sy * 800u + (sx >> 2) * 5u + (sx & 3u);
+				uint8_t b = *(volatile uint8_t *)(va + off);
+				line[pos++] = hex[b >> 4];
+				line[pos++] = hex[b & 0xFu];
+			}
+			line[pos] = '\0';
+			printf("SWEET CAM: CAMIMG %s %03u %s\n", tag, chunk++, line);
+			if ((chunk & 7u) == 0u) {
+				cam_wait(20);
+			}
+		}
+	}
+	cam_wait(40);
+	printf("SWEET CAM: CAMIMG_END %s %u\n", tag, chunk);
+}
+
+static void
 cam_f3b_dump_stats(const char *tag, vm_offset_t va)
 {
 	const unsigned fsz = 640u * 480u * 10u / 8u; /* 384000 bytes RAW10 */
@@ -3851,6 +3884,9 @@ cam_f3b(void)
 	    *(volatile uint32_t *)(va + CAM_F3B_SLOT + 12));
 	cam_f3b_dump_stats("tp2-p0", va);
 	cam_f3b_dump_stats("tp2-p1", va + CAM_F3B_SLOT);
+	if (cam_step == 10u) {
+		cam_f4_dump_bayer("tp2", va, 4u);
+	}
 
 	/* 1065: switch off test pattern (real sensor image) and capture. */
 	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0601u, 0x00u);
@@ -3862,6 +3898,9 @@ cam_f3b(void)
 	    fc0, fc1, cam_rd(csid, 0x98u), cam_rd(csid, 0x9Cu), cam_rd(csid, 0xA0u));
 	cam_f3b_dump_stats("real-p0", va);
 	cam_f3b_dump_stats("real-p1", va + CAM_F3B_SLOT);
+	if (cam_step == 10u) {
+		cam_f4_dump_bayer("real", va, 120u);
+	}
 
 	/* Clean teardown. */
 	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0100u, 0x00u);
@@ -3973,7 +4012,7 @@ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
 
 	if (cam_step == 8) {
 		cam_f3a();
-	} else if (cam_step == 9) {
+	} else if (cam_step == 9 || cam_step == 10) {
 		cam_f3b();
 	} else {
 		if (cam_step >= 5) {
