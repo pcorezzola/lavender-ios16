@@ -24,11 +24,13 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2c (1041): 1040 ran the CSID TG (stats counted ~300k
- *                   packets) but VFE saw no IRQ / data; 4 passes with
- *                   clean RAW10 geometry (1600 B x 10 lines) and CSID
- *                   core_ctrl variants, ISPIF irq masks + full register
- *                   readbacks; keeps the F2b testgen passes;
+ *   lvcam=6         F2c (1042): 1041 found the working CSID TG config
+ *                   (core_ctrl_0=0x32103, core_ctrl_1=0x9: ECC clean,
+ *                   ISPIF SOF + VFE RDI0 SOF); the frame-based RDI WM
+ *                   still wrote nothing because max was pa+16384 while
+ *                   the TG frame is 16000 B. 1042 sets max = pa+16000
+ *                   (ping/pong) and runs UB 0/682 then 0/192; keeps
+ *                   the F2b testgen passes;
  *                   cache clean/invalidate around the VFE DMA
  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
  *                   module config (demux/scale/crop/clamp)
@@ -2817,8 +2819,8 @@ cam_f2c(void)
 	vm_offset_t va = 0, ispif, csid;
 	uint64_t pa = 0;
 	ppnum_t pn;
-	uint32_t v, s0 = 0, s1 = 0, pp0, pp1, ns = 0, nz = 0, no = 0;
-	uint32_t bpl, lines, cc0, cc1;
+	uint32_t v, s0 = 0, s1 = 0, pp0 = 0, pp1 = 0, ns = 0, nz = 0, no = 0;
+	uint32_t bpl = 1600u, lines = 10u, fbytes = 16000u, ubv;
 	unsigned pass, i, waited;
 
 	printf("SWEET CAM: F2c: CSID0 TG -> ISPIF RDI0 -> VFE0 RDI0 -> WM0\n");
@@ -2887,31 +2889,15 @@ cam_f2c(void)
 	csid = camss + CAM_CSID0_OFF;
 	ispif = camss + CAM_ISPIF_OFF;
 
-	/* 1041: 1040's TG ran (stats ~300k packets) but VFE saw no IRQ. Run
-	 * 4 passes to isolate: P0 = 1040 geometry (256 B x 64 lines, core
-	 * ctrl 0/0); P1 = RAW10-clean geometry 1600 B x 10 lines (1280 px),
-	 * core ctrl 0/0; P2 = P1 + core_ctrl 0 0x32103 / 1 0x9 (mainline
-	 * sensor values); P3 = P1 + core_ctrl_1 0x9; P4 = P1 + 0x32103/0xF
-	 * (vendor values). ISPIF irq masks set to the vendor status masks. */
-	pass = 0;
-	for (pass = 0; pass < 5u; pass++) {
-		bpl = 256u;
-		lines = 64u;
-		cc0 = 0u;
-		cc1 = 0u;
-		if (pass >= 1u) {
-			bpl = 1600u;
-			lines = 10u;
-		}
-		if (pass == 2u) {
-			cc0 = 0x32103u;
-			cc1 = 0x9u;
-		} else if (pass == 3u) {
-			cc1 = 0x9u;
-		} else if (pass == 4u) {
-			cc0 = 0x32103u;
-			cc1 = 0xFu;
-		}
+	/* 1042: 1041 showed core_ctrl_0=0x32103 + core_ctrl_1=0x9 is the
+	 * clean CSID TG configuration (ECC 0, status 0, ISPIF SOF, VFE RDI0
+	 * SOF + reg_update ack), but the frame-based RDI WM wrote nothing and
+	 * raised WM0 bus overflow. In 1038 the frame-based WM wrote fine when
+	 * max = pa + frame bytes exactly; here the TG frame is 1600 x 10 =
+	 * 16000 bytes but max was pa + 16384. Set max = pa + 16000 (both
+	 * slots) and run UB 0/682 then 0/192. */
+	for (pass = 0; pass < 2u; pass++) {
+		ubv = pass == 0u ? (682u - 1u) : (192u - 1u);
 		for (i = 0; i < CAM_F2C_SIZE; i += 4u) {
 			*(volatile uint32_t *)(va + i) = 0xA5A5A5A5u;
 		}
@@ -2926,8 +2912,8 @@ cam_f2c(void)
 		}
 		cam_wr(csid, 0x68u, 0x0u);
 		cam_wr(csid, 0x64u, cam_rd(csid, 0x6Cu));
-		cam_wr(csid, 0x04u, cc0);
-		cam_wr(csid, 0x08u, cc1);
+		cam_wr(csid, 0x04u, 0x32103u);
+		cam_wr(csid, 0x08u, 0x9u);
 		cam_wr(csid, 0x14u, 0x2Bu);
 		cam_wr(csid, 0x24u, 0x23u);
 		cam_wr(csid, 0xACu, (0x7Fu << 24) | (0x3FFu << 13));
@@ -2988,15 +2974,17 @@ cam_f2c(void)
 		}
 		cam_wr(vfe, 0x3Cu, 0x1u);
 		cam_wr(vfe, 0xA0u + 0x04u, (uint32_t)pa);
-		cam_wr(vfe, 0xA0u + 0x08u, (uint32_t)(pa + CAM_F2C_SIZE));
+		cam_wr(vfe, 0xA0u + 0x08u,
+		    (uint32_t)((pa + fbytes) & ~31ull));
 		cam_wr(vfe, 0xA0u + 0x0Cu, (uint32_t)pa);
-		cam_wr(vfe, 0xA0u + 0x10u, (uint32_t)(pa + CAM_F2C_SIZE));
+		cam_wr(vfe, 0xA0u + 0x10u,
+		    (uint32_t)((pa + fbytes) & ~31ull));
 		cam_wr(vfe, 0xA0u + 0x14u, 0x2u);
 		cam_wr(vfe, 0xA0u + 0x1Cu, 0x0u);
 		cam_wr(vfe, 0xA0u + 0x20u, 0x2u);
 		cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
 		cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
-		cam_wr(vfe, 0xA0u + 0x18u, 682u - 1u);
+		cam_wr(vfe, 0xA0u + 0x18u, ubv);
 		for (i = 1u; i < 7u; i++) {
 			cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u);
 		}
@@ -3015,10 +3003,10 @@ cam_f2c(void)
 
 		s0 = 0;
 		s1 = 0;
-		for (i = 0; i < 60u; i++) {
+		for (i = 0; i < 200u; i++) {
 			s0 = cam_rd(vfe, 0x6Cu);
 			s1 = cam_rd(vfe, 0x70u);
-			if (s0 || s1) {
+			if (s0 & 0x100u) {
 				break;
 			}
 			cam_wait(1);
@@ -3041,30 +3029,43 @@ cam_f2c(void)
 				no++;
 			}
 		}
-		printf("SWEET CAM: F2c[%u] bpl %u lines %u cc0 %08x cc1 %08x\n",
-		    pass, bpl, lines, cc0, cc1);
-		printf("SWEET CAM: F2c[%u] vfe irq0 %08x irq1 %08x wait %u; "
-		    "sentinel %u zero %u other %u\n", pass, s0, s1, waited, ns,
-		    nz, no);
-		printf("SWEET CAM: F2c[%u] csid A8 %08x st %08x tot %08x ecc %08x "
-		    "crc %08x\n", pass, cam_rd(csid, 0xA8u),
-		    cam_rd(csid, 0x6Cu), cam_rd(csid, 0x98u),
-		    cam_rd(csid, 0x9Cu), cam_rd(csid, 0xA0u));
-		printf("SWEET CAM: F2c[%u] ispif st %08x %08x %08x rdstat %08x "
-		    "cmd0 %08x insel %08x cid %08x mux %08x\n", pass,
-		    cam_rd(ispif, CAM_ISPIF_VFE0_STAT0),
+		printf("SWEET CAM: F2c[%u] ub %u: vfe irq0 %08x irq1 %08x wait "
+		    "%u; sentinel %u zero %u other %u\n", pass, ubv + 1u, s0,
+		    s1, waited, ns, nz, no);
+		printf("SWEET CAM: F2c[%u] first %08x %08x %08x %08x %08x "
+		    "%08x %08x %08x\n", pass,
+		    *(volatile uint32_t *)(va),
+		    *(volatile uint32_t *)(va + 4),
+		    *(volatile uint32_t *)(va + 8),
+		    *(volatile uint32_t *)(va + 12),
+		    *(volatile uint32_t *)(va + 16),
+		    *(volatile uint32_t *)(va + 20),
+		    *(volatile uint32_t *)(va + 24),
+		    *(volatile uint32_t *)(va + 28));
+		printf("SWEET CAM: F2c[%u] L1 %08x %08x %08x %08x L9 %08x %08x "
+		    "%08x %08x\n", pass,
+		    *(volatile uint32_t *)(va + 1600),
+		    *(volatile uint32_t *)(va + 1604),
+		    *(volatile uint32_t *)(va + 1608),
+		    *(volatile uint32_t *)(va + 1612),
+		    *(volatile uint32_t *)(va + 14400),
+		    *(volatile uint32_t *)(va + 14404),
+		    *(volatile uint32_t *)(va + 14408),
+		    *(volatile uint32_t *)(va + 14412));
+		printf("SWEET CAM: F2c[%u] bus %08x pp %08x->%08x 338 %08x "
+		    "wm a4 %08x a8 %08x b8 %08x\n", pass,
+		    cam_rd(vfe, 0xC94u), pp0, pp1, cam_rd(vfe, 0x338u),
+		    cam_rd(vfe, 0xA4u), cam_rd(vfe, 0xA8u),
+		    cam_rd(vfe, 0xB8u));
+		printf("SWEET CAM: F2c[%u] csid st %08x tot %08x ecc %08x "
+		    "crc %08x hdr %08x\n", pass, cam_rd(csid, 0x6Cu),
+		    cam_rd(csid, 0x98u), cam_rd(csid, 0x9Cu),
+		    cam_rd(csid, 0xA0u), cam_rd(csid, 0x7Cu));
+		printf("SWEET CAM: F2c[%u] ispif st %08x %08x %08x rdstat "
+		    "%08x\n", pass, cam_rd(ispif, CAM_ISPIF_VFE0_STAT0),
 		    cam_rd(ispif, CAM_ISPIF_VFE0_STAT1),
 		    cam_rd(ispif, CAM_ISPIF_VFE0_STAT2),
-		    cam_rd(ispif, CAM_ISPIF_VFE0_RDISTAT0),
-		    cam_rd(ispif, CAM_ISPIF_VFE0_CMD0),
-		    cam_rd(ispif, CAM_ISPIF_VFE0_INSEL),
-		    cam_rd(ispif, CAM_ISPIF_VFE0_RDICID0),
-		    cam_rd(camss, 0x28u));
-		printf("SWEET CAM: F2c[%u] vfe 6c %08x 70 %08x bus %08x xbar "
-		    "%08x 46c %08x 338 %08x->%08x\n", pass,
-		    cam_rd(vfe, 0x6Cu), cam_rd(vfe, 0x70u),
-		    cam_rd(vfe, 0xC94u), cam_rd(vfe, 0x90u),
-		    cam_rd(vfe, 0x46Cu), pp0, pp1);
+		    cam_rd(ispif, CAM_ISPIF_VFE0_RDISTAT0));
 		cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFCFFu);
 		cam_wr(csid, 0xA8u, 0x00A06436u);
 		v = cam_rd(vfe, 0xCECu);
