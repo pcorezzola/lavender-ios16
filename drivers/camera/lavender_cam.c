@@ -5088,7 +5088,7 @@ cam_f6_scan_cci1(const char *label)
 static void
 cam_f6a_probe_others(void)
 {
-	struct cam_pad_state pad_c2, pad_c3;
+	struct cam_pad pad_c2, pad_c3;
 	int saved_c2 = 0, saved_c3 = 0;
 	unsigned orig_sda = cam_cci_sda, orig_scl = cam_cci_scl;
 
