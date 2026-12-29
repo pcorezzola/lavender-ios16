@@ -24,13 +24,13 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2c (1045): 1044 (per-frame reg_update, line WM, start
- *                   order, reset 0x3FF) all wrote nothing. A6L's passing
- *                   fixed mode (a6l_wm=6) uses TWO distinct ping/pong
- *                   buffers of PAGE_ALIGN(2*frame) each (32 KB here) with
- *                   max = addr + 32 KB (not addr + frame). 1045 allocates
- *                   64 KB: ping pa / max pa+0x8000, pong pa+0x8000 / max
- *                   pa+0x10000, UB 682 (0x2aa) then 192-1; keeps F2b;
+ *   lvcam=6         F2c (1046): 1045 (two 32 KB slots, max = slot+32 KB)
+ *                   still wrote nothing. SMMU fault probe: read the
+ *                   secure and non-secure GFSR/GFSYNR aliases (0x48/0x448)
+ *                   and CB1 FSR/FAR before and after the stream, and add
+ *                   a catch-all SMR (VALID|MASK 0x7fff) → CB1 so any
+ *                   unexpected RDI stream ID would still translate; keeps
+ *                   F2b;
  *                   cache clean/invalidate around the VFE DMA
  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
  *                   module config (demux/scale/crop/clamp)
@@ -2823,8 +2823,8 @@ cam_f2c(void)
 	uint64_t pa = 0;
 	ppnum_t pn;
 	uint32_t v, s0 = 0, s1 = 0, pp0 = 0, pp1 = 0, ns = 0, nz = 0, no = 0;
-	uint32_t bpl = 1600u, lines = 10u, ubv;
-	unsigned pass, i, waited;
+	uint32_t bpl = 1600u, lines = 10u, ubv, sg, ng;
+	unsigned pass, i, waited, nsmr, n, smrfree;
 
 	printf("SWEET CAM: F2c: CSID0 TG -> ISPIF RDI0 -> VFE0 RDI0 -> WM0\n");
 	if (cam_domain_power_up() != 0) {
@@ -2874,6 +2874,32 @@ cam_f2c(void)
 		return;
 	}
 	printf("SWEET CAM: F2c: reusing SMMU cb %u\n", cam_smmu_cb);
+	nsmr = cam_rd(smmu_mmss, CAM_SMMU_IDR0) & 0xffu;
+	smrfree = 0;
+	for (n = 5; n < nsmr; n++) {
+		if ((cam_rd(smmu_mmss, CAM_SMMU_SMR(n)) & 0x80000000u) == 0) {
+			smrfree = n;
+			break;
+		}
+	}
+	if (smrfree != 0) {
+		cam_wr(smmu_mmss, CAM_SMMU_SMR(smrfree),
+		    0x80000000u | (0x7FFFu << 16));
+		cam_wr(smmu_mmss, CAM_SMMU_S2CR(smrfree), 1u);
+		printf("SWEET CAM: F2c: catch-all SMR%u %08x s2cr %08x\n",
+		    smrfree, cam_rd(smmu_mmss, CAM_SMMU_SMR(smrfree)),
+		    cam_rd(smmu_mmss, CAM_SMMU_S2CR(smrfree)));
+	} else {
+		printf("SWEET CAM: F2c: no free SMR for catch-all\n");
+	}
+	sg = cam_rd(smmu_mmss, 0x48u);
+	ng = cam_rd(smmu_mmss, 0x448u);
+	printf("SWEET CAM: F2c: pre sgfsr %08x g0-2 %08x %08x %08x\n",
+	    sg, cam_rd(smmu_mmss, 0x50u), cam_rd(smmu_mmss, 0x54u),
+	    cam_rd(smmu_mmss, 0x58u));
+	printf("SWEET CAM: F2c: pre nsgfsr %08x nsg0-2 %08x %08x %08x scr0\n",
+	    ng, cam_rd(smmu_mmss, 0x450u), cam_rd(smmu_mmss, 0x454u),
+	    cam_rd(smmu_mmss, 0x458u));
 	if (kmem_alloc_contig(kernel_map, &va, CAM_F2C_BUF, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
@@ -3050,6 +3076,15 @@ cam_f2c(void)
 		    "b8 %08x\n", pass, cam_rd(vfe, 0xA4u),
 		    cam_rd(vfe, 0xA8u), cam_rd(vfe, 0xACu),
 		    cam_rd(vfe, 0xB0u), cam_rd(vfe, 0xB8u));
+		printf("SWEET CAM: F2c[%u] smmu sgfsr %08x nsgfsr %08x scr0 %08x\n",
+		    pass, cam_rd(smmu_mmss, 0x48u), cam_rd(smmu_mmss, 0x448u),
+		    cam_rd(smmu_mmss, 0x0u));
+		printf("SWEET CAM: F2c[%u] cb1 fsr %08x far %08x fsynr %08x frs0 %08x\n",
+		    pass,
+		    cam_rd(smmu_mmss + CAM_SMMU_CB_BASE + CAM_SMMU_CB_STRIDE, 0x58u),
+		    cam_rd(smmu_mmss + CAM_SMMU_CB_BASE + CAM_SMMU_CB_STRIDE, 0x60u),
+		    cam_rd(smmu_mmss + CAM_SMMU_CB_BASE + CAM_SMMU_CB_STRIDE, 0x68u),
+		    cam_rd(smmu_mmss, CAM_SMMU_CBFRSYNRA(0)));
 		cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFCFFu);
 		cam_wr(csid, 0xA8u, 0x00A06436u);
 		v = cam_rd(vfe, 0xCECu);
