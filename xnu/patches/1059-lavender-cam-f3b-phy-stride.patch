@@ -1,0 +1,171 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 7483891..9cfa846 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -3334,115 +3334,31 @@ cam_csiphy0_lane_2ph(vm_offset_t p, uint32_t off, uint32_t settle, int is_clk)
+ }
+ 
+ static void
+-cam_csiphy0_start_2lane(vm_offset_t p, uint32_t settle)
++cam_csiphy0_cfg_variant(vm_offset_t p, uint32_t stride, uint32_t ctrl5,
++    uint32_t ctrl7, uint32_t settle)
+ {
+-	/* 1056: msm_csiphy_3ph_reset() + exact v3.5 power-up sequence. */
+ 	cam_wr(p, 0x800u, 0x1u);
+ 	cam_wait(6);
+ 	cam_wr(p, 0x800u, 0x0u);
+-	cam_wr(p, 0x814u, 0x0u);                  /* lanes off during cfg */
++	cam_wr(p, 0x814u, 0x0u);
+ 	cam_wr(p, 0x818u, 0x1u);                  /* ctrl6: PWRDN_B */
+-	cam_wr(p, 0x81Cu, 0x6u);                  /* ctrl7 */
+-	/* 1057: write full v3.5 common analog/bias/timing block (0x104..0x1cc). */
+-	for (unsigned k = 0;
+-	    k < (unsigned)(sizeof(cam_csiphy_v35_cmn) / sizeof(cam_csiphy_v35_cmn[0]));
+-	    k++) {
+-		cam_wr(p, cam_csiphy_v35_cmn[k].reg, cam_csiphy_v35_cmn[k].val);
+-	}
+-	cam_wr(p, 0x82Cu, 0xFFu);
+-	cam_wr(p, 0x830u, 0xFFu);
+-	cam_wr(p, 0x834u, 0xFBu);
+-	cam_wr(p, 0x838u, 0xFFu);
+-	cam_wr(p, 0x83Cu, 0x7Fu);
+-	cam_wr(p, 0x840u, 0xFFu);
+-	cam_wr(p, 0x844u, 0xFFu);
+-	cam_wr(p, 0x848u, 0xEFu);
+-	cam_wr(p, 0x84Cu, 0xFFu);
+-	cam_wr(p, 0x850u, 0xFFu);
+-	cam_wr(p, 0x854u, 0xFFu);
+-	/* Configure all 4 data lanes + clock lane (0x700) so any physical
+-	 * pair on CSIPHY0 is enabled. */
++	cam_wr(p, 0x81Cu, ctrl7);                 /* ctrl7: 0x02 or 0x06 */
+ 	cam_csiphy0_lane_2ph(p, 0x000u, settle, 0);
+-	cam_csiphy0_lane_2ph(p, 0x200u, settle, 0);
+-	cam_csiphy0_lane_2ph(p, 0x400u, settle, 0);
+-	cam_csiphy0_lane_2ph(p, 0x600u, settle, 0);
++	cam_csiphy0_lane_2ph(p, stride, settle, 0);
+ 	cam_csiphy0_lane_2ph(p, 0x700u, settle, 1);
+-	/* Enable clk(7) | d0(0) | d1(2) = 0x85 (2-lane S5K5E8). */
+-	cam_wr(p, 0x814u, 0x85u);
++	cam_wr(p, 0x814u, ctrl5);
+ 	for (unsigned k = 0; k < 11u; k++) {
+ 		cam_wr(p, 0x858u + 4u * k, 0xFFu);
+ 	}
+-	cam_wr(p, 0x828u, 0x01u);                 /* pulse IRQ clear */
++	cam_wr(p, 0x828u, 0x01u);
+ 	cam_wait(1);
+ 	cam_wr(p, 0x828u, 0x00u);
+ }
+ 
+-
+-/* 1054: official register tables extracted from
+- * libmmcamera_lavender_s5k5e8_ofilm_i.so (Redmi Note 7 lavender). */
+-struct cam_s5k_reg {
+-	uint16_t reg;
+-	uint8_t val;
+-	uint8_t delay;
+-};
+-
+-static const struct cam_s5k_reg cam_s5k5e8_init[] = {
+-	{ 0x3906u, 0x7eu, 0u }, { 0x3c01u, 0x0fu, 0u }, { 0x3c14u, 0x00u, 0u },
+-	{ 0x3235u, 0x08u, 0u }, { 0x3063u, 0x2eu, 0u }, { 0x307au, 0x10u, 0u },
+-	{ 0x307bu, 0x0eu, 0u }, { 0x3079u, 0x20u, 0u }, { 0x3070u, 0x05u, 0u },
+-	{ 0x3067u, 0x06u, 0u }, { 0x3071u, 0x62u, 0u }, { 0x3203u, 0x43u, 0u },
+-	{ 0x3205u, 0x43u, 0u }, { 0x320bu, 0x42u, 0u }, { 0x3007u, 0x00u, 0u },
+-	{ 0x3008u, 0x14u, 0u }, { 0x3020u, 0x58u, 0u }, { 0x300du, 0x34u, 0u },
+-	{ 0x300eu, 0x17u, 0u }, { 0x3021u, 0x02u, 0u }, { 0x3010u, 0x59u, 0u },
+-	{ 0x3002u, 0x01u, 0u }, { 0x3005u, 0x01u, 0u }, { 0x3008u, 0x04u, 0u },
+-	{ 0x300fu, 0x70u, 0u }, { 0x3010u, 0x69u, 0u }, { 0x3017u, 0x10u, 0u },
+-	{ 0x3019u, 0x19u, 0u }, { 0x300cu, 0x62u, 0u }, { 0x3064u, 0x10u, 0u },
+-	{ 0x3c08u, 0x0eu, 0u }, { 0x3c09u, 0x10u, 0u }, { 0x3c31u, 0x0du, 0u },
+-	{ 0x3c32u, 0xacu, 0u }, { 0x3929u, 0x07u, 0u }, { 0x3931u, 0x02u, 0u },
+-	{ 0x392fu, 0x01u, 0u }, { 0x3930u, 0x80u, 0u },
+-};
+-
+-static const struct cam_s5k_reg cam_s5k5e8_res3_640x480[] = {
+-	{ 0x0136u, 0x18u, 0u }, { 0x0137u, 0x00u, 0u }, { 0x0305u, 0x06u, 0u },
+-	{ 0x0306u, 0x18u, 0u }, { 0x0307u, 0xa8u, 0u }, { 0x0308u, 0x34u, 0u },
+-	{ 0x0309u, 0x42u, 0u }, { 0x3c1fu, 0x00u, 0u }, { 0x3c17u, 0x00u, 0u },
+-	{ 0x3c0bu, 0x04u, 0u }, { 0x3c1cu, 0x47u, 0u }, { 0x3c1du, 0x15u, 0u },
+-	{ 0x3c14u, 0x04u, 0u }, { 0x3c16u, 0x00u, 0u }, { 0x0820u, 0x03u, 0u },
+-	{ 0x0821u, 0x44u, 0u }, { 0x0114u, 0x01u, 0u }, { 0x0344u, 0x00u, 0u },
+-	{ 0x0345u, 0x00u, 0u }, { 0x0346u, 0x00u, 0u }, { 0x0347u, 0x00u, 0u },
+-	{ 0x0348u, 0x09u, 0u }, { 0x0349u, 0xffu, 0u }, { 0x034au, 0x07u, 0u },
+-	{ 0x034bu, 0x7fu, 0u }, { 0x034cu, 0x02u, 0u }, { 0x034du, 0x80u, 0u },
+-	{ 0x034eu, 0x01u, 0u }, { 0x034fu, 0xe0u, 0u }, { 0x0900u, 0x01u, 0u },
+-	{ 0x0901u, 0x42u, 0u }, { 0x0381u, 0x01u, 0u }, { 0x0383u, 0x01u, 0u },
+-	{ 0x0385u, 0x01u, 0u }, { 0x0387u, 0x07u, 0u }, { 0x0340u, 0x01u, 0u },
+-	{ 0x0341u, 0xf8u, 0u }, { 0x0342u, 0x0bu, 0u }, { 0x0343u, 0x00u, 0u },
+-	{ 0x0200u, 0x00u, 0u }, { 0x0201u, 0x00u, 0u }, { 0x0202u, 0x01u, 0u },
+-	{ 0x0203u, 0x2au, 0u }, { 0x3303u, 0x02u, 0u }, { 0x3400u, 0x00u, 0u },
+-	{ 0x323bu, 0x02u, 0u }, { 0x3301u, 0x00u, 0u }, { 0x3321u, 0x04u, 0u },
+-	{ 0x3306u, 0x00u, 0u }, { 0x3307u, 0x00u, 0u }, { 0x3308u, 0x09u, 0u },
+-	{ 0x3309u, 0xffu, 0u }, { 0x330au, 0x01u, 0u }, { 0x330bu, 0x01u, 0u },
+-	{ 0x330eu, 0x00u, 0u }, { 0x330fu, 0x00u, 0u }, { 0x3310u, 0x07u, 0u },
+-	{ 0x3311u, 0x7fu, 0u }, { 0x3312u, 0x07u, 0u }, { 0x3313u, 0x01u, 0u },
+-};
+-
+-static const struct cam_s5k_reg cam_s5k5e8_start[] = {
+-	{ 0x3c16u, 0x00u, 0u },
+-	{ 0x3c0du, 0x04u, 0u },
+-	{ 0x0100u, 0x01u, 1u },
+-	{ 0x3c0du, 0x00u, 0u },
+-};
+-
+ static void
+-cam_s5k_write_table(const struct cam_s5k_reg *t, unsigned n)
++cam_csiphy0_start_2lane(vm_offset_t p, uint32_t settle)
+ {
+-	unsigned i;
+-
+-	for (i = 0; i < n; i++) {
+-		(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, t[i].reg, t[i].val);
+-		if (t[i].delay != 0u) {
+-			cam_wait(t[i].delay);
+-		}
+-	}
++	cam_csiphy0_cfg_variant(p, 0x100u, 0x85u, 0x02u, settle);
+ }
+ 
+ static void
+@@ -3453,7 +3369,10 @@ cam_f3b(void)
+ 	ppnum_t pn;
+ 	uint8_t id0 = 0, id1 = 0, w0 = 0, w1 = 0, h0 = 0, h1 = 0, ms = 0;
+ 	uint8_t fc0 = 0, fc1 = 0;
+-	static const uint32_t settles[4] = { 0x14u, 0x0Eu, 0x1Cu, 0x28u };
++	static const uint32_t strides[4] = { 0x100u, 0x100u, 0x200u, 0x100u };
++	static const uint32_t ctrl5s[4]  = { 0x85u,  0x83u,  0x85u,  0x85u  };
++	static const uint32_t ctrl7s[4]  = { 0x02u,  0x02u,  0x02u,  0x06u  };
++	static const uint32_t settles[4] = { 0x14u,  0x14u,  0x14u,  0x14u  };
+ 	static const uint32_t csid_cc0[4] = { 0x32101u, 0x32101u, 0x32101u, 0x32101u };
+ 	unsigned pass;
+ 	uint32_t v, s0 = 0, s1 = 0, pp0 = 0, pp1 = 0;
+@@ -3693,15 +3612,13 @@ cam_f3b(void)
+ 	waited = 0;
+ 	for (pass = 0; pass < 4u; pass++) {
+ 		if (pass > 0u) {
+-			cam_csiphy0_start_2lane(csiphy, settles[pass]);
++			cam_csiphy0_cfg_variant(csiphy, strides[pass], ctrl5s[pass],
++			    ctrl7s[pass], settles[pass]);
+ 			cam_wr(csid, 0x64u, cam_rd(csid, 0x6Cu));
+ 			cam_wr(csid, 0x04u, csid_cc0[pass]);
+ 			cam_wr(csid, 0x08u, 0xFu);
+ 			cam_wr(csid, 0x14u, 0x2Bu);
+ 			cam_wr(csid, 0x24u, 0x23u);
+-			if (pass == 3u) {
+-				cam_wr(csiphy, 0x814u, 0xD5u);
+-			}
+ 		}
+ 		for (i = 0; i < 200u; i++) {
+ 			s0 = cam_rd(vfe, 0x6Cu);
+@@ -3713,9 +3630,9 @@ cam_f3b(void)
+ 		}
+ 		waited = i;
+ 		(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0005u, &fc1);
+-		printf("SWEET CAM: F3b[p%u cc0=%05x set=%02x] fc %u->%u csid sh %08x tot %08x ecc %08x "
++		printf("SWEET CAM: F3b[p%u str=%x c5=%02x c7=%02x] fc %u->%u csid sh %08x tot %08x ecc %08x "
+ 		    "st %08x irq0 %08x irq1 %08x\n",
+-		    pass, csid_cc0[pass], settles[pass], fc0, fc1,
++		    pass, strides[pass], ctrl5s[pass], ctrl7s[pass], fc0, fc1,
+ 		    cam_rd(csid, 0x78u), cam_rd(csid, 0x98u), cam_rd(csid, 0x9Cu),
+ 		    cam_rd(csid, 0x6Cu), s0, s1);
+ 		printf("SWEET CAM: F3b[p%u] phy st0-7 %02x %02x %02x %02x %02x %02x "
