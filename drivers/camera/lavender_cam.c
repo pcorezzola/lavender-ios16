@@ -3437,8 +3437,8 @@ cam_f4_dump_bayer(const char *tag, vm_offset_t va, unsigned out_w, unsigned out_
 	static const char hex[] = "0123456789abcdef";
 	char line[161];
 	unsigned oy, ox, seg, nseg = out_w / 80u, pos, chunk = 0u;
-	unsigned xstep = 640u / (out_w >> 1) * 2u;
-	unsigned ystep = 480u / (out_h >> 1) * 2u;
+	unsigned xstep = (640u / out_w) * 2u;
+	unsigned ystep = (480u / out_h) * 2u;
 
 	printf("SWEET CAM: CAMIMG_BEGIN %s %u %u\n", tag, out_w, out_h);
 	for (oy = 0u; oy < out_h; oy++) {
