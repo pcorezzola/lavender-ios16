@@ -5201,19 +5201,20 @@ cam_f6b_probe_cam1(void)
 	cam_wait(300);
 	cam_tlmm_drive(50u, 0);
 
-	printf("SWEET CAM: F6b step 3: map TLMM center (0x03500000) and drive gpio62 high\n");
+	printf("SWEET CAM: F6b step 3: map TLMM north gpio62 (0x0393e000, 4K)\n");
 	cam_wait(300);
-	{
-		vm_offset_t tlmm_c = ml_io_map(0x03500000ull, 0x00400000u);
-		if (tlmm_c == 0) {
-			printf("SWEET CAM: F6b: TLMM center map failed\n");
-			cam_cci_sda = orig_sda;
-			cam_cci_scl = orig_scl;
-			return;
-		}
-		cam_wr(tlmm_c, 62u * 0x1000u + 4u, CAM_TLMM_OUT_HIGH);
-		cam_wr(tlmm_c, 62u * 0x1000u, CAM_TLMM_OE);
+	vm_offset_t tlmm_g62 = ml_io_map(0x0393e000ull, 0x1000u);
+	if (tlmm_g62 == 0) {
+		printf("SWEET CAM: F6b: TLMM north gpio62 map failed\n");
+		cam_cci_sda = orig_sda;
+		cam_cci_scl = orig_scl;
+		return;
 	}
+	printf("SWEET CAM: F6b step 3b: gpio62 north ctl=%08x io=%08x -> drive high\n",
+	    cam_rd(tlmm_g62, 0u), cam_rd(tlmm_g62, 4u));
+	cam_wait(300);
+	cam_wr(tlmm_g62, 4u, CAM_TLMM_OUT_HIGH);
+	cam_wr(tlmm_g62, 0u, CAM_TLMM_OE);
 
 	printf("SWEET CAM: F6b step 4: save PM660L pad 0xc3\n");
 	cam_wait(300);
@@ -5249,13 +5250,8 @@ cam_f6b_probe_cam1(void)
 	if (saved_c3) {
 		cam_pad_restore(CAM_PM660L_SID, 0xC3u, &pad_c3);
 	}
-	{
-		vm_offset_t tlmm_c = ml_io_map(0x03500000ull, 0x00400000u);
-		if (tlmm_c != 0) {
-			cam_wr(tlmm_c, 62u * 0x1000u + 4u, 0u);
-			cam_wr(tlmm_c, 62u * 0x1000u, CAM_TLMM_OE);
-		}
-	}
+	cam_wr(tlmm_g62, 4u, 0u);
+	cam_wr(tlmm_g62, 0u, CAM_TLMM_OE);
 
 	cam_cci_sda = orig_sda;
 	cam_cci_scl = orig_scl;
