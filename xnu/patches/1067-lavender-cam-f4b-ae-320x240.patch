@@ -1,0 +1,133 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index b33b183..50238c2 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -3432,22 +3432,24 @@ cam_s5k_write_table(const struct cam_s5k_reg *t, unsigned n)
+ }
+ 
+ static void
+-cam_f4_dump_bayer(const char *tag, vm_offset_t va, unsigned out_h)
++cam_f4_dump_bayer(const char *tag, vm_offset_t va, unsigned out_w, unsigned out_h)
+ {
+ 	static const char hex[] = "0123456789abcdef";
+ 	char line[161];
+-	unsigned oy, ox, half, pos, chunk = 0u;
++	unsigned oy, ox, seg, nseg = out_w / 80u, pos, chunk = 0u;
++	unsigned xstep = 640u / (out_w >> 1) * 2u;
++	unsigned ystep = 480u / (out_h >> 1) * 2u;
+ 
+-	printf("SWEET CAM: CAMIMG_BEGIN %s 160 %u\n", tag, out_h);
++	printf("SWEET CAM: CAMIMG_BEGIN %s %u %u\n", tag, out_w, out_h);
+ 	for (oy = 0u; oy < out_h; oy++) {
+-		unsigned sy = (oy >> 1) * (480u / (out_h >> 1)) + (oy & 1u);
++		unsigned sy = (oy >> 1) * ystep + (oy & 1u);
+ 		if (out_h <= 4u) {
+ 			sy = oy;
+ 		}
+-		for (half = 0u; half < 2u; half++) {
++		for (seg = 0u; seg < nseg; seg++) {
+ 			pos = 0u;
+-			for (ox = half * 80u; ox < (half + 1u) * 80u; ox++) {
+-				unsigned sx = (ox >> 1) * 8u + (ox & 1u);
++			for (ox = seg * 80u; ox < (seg + 1u) * 80u; ox++) {
++				unsigned sx = (ox >> 1) * xstep + (ox & 1u);
+ 				unsigned off = sy * 800u + (sx >> 2) * 5u + (sx & 3u);
+ 				uint8_t b = *(volatile uint8_t *)(va + off);
+ 				line[pos++] = hex[b >> 4];
+@@ -3460,10 +3462,39 @@ cam_f4_dump_bayer(const char *tag, vm_offset_t va, unsigned out_h)
+ 			}
+ 		}
+ 	}
+-	cam_wait(40);
++	cam_wait(60);
+ 	printf("SWEET CAM: CAMIMG_END %s %u\n", tag, chunk);
+ }
+ 
++static unsigned
++cam_f4_avg_luma(vm_offset_t va)
++{
++	uint64_t sum = 0u;
++	unsigned sy, sx, cnt = 0u;
++
++	for (sy = 16u; sy < 464u; sy += 8u) {
++		for (sx = 16u; sx < 624u; sx += 8u) {
++			unsigned off = sy * 800u + (sx >> 2) * 5u + (sx & 3u);
++			sum += *(volatile uint8_t *)(va + off);
++			cnt++;
++		}
++	}
++	return cnt ? (unsigned)(sum / cnt) : 0u;
++}
++
++static void
++cam_f4_set_exp_gain(uint16_t fll, uint16_t exp, uint16_t again)
++{
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0104u, 0x01u); /* group hold */
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0340u, (uint8_t)(fll >> 8));
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0341u, (uint8_t)(fll & 0xFFu));
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0202u, (uint8_t)(exp >> 8));
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0203u, (uint8_t)(exp & 0xFFu));
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0204u, (uint8_t)(again >> 8));
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0205u, (uint8_t)(again & 0xFFu));
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0104u, 0x00u); /* group release */
++}
++
+ static void
+ cam_f3b_dump_stats(const char *tag, vm_offset_t va)
+ {
+@@ -3885,21 +3916,50 @@ cam_f3b(void)
+ 	cam_f3b_dump_stats("tp2-p0", va);
+ 	cam_f3b_dump_stats("tp2-p1", va + CAM_F3B_SLOT);
+ 	if (cam_step == 10u) {
+-		cam_f4_dump_bayer("tp2", va, 4u);
++		cam_f4_dump_bayer("tp2", va, 160u, 4u);
+ 	}
+ 
+-	/* 1065: switch off test pattern (real sensor image) and capture. */
++	/* 1065/1067: switch off test pattern, tune exposure/analog gain (AE),
++	 * and capture a crisp real sensor frame. */
+ 	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0601u, 0x00u);
+ 	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0005u, &fc0);
+-	cam_wait(200);
++	if (cam_step == 10u) {
++		uint16_t fll = 0x03F0u, exp = 0x03E0u, again = 0x0100u; /* 1008 lines, ~65ms, 8x */
++		unsigned luma;
++		cam_f4_set_exp_gain(fll, exp, again);
++		cam_wait(280);
++		flush_dcache64((addr64_t)va, (unsigned)CAM_F3B_BUF, 0);
++		luma = cam_f4_avg_luma(va);
++		printf("SWEET CAM: F4b AE1 fll=%u exp=%u again=0x%x luma=%u\n",
++		    fll, exp, again, luma);
++		if (luma < 50u) {
++			again = 0x0200u; /* 16x */
++			cam_f4_set_exp_gain(fll, exp, again);
++			cam_wait(280);
++			flush_dcache64((addr64_t)va, (unsigned)CAM_F3B_BUF, 0);
++			luma = cam_f4_avg_luma(va);
++			printf("SWEET CAM: F4b AE2 fll=%u exp=%u again=0x%x luma=%u\n",
++			    fll, exp, again, luma);
++		} else if (luma > 175u) {
++			again = 0x0060u; /* 3x */
++			cam_f4_set_exp_gain(fll, exp, again);
++			cam_wait(280);
++			flush_dcache64((addr64_t)va, (unsigned)CAM_F3B_BUF, 0);
++			luma = cam_f4_avg_luma(va);
++			printf("SWEET CAM: F4b AE2 fll=%u exp=%u again=0x%x luma=%u\n",
++			    fll, exp, again, luma);
++		}
++	} else {
++		cam_wait(200);
++		flush_dcache64((addr64_t)va, (unsigned)CAM_F3B_BUF, 0);
++	}
+ 	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0005u, &fc1);
+-	flush_dcache64((addr64_t)va, (unsigned)CAM_F3B_BUF, 0);
+ 	printf("SWEET CAM: F3b: real fc %u->%u csid tot %08x ecc %08x crc %08x\n",
+ 	    fc0, fc1, cam_rd(csid, 0x98u), cam_rd(csid, 0x9Cu), cam_rd(csid, 0xA0u));
+ 	cam_f3b_dump_stats("real-p0", va);
+ 	cam_f3b_dump_stats("real-p1", va + CAM_F3B_SLOT);
+ 	if (cam_step == 10u) {
+-		cam_f4_dump_bayer("real", va, 120u);
++		cam_f4_dump_bayer("real", va, 320u, 240u);
+ 	}
+ 
+ 	/* Clean teardown. */
