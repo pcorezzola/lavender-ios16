@@ -5164,6 +5164,76 @@ cam_f6a_probe_others(void)
 	printf("SWEET CAM: F6a done\n");
 }
 
+
+static void
+cam_f6b_probe_cam1(void)
+{
+	struct cam_pad pad_c3;
+	int saved_c3 = 0;
+	unsigned orig_sda = cam_cci_sda, orig_scl = cam_cci_scl;
+
+	if (mmcc == 0) { mmcc = ml_io_map(CAM_MMCC_PA, CAM_MMCC_SIZE); }
+	if (tlmm == 0) { tlmm = ml_io_map(CAM_TLMM_SOUTH_PA, CAM_TLMM_SOUTH_SIZE); }
+	if (mmcc == 0 || tlmm == 0) {
+		printf("SWEET CAM: F6b: mmcc/tlmm map failed\n");
+		return;
+	}
+	cam_cci_sda = 38u;
+	cam_cci_scl = 39u;
+
+	printf("SWEET CAM: F6b step 1: RESET3 gpio52 low\n");
+	cam_wait(300);
+	cam_tlmm_drive(52u, 0);
+
+	printf("SWEET CAM: F6b step 2: VAF gpio50 low\n");
+	cam_wait(300);
+	cam_tlmm_drive(50u, 0);
+
+	printf("SWEET CAM: F6b step 3: VANA gpio62 high\n");
+	cam_wait(300);
+	cam_tlmm_drive(62u, 1);
+
+	printf("SWEET CAM: F6b step 4: save PM660L pad 0xc3\n");
+	cam_wait(300);
+	saved_c3 = (cam_pad_save(CAM_PM660L_SID, 0xC3u, &pad_c3) == 0);
+	if (saved_c3) {
+		printf("SWEET CAM: F6b step 5: drive PM660L pad 0xc3 high\n");
+		cam_wait(300);
+		cam_dvdd = pad_c3;
+		(void)cam_pad_drive(CAM_PM660L_SID, 0xC3u, 1);
+	} else {
+		printf("SWEET CAM: F6b: pad 0xc3 save failed\n");
+	}
+
+	printf("SWEET CAM: F6b step 6: enable MCLK3 (gpio35, 24 MHz)\n");
+	cam_wait(300);
+	cam_f6_mclk_set(0x33F0u, 0x3414u, 35u, 1);
+
+	printf("SWEET CAM: F6b step 7: VAF gpio50 high\n");
+	cam_wait(300);
+	cam_tlmm_drive(50u, 1);
+
+	printf("SWEET CAM: F6b step 8: RESET3 gpio52 high\n");
+	cam_wait(300);
+	cam_tlmm_drive(52u, 1);
+
+	printf("SWEET CAM: F6b step 9: scan CCI1\n");
+	cam_wait(300);
+	cam_f6_scan_cci1("cam1-rear48m");
+
+	cam_tlmm_drive(52u, 0);
+	cam_tlmm_drive(50u, 0);
+	cam_f6_mclk_set(0x33F0u, 0x3414u, 35u, 0);
+	if (saved_c3) {
+		cam_pad_restore(CAM_PM660L_SID, 0xC3u, &pad_c3);
+	}
+	cam_tlmm_drive(62u, 0);
+
+	cam_cci_sda = orig_sda;
+	cam_cci_scl = orig_scl;
+	printf("SWEET CAM: F6b done\n");
+}
+
 static void
 lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -5244,6 +5314,8 @@ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
 		cam_f4c_5mp();
 	} else if (cam_step == 14) {
 		cam_f6a_probe_others();
+	} else if (cam_step == 15) {
+		cam_f6b_probe_cam1();
 	} else if (cam_step == 13) {
 		struct lvcam_capture_req req = { .mode = LVCAM_MODE_640x480, .tp = 0, .exp = 0, .again = 0 };
 		int err = lvcam_dev_capture(&req);
