@@ -1,0 +1,45 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 990fd62..8663989 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -1326,7 +1326,7 @@ cam_smmu_vfe_translate(void)
+ 		cam_wr(cb, CAM_SMMU_CB_FSR, 0xffffffffu);
+ 		*(volatile uint64_t *)(cb + 0x800u) = 0x80000000ull;
+ 		__asm__ volatile("dsb sy" ::: "memory");
+-		for (i = 0; i < 200u; i++) {
++		for (i = 0; i < 300u; i++) {
+ 			atsr = cam_rd(cb, 0x8f0u);
+ 			if ((atsr & 1u) == 0) {
+ 				break;
+@@ -3421,7 +3421,7 @@ cam_f3b(void)
+ 	ppnum_t pn;
+ 	uint8_t id0 = 0, id1 = 0, w0 = 0, w1 = 0, h0 = 0, h1 = 0, ms = 0;
+ 	uint8_t fc0 = 0, fc1 = 0;
+-	static const uint32_t settles[4] = { 0x14u, 0x10u, 0x0Au, 0x20u };
++	static const uint32_t settles[4] = { 0x14u, 0x18u, 0x0Eu, 0x20u };
+ 	unsigned pass;
+ 	uint32_t v, s0 = 0, s1 = 0, pp0 = 0, pp1 = 0;
+ 	uint32_t ns = 0, nz = 0, no = 0;
+@@ -3552,9 +3552,10 @@ cam_f3b(void)
+ 	csid = camss + CAM_CSID0_OFF;
+ 	ispif = camss + CAM_ISPIF_OFF;
+ 
+-	/* 1. CSIPHY0 mux -> CSID0 (camss+0x30 bits 3:0 = 0). */
+-	v = cam_rd(camss, 0x30u);
+-	cam_wr(camss, 0x30u, v & ~0xFu);
++	/* 1. CSIPHY0 clk mux -> CSID0 (lavender DTB: 0xca00120 = camss+0x120). */
++	v = cam_rd(camss, 0x120u);
++	printf("SWEET CAM: F3b: csiphy0_clk_mux @0x120 %08x -> 0\n", v);
++	cam_wr(camss, 0x120u, v & ~0xFu);
+ 	cam_csiphy0_start_2lane(csiphy, settles[0]);
+ 
+ 	/* 2. CSID0 reset + sensor mode (2-lane = 0x32101, phy_sel=0, NO TG). */
+@@ -3654,6 +3655,8 @@ cam_f3b(void)
+ 			cam_wr(csid, 0x64u, cam_rd(csid, 0x6Cu));
+ 			cam_wr(csid, 0x04u, 0x32101u);
+ 			cam_wr(csid, 0x08u, 0xFu);
++			cam_wr(csid, 0x14u, 0x2Bu);
++			cam_wr(csid, 0x24u, 0x23u);
+ 		}
+ 		for (i = 0; i < 200u; i++) {
+ 			s0 = cam_rd(vfe, 0x6Cu);
