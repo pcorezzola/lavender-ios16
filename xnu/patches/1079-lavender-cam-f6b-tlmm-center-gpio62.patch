@@ -1,0 +1,71 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 0c1c624..8376f2a 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -5136,7 +5136,13 @@ cam_f6a_probe_others(void)
+ 	printf("SWEET CAM: F6a: powering camera@1 (rear main 48MP, csiphy1/csid1)\n");
+ 	cam_tlmm_drive(52u, 0); /* RESET3 low */
+ 	cam_tlmm_drive(50u, 0); /* VAF low */
+-	cam_tlmm_drive(62u, 1); /* VANA 2.8V on */
++	{
++		vm_offset_t tlmm_c = ml_io_map(0x03500000ull, 0x00400000u);
++		if (tlmm_c != 0) {
++			cam_wr(tlmm_c, 62u * 0x1000u + 4u, CAM_TLMM_OUT_HIGH);
++			cam_wr(tlmm_c, 62u * 0x1000u, CAM_TLMM_OE);
++		}
++	}
+ 	cam_wait(5);
+ 	saved_c3 = (cam_pad_save(CAM_PM660L_SID, 0xC3u, &pad_c3) == 0);
+ 	if (saved_c3) {
+@@ -5157,7 +5163,13 @@ cam_f6a_probe_others(void)
+ 	if (saved_c3) {
+ 		cam_pad_restore(CAM_PM660L_SID, 0xC3u, &pad_c3);
+ 	}
+-	cam_tlmm_drive(62u, 0);
++	{
++		vm_offset_t tlmm_c = ml_io_map(0x03500000ull, 0x00400000u);
++		if (tlmm_c != 0) {
++			cam_wr(tlmm_c, 62u * 0x1000u + 4u, 0u);
++			cam_wr(tlmm_c, 62u * 0x1000u, CAM_TLMM_OE);
++		}
++	}
+ 
+ 	cam_cci_sda = orig_sda;
+ 	cam_cci_scl = orig_scl;
+@@ -5189,9 +5201,19 @@ cam_f6b_probe_cam1(void)
+ 	cam_wait(300);
+ 	cam_tlmm_drive(50u, 0);
+ 
+-	printf("SWEET CAM: F6b step 3: VANA gpio62 high\n");
++	printf("SWEET CAM: F6b step 3: map TLMM center (0x03500000) and drive gpio62 high\n");
+ 	cam_wait(300);
+-	cam_tlmm_drive(62u, 1);
++	{
++		vm_offset_t tlmm_c = ml_io_map(0x03500000ull, 0x00400000u);
++		if (tlmm_c == 0) {
++			printf("SWEET CAM: F6b: TLMM center map failed\n");
++			cam_cci_sda = orig_sda;
++			cam_cci_scl = orig_scl;
++			return;
++		}
++		cam_wr(tlmm_c, 62u * 0x1000u + 4u, CAM_TLMM_OUT_HIGH);
++		cam_wr(tlmm_c, 62u * 0x1000u, CAM_TLMM_OE);
++	}
+ 
+ 	printf("SWEET CAM: F6b step 4: save PM660L pad 0xc3\n");
+ 	cam_wait(300);
+@@ -5227,7 +5249,13 @@ cam_f6b_probe_cam1(void)
+ 	if (saved_c3) {
+ 		cam_pad_restore(CAM_PM660L_SID, 0xC3u, &pad_c3);
+ 	}
+-	cam_tlmm_drive(62u, 0);
++	{
++		vm_offset_t tlmm_c = ml_io_map(0x03500000ull, 0x00400000u);
++		if (tlmm_c != 0) {
++			cam_wr(tlmm_c, 62u * 0x1000u + 4u, 0u);
++			cam_wr(tlmm_c, 62u * 0x1000u, CAM_TLMM_OE);
++		}
++	}
+ 
+ 	cam_cci_sda = orig_sda;
+ 	cam_cci_scl = orig_scl;
