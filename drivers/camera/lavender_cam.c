@@ -3358,7 +3358,7 @@ cam_csiphy0_cfg_variant(vm_offset_t p, uint32_t stride, uint32_t ctrl5,
 static void
 cam_csiphy0_start_2lane(vm_offset_t p, uint32_t settle)
 {
-	cam_csiphy0_cfg_variant(p, 0x100u, 0x85u, 0x02u, settle);
+	cam_csiphy0_cfg_variant(p, 0x200u, 0x85u, 0x02u, settle);
 }
 
 /* 1054: official register tables extracted from
@@ -3436,11 +3436,12 @@ cam_f3b(void)
 	ppnum_t pn;
 	uint8_t id0 = 0, id1 = 0, w0 = 0, w1 = 0, h0 = 0, h1 = 0, ms = 0;
 	uint8_t fc0 = 0, fc1 = 0;
-	static const uint32_t strides[4] = { 0x100u, 0x100u, 0x200u, 0x100u };
-	static const uint32_t ctrl5s[4]  = { 0x85u,  0x83u,  0x85u,  0x85u  };
-	static const uint32_t ctrl7s[4]  = { 0x02u,  0x02u,  0x02u,  0x06u  };
-	static const uint32_t settles[4] = { 0x14u,  0x14u,  0x14u,  0x14u  };
-	static const uint32_t csid_cc0[4] = { 0x32101u, 0x32101u, 0x32101u, 0x32101u };
+	static const uint32_t strides[4]  = { 0x200u, 0x200u, 0x200u, 0x200u };
+	static const uint32_t ctrl5s[4]   = { 0x85u,  0x85u,  0x85u,  0x85u  };
+	static const uint32_t ctrl7s[4]   = { 0x02u,  0x02u,  0x02u,  0x02u  };
+	static const uint32_t settles[4]  = { 0x14u,  0x14u,  0x14u,  0x14u  };
+	static const uint32_t csid_cc0[4] = { 0x32101u, 0x32101u, 0x32101u, 0x32103u };
+	static const uint32_t csid_cc1[4] = { 0x00000Fu, 0x10000Fu, 0x20000Fu, 0x00000Fu };
 	unsigned pass;
 	uint32_t v, s0 = 0, s1 = 0, pp0 = 0, pp1 = 0;
 	uint32_t ns = 0, nz = 0, no = 0;
@@ -3573,7 +3574,8 @@ cam_f3b(void)
 
 	/* 1. CSIPHY0 clk mux -> CSID0 (lavender DTB: 0xca00120 = camss+0x120). */
 	v = cam_rd(camss, 0x120u);
-	printf("SWEET CAM: F3b: csiphy0_clk_mux @0x120 %08x -> 0\n", v);
+	printf("SWEET CAM: F3b: clk_mux 120 %08x 124 %08x 128 %08x -> 120=0\n",
+	    v, cam_rd(camss, 0x124u), cam_rd(camss, 0x128u));
 	cam_wr(camss, 0x120u, v & ~0xFu);
 	cam_csiphy0_start_2lane(csiphy, settles[0]);
 	printf("SWEET CAM: F3b: phy0 rb c5 %02x c6 %02x c7 %02x l0 %02x/%02x l1 %02x/%02x ck %02x/%02x\n",
@@ -3683,7 +3685,7 @@ cam_f3b(void)
 			    ctrl7s[pass], settles[pass]);
 			cam_wr(csid, 0x64u, cam_rd(csid, 0x6Cu));
 			cam_wr(csid, 0x04u, csid_cc0[pass]);
-			cam_wr(csid, 0x08u, 0xFu);
+			cam_wr(csid, 0x08u, csid_cc1[pass]);
 			cam_wr(csid, 0x14u, 0x2Bu);
 			cam_wr(csid, 0x24u, 0x23u);
 		}
@@ -3697,9 +3699,9 @@ cam_f3b(void)
 		}
 		waited = i;
 		(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0005u, &fc1);
-		printf("SWEET CAM: F3b[p%u str=%x c5=%02x c7=%02x] fc %u->%u csid sh %08x tot %08x ecc %08x "
+		printf("SWEET CAM: F3b[p%u cc0=%05x cc1=%06x] fc %u->%u csid sh %08x tot %08x ecc %08x "
 		    "st %08x irq0 %08x irq1 %08x\n",
-		    pass, strides[pass], ctrl5s[pass], ctrl7s[pass], fc0, fc1,
+		    pass, csid_cc0[pass], csid_cc1[pass], fc0, fc1,
 		    cam_rd(csid, 0x78u), cam_rd(csid, 0x98u), cam_rd(csid, 0x9Cu),
 		    cam_rd(csid, 0x6Cu), s0, s1);
 		printf("SWEET CAM: F3b[p%u] phy st0-7 %02x %02x %02x %02x %02x %02x "
