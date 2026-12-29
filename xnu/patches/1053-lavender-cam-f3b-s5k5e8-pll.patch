@@ -1,0 +1,34 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 6f897c4..0e182c1 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -3379,8 +3379,28 @@ cam_f3b(void)
+ 	}
+ 	printf("SWEET CAM: F3b: S5K5E8 id %02x%02x\n", id0, id1);
+ 
+-	/* Put sensor in standby, configure 640x480 crop + colour-bar TP. */
++	/* 1053: soft-reset S5K5E8, then program a valid 24 MHz PLL.
++	 * Reset default had 0x0306=0x14, 0x0307=0xF9 (out-of-range mult).
++	 * 24 MHz / 6 * 176 (0x00B0) = 704 MHz VCO. */
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0103u, 0x01u);
++	cam_wait(20);
+ 	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0100u, 0x00u);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0300u, 0x00u);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0301u, 0x04u); /* vt_pix_div=4 */
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0302u, 0x00u);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0303u, 0x01u); /* vt_sys_div=1 */
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0304u, 0x00u);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0305u, 0x06u); /* pre_pll_div=6 */
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0306u, 0x00u);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0307u, 0xB0u); /* mult=176 */
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x030Bu, 0x01u);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x030Du, 0x06u);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x030Eu, 0x00u);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x030Fu, 0xB0u);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0112u, 0x0Au); /* RAW10 */
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0113u, 0x0Au);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0114u, 0x01u); /* 2-lane */
++	cam_f3a_dump_range("pll2", 0x0300u, 16);
+ 	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0344u, 0x00u); /* x_start = 0 */
+ 	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0345u, 0x00u);
+ 	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0346u, 0x00u); /* y_start = 0 */
