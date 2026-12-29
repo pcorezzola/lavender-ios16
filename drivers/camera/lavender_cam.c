@@ -3277,6 +3277,9 @@ cam_f3a(void)
 		}
 		cam_branch_off(0x3748u);
 	cam_branch_off(0x3744u);
+	cam_branch_off(0x3084u);
+	cam_branch_off(0x3054u);
+	cam_branch_off(0x3024u);
 	cam_branch_off(CAM_MMCC_CSIPHY0_CBCR);
 		cam_ahb_power_down();
 		cam_domain_power_down();
@@ -3576,11 +3579,17 @@ cam_f3b(void)
 
 	/* 1. CSIPHY0 clk mux -> CSID0 (lavender DTB: 0xca00120 = camss+0x120). */
 	v = cam_rd(camss, 0x120u);
+	/* 1063: enable camss_csi{0,1,2}phytimer_clk CBCRs (mmcc-sdm660.c:
+	 * 0x3024, 0x3054, 0x3084) — never enabled in 1049..1062! */
+	(void)cam_branch_on(0x3024u); /* csi0phytimer_clk */
+	(void)cam_branch_on(0x3054u); /* csi1phytimer_clk */
+	(void)cam_branch_on(0x3084u); /* csi2phytimer_clk */
 	(void)cam_branch_on(0x3744u); /* csiphy1 */
 	(void)cam_branch_on(0x3748u); /* csiphy2 */
-	printf("SWEET CAM: F3b: phy_clk src %08x/%08x tmr %08x/%08x cb %08x %08x %08x\n",
+	printf("SWEET CAM: F3b: phy_clk src %08x/%08x tmr %08x/%08x tcb %08x %08x %08x cb %08x %08x %08x\n",
 	    cam_rd(mmcc, CAM_MMCC_CSIPHY_SRC), cam_rd(mmcc, CAM_MMCC_CSIPHY_SRC + 4u),
 	    cam_rd(mmcc, CAM_MMCC_CSIPHY0_TIMER), cam_rd(mmcc, CAM_MMCC_CSIPHY0_TIMER + 4u),
+	    cam_rd(mmcc, 0x3024u), cam_rd(mmcc, 0x3054u), cam_rd(mmcc, 0x3084u),
 	    cam_rd(mmcc, 0x3740u), cam_rd(mmcc, 0x3744u), cam_rd(mmcc, 0x3748u));
 	printf("SWEET CAM: F3b: clk_mux 120 %08x 124 %08x 128 %08x -> 120=0\n",
 	    v, cam_rd(camss, 0x124u), cam_rd(camss, 0x128u));
