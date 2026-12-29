@@ -24,13 +24,10 @@
  *                   this at lvcam=3). 1011 prints one line before every
  *                   access and gives the flusher 300 ms, so the last line
  *                   of a frozen boot names the access that wedged it.
- *   lvcam=6         F2c (1046): 1045 (two 32 KB slots, max = slot+32 KB)
- *                   still wrote nothing. SMMU fault probe: read the
- *                   secure and non-secure GFSR/GFSYNR aliases (0x48/0x448)
- *                   and CB1 FSR/FAR before and after the stream, and add
- *                   a catch-all SMR (VALID|MASK 0x7fff) → CB1 so any
- *                   unexpected RDI stream ID would still translate; keeps
- *                   F2b;
+ *   lvcam=6         F2c (1047): 1046 SMMU fault probe + catch-all SMR,
+ *                   clean F2b testgen/CAMIF stop before clock/GDSC off;
+ *   lvcam=7         F2a + F2c only (skip F2b) to isolate F2c from any
+ *                   state left by F2b; initializes SMMU CB1 if needed;
  *                   cache clean/invalidate around the VFE DMA
  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
  *                   module config (demux/scale/crop/clamp)
@@ -2756,6 +2753,10 @@ cam_f2b(void)
 	    cam_rd(smmu_mmss + CAM_SMMU_CB_BASE, CAM_SMMU_CB_FAR),
 	    cam_rd(smmu_mmss, CAM_SMMU_CBFRSYNRA(0)));
 
+	cam_wr(vfe, 0xC58u, 0x2u);
+	cam_wr(vfe, 0x478u, 0x6u);
+	(void)cam_poll(vfe, 0x4A4u, 0x80000000u, 0x80000000u, 200);
+	cam_wait(20);
 	v = cam_rd(vfe, 0xCECu);
 	cam_wr(vfe, 0xCECu, v & ~0x2u);
 	cam_branch_off(0xe008u);
@@ -2873,7 +2874,10 @@ cam_f2c(void)
 		printf("SWEET CAM: F2c: map failed\n");
 		return;
 	}
-	printf("SWEET CAM: F2c: reusing SMMU cb %u\n", cam_smmu_cb);
+	if (cam_smmu_cb == 0) {
+		cam_smmu_vfe_translate();
+	}
+	printf("SWEET CAM: F2c: using SMMU cb %u\n", cam_smmu_cb);
 	nsmr = cam_rd(smmu_mmss, CAM_SMMU_IDR0) & 0xffu;
 	smrfree = 0;
 	for (n = 5; n < nsmr; n++) {
@@ -2897,9 +2901,9 @@ cam_f2c(void)
 	printf("SWEET CAM: F2c: pre sgfsr %08x g0-2 %08x %08x %08x\n",
 	    sg, cam_rd(smmu_mmss, 0x50u), cam_rd(smmu_mmss, 0x54u),
 	    cam_rd(smmu_mmss, 0x58u));
-	printf("SWEET CAM: F2c: pre nsgfsr %08x nsg0-2 %08x %08x %08x scr0\n",
+	printf("SWEET CAM: F2c: pre nsgfsr %08x nsg0-2 %08x %08x %08x scr0 %08x\n",
 	    ng, cam_rd(smmu_mmss, 0x450u), cam_rd(smmu_mmss, 0x454u),
-	    cam_rd(smmu_mmss, 0x458u));
+	    cam_rd(smmu_mmss, 0x458u), cam_rd(smmu_mmss, 0x0u));
 	if (kmem_alloc_contig(kernel_map, &va, CAM_F2C_BUF, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
@@ -3229,7 +3233,9 @@ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
 		cam_f2a();
 	}
 	if (cam_step >= 6) {
-		cam_f2b();
+		if (cam_step != 7) {
+			cam_f2b();
+		}
 		cam_f2c();
 	}
 
