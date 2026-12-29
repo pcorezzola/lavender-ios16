@@ -118,6 +118,10 @@
 #include <sys/errno.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <sys/conf.h>
+#include <sys/uio.h>
+#include <sys/ioccom.h>
+#include <miscfs/devfs/devfs.h>
 #include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
@@ -4519,6 +4523,506 @@ cam_f3b(void)
 	printf("SWEET CAM: F3b done\n");
 }
 
+
+/* === F5a: /dev/lvcam char device (userspace camera interface) === */
+
+#define LVCAM_MODE_640x480   0u
+#define LVCAM_MODE_1296x972  1u
+#define LVCAM_MODE_2592x1944 2u
+
+#define LVCAM_FLAG_HAS_FRAME (1u << 0)
+#define LVCAM_FLAG_OVERFLOW  (1u << 2)
+
+struct lvcam_info {
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t frame_bytes;
+	uint32_t format;      /* 0 = RAW10 packed GRBG */
+	uint32_t mode;        /* LVCAM_MODE_* */
+	uint32_t flags;
+	uint32_t seq;
+	uint32_t csid_ecc;
+	uint32_t csid_crc;
+	uint32_t vfe_bus;
+	uint32_t again;
+	uint32_t exp;
+	uint32_t luma;
+};
+
+struct lvcam_capture_req {
+	uint32_t mode;        /* LVCAM_MODE_* */
+	uint32_t tp;          /* 0 = real image, 2 = colour bars */
+	uint32_t exp;         /* 0 = mode default */
+	uint32_t again;       /* 0 = 2-step AE */
+};
+
+#define LVCAM_IOC_INFO    _IOR('L', 1, struct lvcam_info)
+#define LVCAM_IOC_CAPTURE _IOWR('L', 2, struct lvcam_capture_req)
+#define LVCAM_IOC_STOP    _IO('L', 3)
+
+#define LVCAM_SLOT_MAX    6553600u          /* 6.25 MiB */
+#define LVCAM_BUF_MAX     (2u * LVCAM_SLOT_MAX) /* 12.5 MiB */
+
+static struct lvcam_info g_lvcam_info;
+static vm_offset_t g_lvcam_va;
+static uint64_t g_lvcam_pa;
+static int g_lvcam_cmajor = -1;
+static int g_lvcam_busy;
+
+static int
+lvcam_ensure_buf(void)
+{
+	ppnum_t pn;
+
+	if (g_lvcam_va != 0 && g_lvcam_pa != 0) {
+		return 0;
+	}
+	if (kmem_alloc_contig(kernel_map, &g_lvcam_va, LVCAM_BUF_MAX,
+	    PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		g_lvcam_va = 0;
+		return ENOMEM;
+	}
+	pn = pmap_find_phys(kernel_pmap, (addr64_t)g_lvcam_va);
+	if (pn == 0) {
+		g_lvcam_va = 0;
+		return ENOMEM;
+	}
+	g_lvcam_pa = ptoa_64(pn);
+	return 0;
+}
+
+static unsigned
+lvcam_sample_luma(vm_offset_t va, unsigned w, unsigned h, unsigned stride)
+{
+	uint64_t sum = 0u;
+	unsigned sy, sx, cnt = 0u, step_y, step_x;
+
+	step_y = (h >= 960u) ? 32u : 16u;
+	step_x = (w >= 1200u) ? 32u : 16u;
+	for (sy = h / 12u; sy < (h * 11u) / 12u; sy += step_y) {
+		for (sx = w / 12u; sx < (w * 11u) / 12u; sx += step_x) {
+			unsigned off = sy * stride + (sx >> 2) * 5u + (sx & 3u);
+			sum += *(volatile uint8_t *)(va + off);
+			cnt++;
+		}
+	}
+	return cnt ? (unsigned)(sum / cnt) : 0u;
+}
+
+static int
+lvcam_dev_capture(const struct lvcam_capture_req *req)
+{
+	unsigned w, h, stride, fsz, slot;
+	const struct cam_s5k_reg *tbl;
+	unsigned tbl_n;
+	uint16_t fll, exp, again;
+	uint32_t v, i, s0 = 0, s1 = 0, bus_err, ecc, crc;
+	uint8_t id0 = 0, id1 = 0;
+	unsigned luma;
+	vm_offset_t csid, ispif;
+	int err;
+
+	if (g_lvcam_busy) {
+		return EBUSY;
+	}
+	g_lvcam_busy = 1;
+
+	switch (req->mode) {
+	case LVCAM_MODE_640x480:
+		w = 640u; h = 480u; stride = 800u; fsz = 384000u;
+		slot = 524288u;
+		tbl = cam_s5k5e8_res3_640x480;
+		tbl_n = (unsigned)(sizeof(cam_s5k5e8_res3_640x480) / sizeof(tbl[0]));
+		fll = 0x03F0u; exp = 0x03E0u;
+		break;
+	case LVCAM_MODE_1296x972:
+		w = 1296u; h = 972u; stride = 1624u; fsz = 1578528u;
+		slot = 2097152u;
+		tbl = cam_s5k5e8_res1_1296x972;
+		tbl_n = (unsigned)(sizeof(cam_s5k5e8_res1_1296x972) / sizeof(tbl[0]));
+		fll = 0x0426u; exp = 0x041Eu;
+		break;
+	case LVCAM_MODE_2592x1944:
+		w = 2592u; h = 1944u; stride = 3240u; fsz = 6298560u;
+		slot = LVCAM_SLOT_MAX;
+		tbl = cam_s5k5e8_res0_2592x1944;
+		tbl_n = (unsigned)(sizeof(cam_s5k5e8_res0_2592x1944) / sizeof(tbl[0]));
+		fll = 0x07B0u; exp = 0x07AAu;
+		break;
+	default:
+		g_lvcam_busy = 0;
+		return EINVAL;
+	}
+	if (req->exp != 0u) {
+		exp = (uint16_t)req->exp;
+		if (exp >= fll) {
+			fll = (uint16_t)(exp + 8u);
+		}
+	}
+	again = (req->again != 0u) ? (uint16_t)req->again : 0x0100u;
+
+	if (mmcc == 0) {
+		mmcc = ml_io_map(CAM_MMCC_PA, CAM_MMCC_SIZE);
+	}
+	if (tlmm == 0) {
+		tlmm = ml_io_map(CAM_TLMM_SOUTH_PA, CAM_TLMM_SOUTH_SIZE);
+	}
+	if (mmcc == 0 || tlmm == 0) {
+		g_lvcam_busy = 0;
+		return ENXIO;
+	}
+	err = lvcam_ensure_buf();
+	if (err != 0) {
+		g_lvcam_busy = 0;
+		return err;
+	}
+
+	cam_f1_rails_up();
+	cam_i2c_take();
+	if (cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0000u, &id0) != 0 ||
+	    cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0001u, &id1) != 0 ||
+	    ((id0 << 8) | id1) != 0x5E80u) {
+		cam_i2c_give();
+		cam_f1_rails_down();
+		g_lvcam_busy = 0;
+		return ENODEV;
+	}
+
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0100u, 0x00u);
+	cam_s5k_write_table(cam_s5k5e8_init,
+	    (unsigned)(sizeof(cam_s5k5e8_init) / sizeof(cam_s5k5e8_init[0])));
+	cam_s5k_write_table(tbl, tbl_n);
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0600u, 0x00u);
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0601u, (uint8_t)(req->tp ? 2u : 0u));
+	if (req->mode == LVCAM_MODE_2592x1944) {
+		/* Halve line rate (~15fps) for zero VFE WM0 overflow at 5MP. */
+		(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0342u, 0x16u);
+		(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0343u, 0x50u);
+	}
+
+	if (cam_domain_power_up() != 0) {
+		cam_i2c_give();
+		cam_f1_rails_down();
+		g_lvcam_busy = 0;
+		return EIO;
+	}
+	cam_ahb_power_up();
+	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
+	if ((v & CAM_GDSC_SW_COLLAPSE) != 0 || (v & CAM_GDSC_PWR_ON) == 0) {
+		cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR,
+		    v & ~CAM_GDSC_SW_COLLAPSE);
+		(void)cam_poll(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR,
+		    CAM_GDSC_PWR_ON, CAM_GDSC_PWR_ON, 20);
+	}
+	cam_vfe_clk_576();
+	cam_rcg_on(CAM_MMCC_VFE0_CLK_SRC, CAM_CFG_VFE0_576MHZ);
+	cam_rcg_on(CAM_MMCC_CSI0_CLK_SRC, CAM_CFG_CSI0_200MHZ);
+	cam_rcg_on(CAM_MMCC_CSIPHY_SRC, CAM_CFG_CSI0_200MHZ);
+	cam_rcg_on(CAM_MMCC_CSIPHY0_TIMER, CAM_CFG_CSI0_200MHZ);
+	(void)cam_branch_on(CAM_MMCC_CSIPHY0_CBCR);
+	(void)cam_branch_on(0x3668u);
+	(void)cam_branch_on(0x36a8u);
+	(void)cam_branch_on(0x3720u);
+	(void)cam_branch_on(0x3704u);
+	(void)cam_branch_on(0x30bcu);
+	(void)cam_branch_on(0x30b4u);
+	(void)cam_branch_on(0x30e4u);
+	(void)cam_branch_on(0x30d4u);
+	(void)cam_branch_on(0x3730u);
+	(void)cam_branch_on(0x36b8u);
+	(void)cam_branch_on(0x36bcu);
+	(void)cam_branch_on(0x3c3cu);
+	(void)cam_branch_on(0x5024u);
+	(void)cam_branch_on(0xe004u);
+	(void)cam_branch_on(0xe008u);
+	(void)cam_branch_on(0x3024u);
+	(void)cam_branch_on(0x3744u);
+	(void)cam_branch_on(0x3748u);
+
+	if (camss == 0) { camss = ml_io_map(CAM_CAMSS_PA, CAM_CAMSS_SIZE); }
+	if (vfe == 0) { vfe = ml_io_map(CAM_VFE0_PA, CAM_VFE0_SIZE); }
+	if (vbif == 0) { vbif = ml_io_map(CAM_VFE_VBIF_PA, CAM_VFE_VBIF_SIZE); }
+	if (smmu_mmss == 0) { smmu_mmss = ml_io_map(CAM_SMMU_PA, CAM_SMMU_SIZE); }
+	if (csiphy == 0) { csiphy = ml_io_map(CAM_CSIPHY_PA, CAM_CSIPHY_SIZE); }
+	if (camss == 0 || vfe == 0 || vbif == 0 || smmu_mmss == 0 || csiphy == 0) {
+		cam_i2c_give();
+		cam_f1_rails_down();
+		g_lvcam_busy = 0;
+		return ENXIO;
+	}
+	if (cam_smmu_cb == 0) {
+		cam_smmu_vfe_translate();
+	}
+
+	for (i = 0; i < 2u * slot; i += 4u) {
+		*(volatile uint32_t *)(g_lvcam_va + i) = 0xA5A5A5A5u;
+	}
+	flush_dcache64((addr64_t)g_lvcam_va, (unsigned)(2u * slot), 0);
+
+	csid = camss + CAM_CSID0_OFF;
+	ispif = camss + CAM_ISPIF_OFF;
+
+	v = cam_rd(camss, 0x120u);
+	cam_wr(camss, 0x120u, v & ~0xFu);
+	cam_csiphy0_start_2lane(csiphy, 0x14u);
+
+	cam_wr(csid, 0x10u, 0x7FFFu);
+	for (i = 0; i < 200u; i++) {
+		if (cam_rd(csid, 0x6Cu) & 0x800u) { break; }
+		cam_wait(1);
+	}
+	cam_wr(csid, 0x64u, cam_rd(csid, 0x6Cu));
+	cam_wr(csid, 0x04u, 0x32101u);
+	cam_wr(csid, 0x08u, 0xFu);
+	cam_wr(csid, 0x14u, 0x2Bu);
+	cam_wr(csid, 0x24u, 0x23u);
+
+	cam_wr(ispif, CAM_ISPIF_RST_CMD, CAM_ISPIF_RST_MASK);
+	for (i = 0; i < 200u; i++) {
+		if (cam_rd(ispif, CAM_ISPIF_VFE0_STAT0) & (1u << 27)) { break; }
+		cam_wait(1);
+	}
+	cam_wr(ispif, CAM_ISPIF_VFE0_CTRL0, 1u << 6);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK0, 0u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK1, 0u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK2, 0u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CLR0, 0xFFFFFFFFu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CLR0 + 4u, 0xFFFFFFFFu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CLR0 + 8u, 0xFFFFFFFFu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_INSEL, 0u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xAAAAAAAAu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CMD1, 0xAAAAAAAAu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_RDICID0, 1u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK0, 0x0A493249u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK1, 0x02493249u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK2, 0x00001249u);
+	cam_wr(ispif, CAM_ISPIF_IRQ_GCLR, 0x1u);
+	v = cam_rd(camss, 0x28u);
+	cam_wr(camss, 0x28u, v & ~0xFu);
+
+	cam_wr(vfe, 0x18u, 0x3F7u);
+	cam_wait(10);
+	cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
+	cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
+	cam_wr(vfe, 0x58u, 1u);
+	cam_wr(vfe, 0x84u, 0x101u);
+	cam_wr(vfe, 0x400u, 0x0u);
+	cam_wr(vbif, 0x124u, 0x3u);
+	cam_wr(vbif, 0xacu, 0x40u);
+	cam_wr(vbif, 0xd0u, 0x1010u);
+	for (i = 0; i < 8u; i++) { cam_wr(vfe, 0x404u + 4u * i, cam_vfe_qos[i]); }
+	for (i = 0; i < 17u; i++) { cam_wr(vfe, 0x424u + 4u * i, cam_vfe_ds[i]); }
+	cam_wr(vfe, 0x3Cu, 0x1u);
+	cam_wr(vfe, 0xA0u + 0x04u, (uint32_t)g_lvcam_pa);
+	cam_wr(vfe, 0xA0u + 0x08u, (uint32_t)(g_lvcam_pa + slot));
+	cam_wr(vfe, 0xA0u + 0x0Cu, (uint32_t)(g_lvcam_pa + slot));
+	cam_wr(vfe, 0xA0u + 0x10u, (uint32_t)(g_lvcam_pa + 2u * slot));
+	cam_wr(vfe, 0xA0u + 0x14u, 0x2u);
+	cam_wr(vfe, 0xA0u + 0x1Cu, 0x0u);
+	cam_wr(vfe, 0xA0u + 0x20u, 0x2u);
+	cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
+	cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
+	cam_wr(vfe, 0xA0u + 0x18u, 0x2AAu);
+	for (i = 1u; i < 7u; i++) { cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u); }
+	cam_wr(vfe, 0x90u, 0xC00u);
+	cam_wr(vfe, 0x46Cu, 0x7u);
+	cam_wr(vfe, 0x5Cu, 0x80000120u);
+	cam_wr(vfe, 0x60u, 0x20000380u);
+	cam_wr(vfe, 0x58u, 1u);
+	v = cam_rd(vfe, 0xCECu);
+	cam_wr(vfe, 0xCECu, v | 0x2u);
+	cam_wr(vfe, 0x80u, 0x1u);
+	cam_wr(vfe, 0x4ACu, 0x2u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFDFFu);
+
+	for (i = 0; i < 11u; i++) { cam_wr(csiphy, 0x858u + 4u * i, 0xFFu); }
+	cam_wr(csiphy, 0x828u, 0x01u);
+	cam_wait(1);
+	cam_wr(csiphy, 0x828u, 0x00u);
+
+	cam_s5k_write_table(cam_s5k5e8_start,
+	    (unsigned)(sizeof(cam_s5k5e8_start) / sizeof(cam_s5k5e8_start[0])));
+	cam_f4_set_exp_gain(fll, exp, again);
+	for (i = 0; i < 400u; i++) {
+		s0 = cam_rd(vfe, 0x6Cu);
+		s1 = cam_rd(vfe, 0x70u);
+		if (s0 & 0x100u) { break; }
+		cam_wait(1);
+	}
+	cam_wait(250);
+	flush_dcache64((addr64_t)g_lvcam_va, (unsigned)(2u * slot), 0);
+	luma = lvcam_sample_luma(g_lvcam_va, w, h, stride);
+	if (req->tp == 0u && req->again == 0u) {
+		if (luma < 50u) {
+			again = 0x0200u;
+			cam_f4_set_exp_gain(fll, exp, again);
+			cam_wait(280);
+			flush_dcache64((addr64_t)g_lvcam_va, (unsigned)(2u * slot), 0);
+			luma = lvcam_sample_luma(g_lvcam_va, w, h, stride);
+		} else if (luma > 165u) {
+			again = 0x0060u;
+			cam_f4_set_exp_gain(fll, exp, again);
+			cam_wait(280);
+			flush_dcache64((addr64_t)g_lvcam_va, (unsigned)(2u * slot), 0);
+			luma = lvcam_sample_luma(g_lvcam_va, w, h, stride);
+		}
+	}
+	s0 = cam_rd(vfe, 0x6Cu);
+	s1 = cam_rd(vfe, 0x70u);
+	bus_err = cam_rd(vfe, 0xC94u);
+	ecc = cam_rd(csid, 0x9Cu);
+	crc = cam_rd(csid, 0xA0u);
+
+	/* Clean teardown so sensor/CAMSS stay cool between captures. */
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0100u, 0x00u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFCFFu);
+	v = cam_rd(vfe, 0xCECu);
+	cam_wr(vfe, 0xCECu, v & ~0x2u);
+	cam_wr(csiphy, 0x814u, 0x0u);
+	cam_wr(csiphy, 0x818u, 0x0u);
+	cam_branch_off(0x3748u);
+	cam_branch_off(0x3744u);
+	cam_branch_off(0x3024u);
+	cam_branch_off(CAM_MMCC_CSIPHY0_CBCR);
+	cam_branch_off(0xe008u);
+	cam_branch_off(0xe004u);
+	cam_branch_off(0x5024u);
+	cam_branch_off(0x3c3cu);
+	cam_branch_off(0x36bcu);
+	cam_branch_off(0x36b8u);
+	cam_branch_off(0x3730u);
+	cam_branch_off(0x30d4u);
+	cam_branch_off(0x30e4u);
+	cam_branch_off(0x30b4u);
+	cam_branch_off(0x30bcu);
+	cam_branch_off(0x3704u);
+	cam_branch_off(0x3720u);
+	cam_branch_off(0x36a8u);
+	cam_branch_off(0x3668u);
+	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
+	cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR, v | CAM_GDSC_SW_COLLAPSE);
+	cam_ahb_power_down();
+	cam_domain_power_down();
+	cam_i2c_give();
+	cam_f1_rails_down();
+
+	g_lvcam_info.width = w;
+	g_lvcam_info.height = h;
+	g_lvcam_info.stride = stride;
+	g_lvcam_info.frame_bytes = fsz;
+	g_lvcam_info.format = 0u;
+	g_lvcam_info.mode = req->mode;
+	g_lvcam_info.flags = LVCAM_FLAG_HAS_FRAME |
+	    ((s1 & 0x200u) ? LVCAM_FLAG_OVERFLOW : 0u);
+	g_lvcam_info.seq++;
+	g_lvcam_info.csid_ecc = ecc;
+	g_lvcam_info.csid_crc = crc;
+	g_lvcam_info.vfe_bus = bus_err;
+	g_lvcam_info.again = again;
+	g_lvcam_info.exp = exp;
+	g_lvcam_info.luma = luma;
+
+	printf("SWEET CAM: /dev/lvcam cap #%u mode=%u %ux%u fsz=%u luma=%u again=0x%x "
+	    "ecc=%08x crc=%08x irq0=%08x irq1=%08x\n",
+	    g_lvcam_info.seq, req->mode, w, h, fsz, luma, again, ecc, crc, s0, s1);
+	g_lvcam_busy = 0;
+	return 0;
+}
+
+static int
+lvcam_open(__unused dev_t dev, __unused int flags, __unused int devtype,
+    __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+lvcam_close(__unused dev_t dev, __unused int flags, __unused int devtype,
+    __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+lvcam_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	off_t off;
+	user_ssize_t avail, n;
+
+	if ((g_lvcam_info.flags & LVCAM_FLAG_HAS_FRAME) == 0u ||
+	    g_lvcam_va == 0) {
+		return EAGAIN;
+	}
+	off = uio->uio_offset;
+	if (off < 0) {
+		return EINVAL;
+	}
+	if ((uint64_t)off >= (uint64_t)g_lvcam_info.frame_bytes) {
+		return 0;
+	}
+	avail = (user_ssize_t)((uint64_t)g_lvcam_info.frame_bytes - (uint64_t)off);
+	n = uio_resid(uio);
+	if (n > avail) {
+		n = avail;
+	}
+	if (n <= 0) {
+		return 0;
+	}
+	return uiomove((caddr_t)(g_lvcam_va + (vm_offset_t)off), (int)n, uio);
+}
+
+static int
+lvcam_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag,
+    __unused struct proc *p)
+{
+	switch (cmd) {
+	case LVCAM_IOC_INFO:
+		*(struct lvcam_info *)data = g_lvcam_info;
+		return 0;
+	case LVCAM_IOC_CAPTURE:
+		return lvcam_dev_capture((const struct lvcam_capture_req *)data);
+	case LVCAM_IOC_STOP:
+		return 0;
+	default:
+		return ENOTTY;
+	}
+}
+
+static const struct cdevsw lvcam_cdevsw = {
+	.d_open       = lvcam_open,
+	.d_close      = lvcam_close,
+	.d_read       = lvcam_read,
+	.d_write      = eno_rdwrt,
+	.d_ioctl      = lvcam_ioctl,
+	.d_stop       = eno_stop,
+	.d_reset      = eno_reset,
+	.d_ttys       = NULL,
+	.d_select     = eno_select,
+	.d_mmap       = eno_mmap,
+	.d_strategy   = eno_strat,
+	.d_reserved_1 = eno_getc,
+	.d_reserved_2 = eno_putc,
+	.d_type       = 0,
+};
+
+static void
+lvcam_dev_register(void)
+{
+	if (g_lvcam_cmajor >= 0) {
+		return;
+	}
+	g_lvcam_cmajor = cdevsw_add(-1, &lvcam_cdevsw);
+	if (g_lvcam_cmajor < 0) {
+		printf("SWEET CAM: /dev/lvcam cdevsw_add failed\n");
+		return;
+	}
+	devfs_make_node(makedev(g_lvcam_cmajor, 0), DEVFS_CHAR,
+	    UID_ROOT, GID_OPERATOR, 0660, "lvcam");
+	printf("SWEET CAM: registered /dev/lvcam (major %d)\n", g_lvcam_cmajor);
+}
+
 static void
 lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -4597,6 +5101,11 @@ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
 		cam_f3b();
 	} else if (cam_step == 11 || cam_step == 12) {
 		cam_f4c_5mp();
+	} else if (cam_step == 13) {
+		struct lvcam_capture_req req = { .mode = LVCAM_MODE_640x480, .tp = 0, .exp = 0, .again = 0 };
+		int err = lvcam_dev_capture(&req);
+		printf("SWEET CAM: lvcam=13 self-test err=%d seq=%u bytes=%u luma=%u\n",
+		    err, g_lvcam_info.seq, g_lvcam_info.frame_bytes, g_lvcam_info.luma);
 	} else {
 		if (cam_step >= 5) {
 			cam_f2a();
@@ -4628,6 +5137,7 @@ lavender_cam_probe(void)
 	uint32_t step = 0, sel = 0, smoke = 0;
 	thread_t thread;
 
+	lvcam_dev_register();
 	if (started ||
 	    !PE_parse_boot_argn("lvcam", &step, sizeof(step)) || step == 0) {
 		return 0;
