@@ -1,0 +1,190 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 92b23fa..099f094 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -29,6 +29,10 @@
+  *                   keeps safe SMMU fault probe (0x48 + CB1 FSR/FAR/FSYNR);
+  *   lvcam=7         F2a + F2c only (skip F2b) to isolate F2c from any
+  *                   state left by F2b; initializes SMMU CB1 if needed;
++ *   lvcam=8         F3a (1049): power camera@0 (S5K5E8, 0x18), read
++ *                   reset defaults (PLL/VTS/HTS/size/format/TP), test
++ *                   I2C writes (test pattern + stream on 0x0100=1),
++ *                   power CSIPHY0 clocks and read CSIPHY0 status;
+  *                   cache clean/invalidate around the VFE DMA
+  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
+  *                   module config (demux/scale/crop/clamp)
+@@ -3138,6 +3142,148 @@ cam_spmi_vantage_start(const char *name)
+ 	}
+ }
+ 
++
++/* 1049: F3a — S5K5E8 (camera@0, 7-bit I2C 0x18) register probe + write
++ * test + CSIPHY0 clock/status check while streaming test pattern. */
++#define CAM_S5K5E8_ADDR         0x18u
++#define CAM_MMCC_CSIPHY_SRC     0x3800u
++#define CAM_MMCC_CSIPHY0_TIMER  0x3000u
++#define CAM_MMCC_CSIPHY0_CBCR   0x3740u
++
++static int
++cam_i2c_rd8(uint8_t addr, uint16_t reg, uint8_t *val)
++{
++	uint8_t buf[2];
++
++	buf[0] = (uint8_t)(reg >> 8);
++	buf[1] = (uint8_t)(reg & 0xffu);
++	return cam_i2c_xfer(addr, buf, 2, val, 1);
++}
++
++static int
++cam_i2c_wr8(uint8_t addr, uint16_t reg, uint8_t val)
++{
++	uint8_t buf[3];
++
++	buf[0] = (uint8_t)(reg >> 8);
++	buf[1] = (uint8_t)(reg & 0xffu);
++	buf[2] = val;
++	return cam_i2c_xfer(addr, buf, 3, NULL, 0);
++}
++
++static void
++cam_f3a_dump_range(const char *tag, uint16_t start, unsigned count)
++{
++	uint8_t v[16];
++	unsigned i;
++
++	if (count > 16u) {
++		count = 16u;
++	}
++	printf("SWEET CAM: F3a: %s %04x:", tag, start);
++	for (i = 0; i < count; i++) {
++		v[i] = 0;
++		if (cam_i2c_rd8(CAM_S5K5E8_ADDR, (uint16_t)(start + i),
++		    &v[i]) == 0) {
++			printf(" %02x", v[i]);
++		} else {
++			printf(" --");
++		}
++	}
++	printf("\n");
++}
++
++static void
++cam_f3a(void)
++{
++	uint8_t id0 = 0, id1 = 0, rev = 0, ms = 0, tp0 = 0, tp1 = 0;
++	uint32_t v;
++
++	printf("SWEET CAM: F3a: S5K5E8 probe + CSIPHY0 status\n");
++	if (cam_f1_rails_up() != 0) {
++		printf("SWEET CAM: F3a: rails_up failed\n");
++		return;
++	}
++	if (cam_i2c_take() != 0) {
++		printf("SWEET CAM: F3a: i2c_take failed\n");
++		cam_i2c_give();
++		cam_f1_rails_down();
++		return;
++	}
++	if (cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0000u, &id0) != 0 ||
++	    cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0001u, &id1) != 0) {
++		printf("SWEET CAM: F3a: S5K5E8 0x18 did not answer\n");
++		cam_i2c_give();
++		cam_f1_rails_down();
++		return;
++	}
++	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0002u, &rev);
++	printf("SWEET CAM: F3a: S5K5E8 id %02x%02x rev %02x\n", id0, id1, rev);
++
++	cam_f3a_dump_range("ctrl", 0x0100u, 6);
++	cam_f3a_dump_range("fmt ", 0x0112u, 4);
++	cam_f3a_dump_range("pll ", 0x0300u, 16);
++	cam_f3a_dump_range("size", 0x0340u, 16);
++	cam_f3a_dump_range("tp  ", 0x0600u, 4);
++	cam_f3a_dump_range("3400", 0x3400u, 4);
++	cam_f3a_dump_range("3c10", 0x3c10u, 8);
++
++	/* Test writes: standby, colour-bar TP (0x0601=2), stream on (0x0100=1). */
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0100u, 0x00u);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0600u, 0x00u);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0601u, 0x02u);
++	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0600u, &tp0);
++	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0601u, &tp1);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0100u, 0x01u);
++	cam_wait(50);
++	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0100u, &ms);
++	printf("SWEET CAM: F3a: wrote tp=%02x%02x stream=%02x\n", tp0, tp1, ms);
++
++	/* Power CAMSS AHB + CSIPHY0 clocks and inspect CSIPHY0 status. */
++	if (cam_domain_power_up() == 0) {
++		cam_ahb_power_up();
++		cam_rcg_on(CAM_MMCC_CSIPHY_SRC, CAM_CFG_CSI0_200MHZ);
++		cam_rcg_on(CAM_MMCC_CSIPHY0_TIMER, CAM_CFG_CSI0_200MHZ);
++		(void)cam_branch_on(CAM_MMCC_CSIPHY0_CBCR);
++		printf("SWEET CAM: F3a: csiphy_src %08x/%08x timer %08x/%08x cbcr %08x\n",
++		    cam_rd(mmcc, CAM_MMCC_CSIPHY_SRC),
++		    cam_rd(mmcc, CAM_MMCC_CSIPHY_SRC + 4u),
++		    cam_rd(mmcc, CAM_MMCC_CSIPHY0_TIMER),
++		    cam_rd(mmcc, CAM_MMCC_CSIPHY0_TIMER + 4u),
++		    cam_rd(mmcc, CAM_MMCC_CSIPHY0_CBCR));
++		if (csiphy == 0) {
++			csiphy = ml_io_map(CAM_CSIPHY_PA, CAM_CSIPHY_SIZE);
++		}
++		if (csiphy != 0) {
++			printf("SWEET CAM: F3a: phy0 pre c5 %08x c6 %08x st %08x %08x %08x %08x\n",
++			    cam_rd(csiphy, 0x814u), cam_rd(csiphy, 0x818u),
++			    cam_rd(csiphy, 0x8b0u), cam_rd(csiphy, 0x8b4u),
++			    cam_rd(csiphy, 0x8b8u), cam_rd(csiphy, 0x8bcu));
++			/* Unmask IRQ, clear, enable PWRDN_B + clk + data0/1. */
++			cam_wr(csiphy, 0x818u, 0x1u);
++			cam_wr(csiphy, 0x814u, 0x85u); /* clk(7) | d0(0) | d1(2) */
++			cam_wait(20);
++			printf("SWEET CAM: F3a: phy0 post c5 %08x c6 %08x st %08x %08x %08x %08x\n",
++			    cam_rd(csiphy, 0x814u), cam_rd(csiphy, 0x818u),
++			    cam_rd(csiphy, 0x8b0u), cam_rd(csiphy, 0x8b4u),
++			    cam_rd(csiphy, 0x8b8u), cam_rd(csiphy, 0x8bcu));
++			v = cam_rd(csiphy, 0x818u);
++			cam_wr(csiphy, 0x814u, 0x0u);
++			cam_wr(csiphy, 0x818u, v & ~0x1u);
++		}
++		cam_branch_off(CAM_MMCC_CSIPHY0_CBCR);
++		cam_ahb_power_down();
++		cam_domain_power_down();
++	}
++
++	/* Clean stop. */
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0100u, 0x00u);
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0601u, 0x00u);
++	cam_i2c_give();
++	cam_f1_rails_down();
++	printf("SWEET CAM: F3a done\n");
++}
++
+ static void
+ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -3210,14 +3356,18 @@ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
+ 		printf("SWEET CAM: TLMM map failed\n");
+ 	}
+ 
+-	if (cam_step >= 5) {
+-		cam_f2a();
+-	}
+-	if (cam_step >= 6) {
+-		if (cam_step != 7) {
+-			cam_f2b();
++	if (cam_step == 8) {
++		cam_f3a();
++	} else {
++		if (cam_step >= 5) {
++			cam_f2a();
++		}
++		if (cam_step >= 6) {
++			if (cam_step != 7) {
++				cam_f2b();
++			}
++			cam_f2c();
+ 		}
+-		cam_f2c();
+ 	}
+ 
+ 	if (smmu_mmss == 0) {
