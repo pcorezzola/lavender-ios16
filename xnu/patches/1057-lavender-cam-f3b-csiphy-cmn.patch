@@ -1,0 +1,93 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index d0983f8..045092c 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -3296,6 +3296,25 @@ cam_f3a(void)
+ #define CAM_F3B_BUF             0x100000u
+ #define CAM_F3B_SLOT            0x080000u
+ 
++
++static const struct {
++	uint16_t reg;
++	uint8_t val;
++} cam_csiphy_v35_cmn[] = {
++	{ 0x188u, 0x7Fu }, { 0x18Cu, 0x7Fu }, { 0x190u, 0x00u },
++	{ 0x104u, 0x06u }, { 0x108u, 0x00u }, { 0x10Cu, 0x00u },
++	{ 0x114u, 0x20u }, { 0x118u, 0x3Eu }, { 0x11Cu, 0x41u },
++	{ 0x120u, 0x41u }, { 0x124u, 0x7Fu }, { 0x128u, 0x00u },
++	{ 0x12Cu, 0x00u }, { 0x130u, 0x01u }, { 0x134u, 0x00u },
++	{ 0x138u, 0x00u }, { 0x13Cu, 0x10u }, { 0x140u, 0x01u },
++	{ 0x144u, 0x32u }, { 0x148u, 0xFEu }, { 0x14Cu, 0x01u },
++	{ 0x154u, 0x00u }, { 0x15Cu, 0x23u }, { 0x160u, 0x02u },
++	{ 0x164u, 0x50u }, { 0x168u, 0x70u }, { 0x16Cu, 0x17u },
++	{ 0x170u, 0x41u }, { 0x174u, 0x41u }, { 0x178u, 0x3Eu },
++	{ 0x17Cu, 0x00u }, { 0x180u, 0x00u }, { 0x184u, 0x7Fu },
++	{ 0x1CCu, 0x10u },
++};
++
+ static void
+ cam_csiphy0_lane_2ph(vm_offset_t p, uint32_t off, uint32_t settle, int is_clk)
+ {
+@@ -3323,6 +3342,12 @@ cam_csiphy0_start_2lane(vm_offset_t p, uint32_t settle)
+ 	cam_wr(p, 0x814u, 0x0u);                  /* lanes off during cfg */
+ 	cam_wr(p, 0x818u, 0x1u);                  /* ctrl6: PWRDN_B */
+ 	cam_wr(p, 0x81Cu, 0x6u);                  /* ctrl7 */
++	/* 1057: write full v3.5 common analog/bias/timing block (0x104..0x1cc). */
++	for (unsigned k = 0;
++	    k < (unsigned)(sizeof(cam_csiphy_v35_cmn) / sizeof(cam_csiphy_v35_cmn[0]));
++	    k++) {
++		cam_wr(p, cam_csiphy_v35_cmn[k].reg, cam_csiphy_v35_cmn[k].val);
++	}
+ 	cam_wr(p, 0x82Cu, 0xFFu);
+ 	cam_wr(p, 0x830u, 0xFFu);
+ 	cam_wr(p, 0x834u, 0xFBu);
+@@ -3334,12 +3359,15 @@ cam_csiphy0_start_2lane(vm_offset_t p, uint32_t settle)
+ 	cam_wr(p, 0x84Cu, 0xFFu);
+ 	cam_wr(p, 0x850u, 0xFFu);
+ 	cam_wr(p, 0x854u, 0xFFu);
+-	/* Configure data lane 0, data lane 1, and clock lane (0x700). */
++	/* Configure all 4 data lanes + clock lane (0x700) so any physical
++	 * pair on CSIPHY0 is enabled. */
+ 	cam_csiphy0_lane_2ph(p, 0x000u, settle, 0);
+ 	cam_csiphy0_lane_2ph(p, 0x200u, settle, 0);
++	cam_csiphy0_lane_2ph(p, 0x400u, settle, 0);
++	cam_csiphy0_lane_2ph(p, 0x600u, settle, 0);
+ 	cam_csiphy0_lane_2ph(p, 0x700u, settle, 1);
+-	/* Enable clk(7) | data0(0) | data1(2) = 0x85. */
+-	cam_wr(p, 0x814u, 0x85u);
++	/* Enable clk(7) | d0(0) | d1(2) | d2(4) | d3(6) = 0xD5. */
++	cam_wr(p, 0x814u, 0xD5u);
+ 	for (unsigned k = 0; k < 11u; k++) {
+ 		cam_wr(p, 0x858u + 4u * k, 0xFFu);
+ 	}
+@@ -3424,7 +3452,8 @@ cam_f3b(void)
+ 	ppnum_t pn;
+ 	uint8_t id0 = 0, id1 = 0, w0 = 0, w1 = 0, h0 = 0, h1 = 0, ms = 0;
+ 	uint8_t fc0 = 0, fc1 = 0;
+-	static const uint32_t settles[4] = { 0x14u, 0x18u, 0x0Eu, 0x20u };
++	static const uint32_t settles[4] = { 0x14u, 0x14u, 0x14u, 0x18u };
++	static const uint32_t csid_cc0[4] = { 0x32101u, 0x10321u, 0x21031u, 0x32101u };
+ 	unsigned pass;
+ 	uint32_t v, s0 = 0, s1 = 0, pp0 = 0, pp1 = 0;
+ 	uint32_t ns = 0, nz = 0, no = 0;
+@@ -3656,7 +3685,7 @@ cam_f3b(void)
+ 		if (pass > 0u) {
+ 			cam_csiphy0_start_2lane(csiphy, settles[pass]);
+ 			cam_wr(csid, 0x64u, cam_rd(csid, 0x6Cu));
+-			cam_wr(csid, 0x04u, 0x32101u);
++			cam_wr(csid, 0x04u, csid_cc0[pass]);
+ 			cam_wr(csid, 0x08u, 0xFu);
+ 			cam_wr(csid, 0x14u, 0x2Bu);
+ 			cam_wr(csid, 0x24u, 0x23u);
+@@ -3671,9 +3700,9 @@ cam_f3b(void)
+ 		}
+ 		waited = i;
+ 		(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0005u, &fc1);
+-		printf("SWEET CAM: F3b[p%u set=%02x] fc %u->%u csid sh %08x tot %08x ecc %08x "
++		printf("SWEET CAM: F3b[p%u cc0=%05x set=%02x] fc %u->%u csid sh %08x tot %08x ecc %08x "
+ 		    "st %08x irq0 %08x irq1 %08x\n",
+-		    pass, settles[pass], fc0, fc1,
++		    pass, csid_cc0[pass], settles[pass], fc0, fc1,
+ 		    cam_rd(csid, 0x78u), cam_rd(csid, 0x98u), cam_rd(csid, 0x9Cu),
+ 		    cam_rd(csid, 0x6Cu), s0, s1);
+ 		printf("SWEET CAM: F3b[p%u] phy st0-7 %02x %02x %02x %02x %02x %02x "
