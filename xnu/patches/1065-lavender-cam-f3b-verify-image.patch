@@ -1,0 +1,96 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index b912968..761ca8b 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -3431,6 +3431,61 @@ cam_s5k_write_table(const struct cam_s5k_reg *t, unsigned n)
+ 	}
+ }
+ 
++static void
++cam_f3b_dump_stats(const char *tag, vm_offset_t va)
++{
++	const unsigned fsz = 640u * 480u * 10u / 8u; /* 384000 bytes RAW10 */
++	uint8_t seen[256];
++	unsigned i, mn = 255u, mx = 0u, nff = 0u, nz = 0u, nsent = 0u, uniq = 0u;
++	uint64_t sum = 0u;
++	static const unsigned offs[] = {
++		0u, 100u, 200u, 300u, 400u, 500u, 600u, 700u, 192000u, 383984u
++	};
++
++	for (i = 0u; i < 256u; i++) {
++		seen[i] = 0u;
++	}
++	for (i = 0u; i < fsz; i++) {
++		uint8_t b = *(volatile uint8_t *)(va + i);
++		if (b < mn) {
++			mn = b;
++		}
++		if (b > mx) {
++			mx = b;
++		}
++		if (b == 0xFFu) {
++			nff++;
++		}
++		if (b == 0u) {
++			nz++;
++		}
++		seen[b] = 1u;
++		sum += b;
++	}
++	for (i = 0u; i < fsz; i += 4u) {
++		if (*(volatile uint32_t *)(va + i) == 0xA5A5A5A5u) {
++			nsent++;
++		}
++	}
++	for (i = 0u; i < 256u; i++) {
++		uniq += seen[i];
++	}
++	printf("SWEET CAM: F3b[%s] min %u max %u avg %u uniq %u ff %u zero %u sentw %u\n",
++	    tag, mn, mx, (unsigned)(sum / fsz), uniq, nff, nz, nsent);
++	printf("SWEET CAM: F3b[%s] row %08x %08x %08x %08x %08x %08x %08x %08x mid %08x end %08x\n",
++	    tag,
++	    *(volatile uint32_t *)(va + offs[0]),
++	    *(volatile uint32_t *)(va + offs[1]),
++	    *(volatile uint32_t *)(va + offs[2]),
++	    *(volatile uint32_t *)(va + offs[3]),
++	    *(volatile uint32_t *)(va + offs[4]),
++	    *(volatile uint32_t *)(va + offs[5]),
++	    *(volatile uint32_t *)(va + offs[6]),
++	    *(volatile uint32_t *)(va + offs[7]),
++	    *(volatile uint32_t *)(va + offs[8]),
++	    *(volatile uint32_t *)(va + offs[9]));
++}
++
+ static void
+ cam_f3b(void)
+ {
+@@ -3794,6 +3849,19 @@ cam_f3b(void)
+ 	    *(volatile uint32_t *)(va + CAM_F3B_SLOT + 4),
+ 	    *(volatile uint32_t *)(va + CAM_F3B_SLOT + 8),
+ 	    *(volatile uint32_t *)(va + CAM_F3B_SLOT + 12));
++	cam_f3b_dump_stats("tp2-p0", va);
++	cam_f3b_dump_stats("tp2-p1", va + CAM_F3B_SLOT);
++
++	/* 1065: switch off test pattern (real sensor image) and capture. */
++	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0601u, 0x00u);
++	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0005u, &fc0);
++	cam_wait(200);
++	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0005u, &fc1);
++	flush_dcache64((addr64_t)va, (unsigned)CAM_F3B_BUF, 0);
++	printf("SWEET CAM: F3b: real fc %u->%u csid tot %08x ecc %08x crc %08x\n",
++	    fc0, fc1, cam_rd(csid, 0x98u), cam_rd(csid, 0x9Cu), cam_rd(csid, 0xA0u));
++	cam_f3b_dump_stats("real-p0", va);
++	cam_f3b_dump_stats("real-p1", va + CAM_F3B_SLOT);
+ 
+ 	/* Clean teardown. */
+ 	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0100u, 0x00u);
+@@ -3803,6 +3871,9 @@ cam_f3b(void)
+ 	cam_wr(vfe, 0xCECu, v & ~0x2u);
+ 	cam_wr(csiphy, 0x814u, 0x0u);
+ 	cam_wr(csiphy, 0x818u, 0x0u);
++	cam_branch_off(0x3748u);
++	cam_branch_off(0x3744u);
++	cam_branch_off(0x3024u);
+ 	cam_branch_off(CAM_MMCC_CSIPHY0_CBCR);
+ 	cam_branch_off(0xe008u);
+ 	cam_branch_off(0xe004u);
