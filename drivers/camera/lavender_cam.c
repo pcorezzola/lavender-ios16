@@ -33,6 +33,10 @@
  *                   reset defaults (PLL/VTS/HTS/size/format/TP), test
  *                   I2C writes (test pattern + stream on 0x0100=1),
  *                   power CSIPHY0 clocks and read CSIPHY0 status;
+ *   lvcam=9         F3b (1051): full raw pipeline from real S5K5E8
+ *                   (colour-bar TP, 640x480 RAW10, 2-lane) -> CSIPHY0
+ *                   -> CSID0 (sensor mode) -> ISPIF RDI0 -> VFE0 RDI0
+ *                   -> WM0 -> SMMU CB1 -> DRAM (2x512 KB slots);
  *                   cache clean/invalidate around the VFE DMA
  *                   buffer; WM0 frame-drop pattern 1 (NO_SKIP), PIX
  *                   module config (demux/scale/crop/clamp)
@@ -3284,6 +3288,375 @@ cam_f3a(void)
 	printf("SWEET CAM: F3a done\n");
 }
 
+
+/* 1051: F3b — real S5K5E8 -> CSIPHY0 -> CSID0 -> ISPIF RDI0 -> VFE0 RDI0
+ * -> WM0 -> SMMU CB1 -> DRAM. Reuses the verified F2c RDI0/WM0 setup with
+ * CSID0 in sensor mode (TG off) and CSIPHY0 v3.5 2-lane D-PHY init from
+ * msm_csiphy_3_5_hwreg.h (lane0 +0x000, lane1 +0x200, clk +0x700). */
+#define CAM_F3B_BUF             0x100000u
+#define CAM_F3B_SLOT            0x080000u
+
+static void
+cam_csiphy0_lane_2ph(vm_offset_t p, uint32_t off, uint32_t settle, int is_clk)
+{
+	cam_wr(p, off + 0x08u, settle & 0xFFu);   /* cfg2: settle_cnt */
+	cam_wr(p, off + 0x2Cu, 0x01u);            /* cfg6 */
+	cam_wr(p, off + 0x30u, 0x02u);            /* cfg7 */
+	cam_wr(p, off + 0x34u, 0x03u);            /* cfg8 */
+	cam_wr(p, off + 0x38u, 0x01u);            /* cfg9 */
+	cam_wr(p, off + 0x3Cu, 0xB8u);            /* ctrl15: SOT symbol */
+	cam_wr(p, off + 0x00u, is_clk ? 0xC0u : 0xD7u);
+	cam_wr(p, off + 0x04u, 0x08u);            /* cfg1 */
+	cam_wr(p, off + 0x0Cu, 0xA5u);            /* cfg4: T_HS_CLK_MISS_660 */
+	cam_wr(p, off + 0x10u, 0x52u);            /* cfg5: HS_REC_EQ */
+	cam_wr(p, off + 0x1Cu, 0x0Au);            /* test_imp */
+	if (is_clk) {
+		cam_wr(p, off + 0x28u, 0x04u);    /* misc1: IS_CLKLANE */
+	}
+}
+
+static void
+cam_csiphy0_start_2lane(vm_offset_t p, uint32_t settle)
+{
+	/* Clear and unmask CSIPHY interrupts (v3.5). */
+	cam_wr(p, 0x800u, 0x0u);
+	cam_wr(p, 0x818u, 0x1u);                  /* ctrl6: PWRDN_B */
+	cam_wr(p, 0x81Cu, 0x6u);                  /* ctrl7 */
+	cam_wr(p, 0x82Cu, 0xFFu);
+	cam_wr(p, 0x830u, 0xFFu);
+	cam_wr(p, 0x834u, 0xFBu);
+	cam_wr(p, 0x838u, 0xFFu);
+	cam_wr(p, 0x83Cu, 0x7Fu);
+	cam_wr(p, 0x840u, 0xFFu);
+	cam_wr(p, 0x844u, 0xFFu);
+	cam_wr(p, 0x848u, 0xEFu);
+	cam_wr(p, 0x84Cu, 0xFFu);
+	cam_wr(p, 0x850u, 0xFFu);
+	cam_wr(p, 0x854u, 0xFFu);
+	/* Configure data lane 0, data lane 1, and clock lane (0x700). */
+	cam_csiphy0_lane_2ph(p, 0x000u, settle, 0);
+	cam_csiphy0_lane_2ph(p, 0x200u, settle, 0);
+	cam_csiphy0_lane_2ph(p, 0x700u, settle, 1);
+	/* Enable clk(7) | data0(0) | data1(2) = 0x85. */
+	cam_wr(p, 0x814u, 0x85u);
+	cam_wr(p, 0x828u, 0x01u);                 /* glbl_irq_cmd clear */
+}
+
+static void
+cam_f3b(void)
+{
+	vm_offset_t va = 0, csid, ispif;
+	uint64_t pa = 0;
+	ppnum_t pn;
+	uint8_t id0 = 0, id1 = 0, w0 = 0, w1 = 0, h0 = 0, h1 = 0, ms = 0;
+	uint32_t v, s0 = 0, s1 = 0, pp0 = 0, pp1 = 0;
+	uint32_t ns = 0, nz = 0, no = 0;
+	unsigned i, waited;
+
+	printf("SWEET CAM: F3b: S5K5E8 -> CSIPHY0 -> CSID0 -> ISPIF -> VFE0 RDI0 -> WM0\n");
+	if (cam_f1_rails_up() != 0) {
+		printf("SWEET CAM: F3b: rails_up failed\n");
+		return;
+	}
+	if (cam_i2c_take() != 0) {
+		printf("SWEET CAM: F3b: i2c_take failed\n");
+		cam_i2c_give();
+		cam_f1_rails_down();
+		return;
+	}
+	if (cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0000u, &id0) != 0 ||
+	    cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0001u, &id1) != 0) {
+		printf("SWEET CAM: F3b: S5K5E8 0x18 did not answer\n");
+		cam_i2c_give();
+		cam_f1_rails_down();
+		return;
+	}
+	printf("SWEET CAM: F3b: S5K5E8 id %02x%02x\n", id0, id1);
+
+	/* Put sensor in standby, configure 640x480 crop + colour-bar TP. */
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0100u, 0x00u);
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0344u, 0x00u); /* x_start = 0 */
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0345u, 0x00u);
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0346u, 0x00u); /* y_start = 0 */
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0347u, 0x00u);
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0348u, 0x02u); /* x_end = 639 */
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0349u, 0x7Fu);
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x034Au, 0x01u); /* y_end = 479 */
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x034Bu, 0xDFu);
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x034Cu, 0x02u); /* out_w = 640 */
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x034Du, 0x80u);
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x034Eu, 0x01u); /* out_h = 480 */
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x034Fu, 0xE0u);
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0600u, 0x00u); /* colour bars */
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0601u, 0x02u);
+	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x034Cu, &w0);
+	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x034Du, &w1);
+	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x034Eu, &h0);
+	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x034Fu, &h1);
+	printf("SWEET CAM: F3b: sensor out %ux%u (RAW10 tp=0002)\n",
+	    ((unsigned)w0 << 8) | w1, ((unsigned)h0 << 8) | h1);
+
+	/* Bring up CAMSS/VFE0/CSID0/CSI0/CSIPHY0 clocks. */
+	if (cam_domain_power_up() != 0) {
+		printf("SWEET CAM: F3b: camss_top did not come up\n");
+		cam_i2c_give();
+		cam_f1_rails_down();
+		return;
+	}
+	cam_ahb_power_up();
+	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
+	if ((v & CAM_GDSC_SW_COLLAPSE) != 0 || (v & CAM_GDSC_PWR_ON) == 0) {
+		cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR,
+		    v & ~CAM_GDSC_SW_COLLAPSE);
+		(void)cam_poll(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR,
+		    CAM_GDSC_PWR_ON, CAM_GDSC_PWR_ON, 20);
+	}
+	cam_vfe_clk_576();
+	cam_rcg_on(CAM_MMCC_VFE0_CLK_SRC, CAM_CFG_VFE0_576MHZ);
+	cam_rcg_on(CAM_MMCC_CSI0_CLK_SRC, CAM_CFG_CSI0_200MHZ);
+	cam_rcg_on(CAM_MMCC_CSIPHY_SRC, CAM_CFG_CSI0_200MHZ);
+	cam_rcg_on(CAM_MMCC_CSIPHY0_TIMER, CAM_CFG_CSI0_200MHZ);
+	(void)cam_branch_on(CAM_MMCC_CSIPHY0_CBCR);
+	(void)cam_branch_on(0x3668u);
+	(void)cam_branch_on(0x36a8u);
+	(void)cam_branch_on(0x3720u);
+	(void)cam_branch_on(0x3704u);
+	(void)cam_branch_on(0x30bcu);
+	(void)cam_branch_on(0x30b4u);
+	(void)cam_branch_on(0x30e4u);
+	(void)cam_branch_on(0x30d4u);
+	(void)cam_branch_on(0x3730u);
+	(void)cam_branch_on(0x36b8u);
+	(void)cam_branch_on(0x36bcu);
+	(void)cam_branch_on(0x3c3cu);
+	(void)cam_branch_on(0x5024u);
+	(void)cam_branch_on(0xe004u);
+	(void)cam_branch_on(0xe008u);
+
+	if (camss == 0) {
+		camss = ml_io_map(CAM_CAMSS_PA, CAM_CAMSS_SIZE);
+	}
+	if (vfe == 0) {
+		vfe = ml_io_map(CAM_VFE0_PA, CAM_VFE0_SIZE);
+	}
+	if (vbif == 0) {
+		vbif = ml_io_map(CAM_VFE_VBIF_PA, CAM_VFE_VBIF_SIZE);
+	}
+	if (smmu_mmss == 0) {
+		smmu_mmss = ml_io_map(CAM_SMMU_PA, CAM_SMMU_SIZE);
+	}
+	if (csiphy == 0) {
+		csiphy = ml_io_map(CAM_CSIPHY_PA, CAM_CSIPHY_SIZE);
+	}
+	if (camss == 0 || vfe == 0 || vbif == 0 || smmu_mmss == 0 ||
+	    csiphy == 0) {
+		printf("SWEET CAM: F3b: map failed\n");
+		cam_i2c_give();
+		cam_f1_rails_down();
+		return;
+	}
+	if (cam_smmu_cb == 0) {
+		cam_smmu_vfe_translate();
+	}
+	if (kmem_alloc_contig(kernel_map, &va, CAM_F3B_BUF, PAGE_MASK, 0, 0,
+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
+	    KERN_SUCCESS) {
+		printf("SWEET CAM: F3b: contiguous buffer failed\n");
+		cam_i2c_give();
+		cam_f1_rails_down();
+		return;
+	}
+	pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
+	if (pn == 0) {
+		printf("SWEET CAM: F3b: no phys for buffer\n");
+		cam_i2c_give();
+		cam_f1_rails_down();
+		return;
+	}
+	pa = ptoa_64(pn);
+	for (i = 0; i < CAM_F3B_BUF; i += 4u) {
+		*(volatile uint32_t *)(va + i) = 0xA5A5A5A5u;
+	}
+	flush_dcache64((addr64_t)va, (unsigned)CAM_F3B_BUF, 0);
+	printf("SWEET CAM: F3b: buffer pa %#llx size %u (2x%u)\n",
+	    (unsigned long long)pa, CAM_F3B_BUF, CAM_F3B_SLOT);
+
+	csid = camss + CAM_CSID0_OFF;
+	ispif = camss + CAM_ISPIF_OFF;
+
+	/* 1. CSIPHY0 mux -> CSID0 (camss+0x30 bits 3:0 = 0), start 2-lane PHY. */
+	v = cam_rd(camss, 0x30u);
+	cam_wr(camss, 0x30u, v & ~0xFu);
+	cam_csiphy0_start_2lane(csiphy, 0x14u);
+
+	/* 2. CSID0 reset + sensor mode (NO TG). */
+	cam_wr(csid, 0x10u, 0x7FFFu);
+	for (i = 0; i < 200u; i++) {
+		if (cam_rd(csid, 0x6Cu) & 0x800u) {
+			break;
+		}
+		cam_wait(1);
+	}
+	cam_wr(csid, 0x64u, cam_rd(csid, 0x6Cu));
+	cam_wr(csid, 0x04u, 0x32103u);   /* 2-lane? check csiphy_sel=0 */
+	cam_wr(csid, 0x08u, 0x9u);
+	cam_wr(csid, 0x14u, 0x2Bu);      /* CID0 = DT 0x2B RAW10 */
+	cam_wr(csid, 0x24u, 0x23u);      /* decode 10-bit */
+
+	/* 3. ISPIF reset + route CSID0 -> RDI0 CID0. */
+	cam_wr(ispif, CAM_ISPIF_RST_CMD, CAM_ISPIF_RST_MASK);
+	for (i = 0; i < 200u; i++) {
+		if (cam_rd(ispif, CAM_ISPIF_VFE0_STAT0) & (1u << 27)) {
+			break;
+		}
+		cam_wait(1);
+	}
+	cam_wr(ispif, CAM_ISPIF_VFE0_CTRL0, 1u << 6);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK0, 0u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK1, 0u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK2, 0u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CLR0, 0xFFFFFFFFu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CLR0 + 4u, 0xFFFFFFFFu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CLR0 + 8u, 0xFFFFFFFFu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_INSEL, 0u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xAAAAAAAAu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CMD1, 0xAAAAAAAAu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_RDICID0, 1u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK0, 0x0A493249u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK1, 0x02493249u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK2, 0x00001249u);
+	cam_wr(ispif, CAM_ISPIF_IRQ_GCLR, 0x1u);
+	v = cam_rd(camss, 0x28u);
+	cam_wr(camss, 0x28u, v & ~0xFu);
+
+	/* 4. VFE0 RDI0 -> WM0 (verified F2c setup). */
+	cam_wr(vfe, 0x18u, 0x3F7u);
+	cam_wait(10);
+	cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
+	cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
+	cam_wr(vfe, 0x58u, 1u);
+	cam_wr(vfe, 0x84u, 0x101u);
+	cam_wr(vfe, 0x400u, 0x0u);
+	cam_wr(vbif, 0x124u, 0x3u);
+	cam_wr(vbif, 0xacu, 0x40u);
+	cam_wr(vbif, 0xd0u, 0x1010u);
+	for (i = 0; i < 8u; i++) {
+		cam_wr(vfe, 0x404u + 4u * i, cam_vfe_qos[i]);
+	}
+	for (i = 0; i < 17u; i++) {
+		cam_wr(vfe, 0x424u + 4u * i, cam_vfe_ds[i]);
+	}
+	cam_wr(vfe, 0x3Cu, 0x1u);
+	cam_wr(vfe, 0xA0u + 0x04u, (uint32_t)pa);
+	cam_wr(vfe, 0xA0u + 0x08u, (uint32_t)(pa + CAM_F3B_SLOT));
+	cam_wr(vfe, 0xA0u + 0x0Cu, (uint32_t)(pa + CAM_F3B_SLOT));
+	cam_wr(vfe, 0xA0u + 0x10u, (uint32_t)(pa + 2u * CAM_F3B_SLOT));
+	cam_wr(vfe, 0xA0u + 0x14u, 0x2u);
+	cam_wr(vfe, 0xA0u + 0x1Cu, 0x0u);
+	cam_wr(vfe, 0xA0u + 0x20u, 0x2u);
+	cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
+	cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
+	cam_wr(vfe, 0xA0u + 0x18u, 0xBFu);
+	for (i = 1u; i < 7u; i++) {
+		cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u);
+	}
+	cam_wr(vfe, 0x90u, 0xC00u);
+	cam_wr(vfe, 0x46Cu, 0x7u);
+	cam_wr(vfe, 0x5Cu, 0x80000120u);
+	cam_wr(vfe, 0x60u, 0x20000380u);
+	cam_wr(vfe, 0x58u, 1u);
+	v = cam_rd(vfe, 0xCECu);
+	cam_wr(vfe, 0xCECu, v | 0x2u);
+	cam_wr(vfe, 0x80u, 0x1u);
+	cam_wr(vfe, 0x4ACu, 0x2u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFDFFu);
+
+	/* 5. Start S5K5E8 streaming! */
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0100u, 0x01u);
+	(void)cam_i2c_rd8(CAM_S5K5E8_ADDR, 0x0100u, &ms);
+
+	s0 = 0;
+	s1 = 0;
+	for (i = 0; i < 600u; i++) {
+		s0 = cam_rd(vfe, 0x6Cu);
+		s1 = cam_rd(vfe, 0x70u);
+		if (s0 & 0x100u) {
+			break;
+		}
+		cam_wait(1);
+	}
+	waited = i;
+	pp0 = cam_rd(vfe, 0x338u);
+	cam_wait(50);
+	pp1 = cam_rd(vfe, 0x338u);
+	flush_dcache64((addr64_t)va, (unsigned)CAM_F3B_BUF, 0);
+
+	for (i = 0; i < CAM_F3B_BUF; i += 4u) {
+		v = *(volatile uint32_t *)(va + i);
+		if (v == 0xA5A5A5A5u) {
+			ns++;
+		} else if (v == 0u) {
+			nz++;
+		} else {
+			no++;
+		}
+	}
+
+	printf("SWEET CAM: F3b: stream=%02x wait=%u irq0 %08x irq1 %08x\n",
+	    ms, waited, s0, s1);
+	printf("SWEET CAM: F3b: phy0 c5 %08x c6 %08x st %08x %08x %08x %08x\n",
+	    cam_rd(csiphy, 0x814u), cam_rd(csiphy, 0x818u),
+	    cam_rd(csiphy, 0x8b0u), cam_rd(csiphy, 0x8b4u),
+	    cam_rd(csiphy, 0x8b8u), cam_rd(csiphy, 0x8bcu));
+	printf("SWEET CAM: F3b: csid st %08x lhdr %08x tot %08x ecc %08x crc %08x\n",
+	    cam_rd(csid, 0x6Cu), cam_rd(csid, 0x7Cu), cam_rd(csid, 0x98u),
+	    cam_rd(csid, 0x9Cu), cam_rd(csid, 0xA0u));
+	printf("SWEET CAM: F3b: ispif st0 %08x rdstat %08x\n",
+	    cam_rd(ispif, CAM_ISPIF_VFE0_STAT0),
+	    cam_rd(ispif, CAM_ISPIF_VFE0_RDISTAT0));
+	printf("SWEET CAM: F3b: bus %08x viol %08x pp %08x->%08x; sent %u zero %u other %u\n",
+	    cam_rd(vfe, 0xC94u), cam_rd(vfe, 0x7Cu), pp0, pp1, ns, nz, no);
+	printf("SWEET CAM: F3b: ping %08x %08x %08x %08x pong %08x %08x %08x %08x\n",
+	    *(volatile uint32_t *)(va), *(volatile uint32_t *)(va + 4),
+	    *(volatile uint32_t *)(va + 8), *(volatile uint32_t *)(va + 12),
+	    *(volatile uint32_t *)(va + CAM_F3B_SLOT),
+	    *(volatile uint32_t *)(va + CAM_F3B_SLOT + 4),
+	    *(volatile uint32_t *)(va + CAM_F3B_SLOT + 8),
+	    *(volatile uint32_t *)(va + CAM_F3B_SLOT + 12));
+
+	/* Clean teardown. */
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0100u, 0x00u);
+	(void)cam_i2c_wr8(CAM_S5K5E8_ADDR, 0x0601u, 0x00u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFCFFu);
+	v = cam_rd(vfe, 0xCECu);
+	cam_wr(vfe, 0xCECu, v & ~0x2u);
+	cam_wr(csiphy, 0x814u, 0x0u);
+	cam_wr(csiphy, 0x818u, 0x0u);
+	cam_branch_off(CAM_MMCC_CSIPHY0_CBCR);
+	cam_branch_off(0xe008u);
+	cam_branch_off(0xe004u);
+	cam_branch_off(0x5024u);
+	cam_branch_off(0x3c3cu);
+	cam_branch_off(0x36bcu);
+	cam_branch_off(0x36b8u);
+	cam_branch_off(0x3730u);
+	cam_branch_off(0x30d4u);
+	cam_branch_off(0x30e4u);
+	cam_branch_off(0x30b4u);
+	cam_branch_off(0x30bcu);
+	cam_branch_off(0x3704u);
+	cam_branch_off(0x3720u);
+	cam_branch_off(0x36a8u);
+	cam_branch_off(0x3668u);
+	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
+	cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR, v | CAM_GDSC_SW_COLLAPSE);
+	cam_ahb_power_down();
+	cam_domain_power_down();
+	cam_i2c_give();
+	cam_f1_rails_down();
+	printf("SWEET CAM: F3b done\n");
+}
+
 static void
 lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -3358,6 +3731,8 @@ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
 
 	if (cam_step == 8) {
 		cam_f3a();
+	} else if (cam_step == 9) {
+		cam_f3b();
 	} else {
 		if (cam_step >= 5) {
 			cam_f2a();
