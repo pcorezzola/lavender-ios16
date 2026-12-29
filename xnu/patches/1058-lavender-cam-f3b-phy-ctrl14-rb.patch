@@ -1,0 +1,67 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 045092c..7483891 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -3328,6 +3328,7 @@ cam_csiphy0_lane_2ph(vm_offset_t p, uint32_t off, uint32_t settle, int is_clk)
+ 	cam_wr(p, off + 0x04u, 0x08u);            /* cfg1 */
+ 	cam_wr(p, off + 0x0Cu, 0xA5u);            /* cfg4: T_HS_CLK_MISS_660 */
+ 	cam_wr(p, off + 0x10u, 0x52u);            /* cfg5: HS_REC_EQ */
++	cam_wr(p, off + 0x14u, 0x00u);            /* ctrl14 */
+ 	cam_wr(p, off + 0x1Cu, 0x0Au);            /* test_imp */
+ 	cam_wr(p, off + 0x28u, is_clk ? 0x04u : 0x00u);
+ }
+@@ -3366,8 +3367,8 @@ cam_csiphy0_start_2lane(vm_offset_t p, uint32_t settle)
+ 	cam_csiphy0_lane_2ph(p, 0x400u, settle, 0);
+ 	cam_csiphy0_lane_2ph(p, 0x600u, settle, 0);
+ 	cam_csiphy0_lane_2ph(p, 0x700u, settle, 1);
+-	/* Enable clk(7) | d0(0) | d1(2) | d2(4) | d3(6) = 0xD5. */
+-	cam_wr(p, 0x814u, 0xD5u);
++	/* Enable clk(7) | d0(0) | d1(2) = 0x85 (2-lane S5K5E8). */
++	cam_wr(p, 0x814u, 0x85u);
+ 	for (unsigned k = 0; k < 11u; k++) {
+ 		cam_wr(p, 0x858u + 4u * k, 0xFFu);
+ 	}
+@@ -3452,8 +3453,8 @@ cam_f3b(void)
+ 	ppnum_t pn;
+ 	uint8_t id0 = 0, id1 = 0, w0 = 0, w1 = 0, h0 = 0, h1 = 0, ms = 0;
+ 	uint8_t fc0 = 0, fc1 = 0;
+-	static const uint32_t settles[4] = { 0x14u, 0x14u, 0x14u, 0x18u };
+-	static const uint32_t csid_cc0[4] = { 0x32101u, 0x10321u, 0x21031u, 0x32101u };
++	static const uint32_t settles[4] = { 0x14u, 0x0Eu, 0x1Cu, 0x28u };
++	static const uint32_t csid_cc0[4] = { 0x32101u, 0x32101u, 0x32101u, 0x32101u };
+ 	unsigned pass;
+ 	uint32_t v, s0 = 0, s1 = 0, pp0 = 0, pp1 = 0;
+ 	uint32_t ns = 0, nz = 0, no = 0;
+@@ -3589,6 +3590,12 @@ cam_f3b(void)
+ 	printf("SWEET CAM: F3b: csiphy0_clk_mux @0x120 %08x -> 0\n", v);
+ 	cam_wr(camss, 0x120u, v & ~0xFu);
+ 	cam_csiphy0_start_2lane(csiphy, settles[0]);
++	printf("SWEET CAM: F3b: phy0 rb c5 %02x c6 %02x c7 %02x l0 %02x/%02x l1 %02x/%02x ck %02x/%02x\n",
++	    cam_rd(csiphy, 0x814u) & 0xFFu, cam_rd(csiphy, 0x818u) & 0xFFu,
++	    cam_rd(csiphy, 0x81Cu) & 0xFFu,
++	    cam_rd(csiphy, 0x000u) & 0xFFu, cam_rd(csiphy, 0x008u) & 0xFFu,
++	    cam_rd(csiphy, 0x200u) & 0xFFu, cam_rd(csiphy, 0x208u) & 0xFFu,
++	    cam_rd(csiphy, 0x700u) & 0xFFu, cam_rd(csiphy, 0x708u) & 0xFFu);
+ 
+ 	/* 2. CSID0 reset + sensor mode (2-lane = 0x32101, phy_sel=0, NO TG). */
+ 	cam_wr(csid, 0x10u, 0x7FFFu);
+@@ -3603,6 +3610,9 @@ cam_f3b(void)
+ 	cam_wr(csid, 0x08u, 0xFu);
+ 	cam_wr(csid, 0x14u, 0x2Bu);      /* CID0 = DT 0x2B RAW10 */
+ 	cam_wr(csid, 0x24u, 0x23u);      /* decode 10-bit */
++	printf("SWEET CAM: F3b: csid rb v %08x cc0 %08x cc1 %08x lut %08x cid0 %08x\n",
++	    cam_rd(csid, 0x00u), cam_rd(csid, 0x04u), cam_rd(csid, 0x08u),
++	    cam_rd(csid, 0x14u), cam_rd(csid, 0x24u));
+ 
+ 	/* 3. ISPIF reset + route CSID0 -> RDI0 CID0. */
+ 	cam_wr(ispif, CAM_ISPIF_RST_CMD, CAM_ISPIF_RST_MASK);
+@@ -3689,6 +3699,9 @@ cam_f3b(void)
+ 			cam_wr(csid, 0x08u, 0xFu);
+ 			cam_wr(csid, 0x14u, 0x2Bu);
+ 			cam_wr(csid, 0x24u, 0x23u);
++			if (pass == 3u) {
++				cam_wr(csiphy, 0x814u, 0xD5u);
++			}
+ 		}
+ 		for (i = 0; i < 200u; i++) {
+ 			s0 = cam_rd(vfe, 0x6Cu);
