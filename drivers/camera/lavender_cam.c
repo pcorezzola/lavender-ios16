@@ -4955,7 +4955,7 @@ lvcam_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	    g_lvcam_va == 0) {
 		return EAGAIN;
 	}
-	off = uio->uio_offset;
+	off = uio_offset(uio);
 	if (off < 0) {
 		return EINVAL;
 	}
