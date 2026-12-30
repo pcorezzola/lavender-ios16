@@ -5881,37 +5881,51 @@ cam_f6c_ov13855(void)
 		printf("SWEET CAM: F6c: camss 20=%08x 24=%08x 28=%08x 120=%08x 124=%08x 128=%08x\n",
 		    cam_rd(camss, 0x20u), cam_rd(camss, 0x24u), cam_rd(camss, 0x28u),
 		    cam_rd(camss, 0x120u), cam_rd(camss, 0x124u), cam_rd(camss, 0x128u));
-		/* MASK m128 = 0x33! Sweep bits 5:4 and 1:0 of camss+0x128! */
+		/* Sweep OV13855 res0 PLL rate (0303=00, 0302=5a, 4837=0e) + lane_assign + cc1 */
 		{
-			static const uint32_t sw_m128[] = {
-				0x20u, 0x22u, 0x02u, 0x10u, 0x12u, 0x30u, 0x32u, 0x21u,
+			static const uint32_t sw_cc0[] = {
+				0x00032103u, 0x00001233u, 0x00032101u, 0x00023013u,
+				0x00032103u, 0x00032103u, 0x00032103u, 0x00032103u,
 			};
+			static const uint32_t sw_cc1[] = {
+				0x0020000Fu, 0x0020000Fu, 0x0020000Fu, 0x0020000Fu,
+				0x00200009u, 0x0020000Fu, 0x0020000Fu, 0x0020000Fu,
+			};
+			static const uint8_t sw_res0[] = { 0u, 0u, 0u, 0u, 0u, 1u, 1u, 1u };
+			static const uint32_t sw_set[] = { 0x14u, 0x14u, 0x14u, 0x14u, 0x14u, 0x0Cu, 0x10u, 0x14u };
 			unsigned p;
-			cam_csiphy0_start_4lane(phy2, 0x14u);
-			(void)cam_i2c_wr8(0x36u, 0x0100u, 0x01u);
+			cam_wr(camss, 0x128u, 2u);
 			for (p = 0u; p < 8u; p++) {
 				uint32_t tot, ecc, crc, cst;
-				cam_wr(camss, 0x128u, sw_m128[p]);
+				(void)cam_i2c_wr8(0x36u, 0x0100u, 0x00u);
+				if (p == 5u) {
+					(void)cam_i2c_wr8(0x36u, 0x0303u, 0x00u);
+					(void)cam_i2c_wr8(0x36u, 0x0302u, 0x5Au);
+					(void)cam_i2c_wr8(0x36u, 0x4837u, 0x0Eu);
+				}
+				cam_wait(10);
+				cam_csiphy0_start_4lane(phy2, sw_set[p]);
 				cam_wr(csid2, 0x10u, 0x7FFFu);
 				cam_wait(5);
 				cam_wr(csid2, 0x64u, cam_rd(csid2, 0x6Cu));
-				cam_wr(csid2, 0x04u, 0x00032103u);
-				cam_wr(csid2, 0x08u, 0x0020000Fu);
+				cam_wr(csid2, 0x04u, sw_cc0[p]);
+				cam_wr(csid2, 0x08u, sw_cc1[p]);
 				cam_wr(csid2, 0x14u, 0x2Bu);
 				cam_wr(csid2, 0x24u, 0x23u);
 				cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
 				cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
 				cam_wr(vfe, 0x58u, 1u);
+				(void)cam_i2c_wr8(0x36u, 0x0100u, 0x01u);
 				cam_wait(120);
 				tot = cam_rd(csid2, 0x98u);
 				ecc = cam_rd(csid2, 0x9Cu);
 				crc = cam_rd(csid2, 0xA0u);
 				cst = cam_rd(csid2, 0x6Cu);
 				s0 = cam_rd(vfe, 0x6Cu);
-				s1 = cam_rd(vfe, 0x70u);
-				printf("SWEET CAM: F6c: m128=%02x tot=%08x ecc=%08x crc=%08x st=%08x irq0=%08x irq1=%08x\n",
-				    sw_m128[p], tot, ecc, crc, cst, s0, s1);
-				if (tot != 0u) {
+				printf("SWEET CAM: F6c: r%u pll=%u set=%02x cc0=%08x cc1=%08x tot=%08x ecc=%08x crc=%08x st=%08x irq0=%08x\n",
+				    p, sw_res0[p], sw_set[p], sw_cc0[p], sw_cc1[p],
+				    tot, ecc, crc, cst, s0);
+				if (tot != 0u || ecc != 0u || crc != 0u) {
 					cam_wait(200);
 					break;
 				}
