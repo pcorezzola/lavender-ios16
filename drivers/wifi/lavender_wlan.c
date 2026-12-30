@@ -3553,41 +3553,52 @@ wlan_rails_on(void)
 		    *(volatile uint32_t *)(gicd + 0xc30));
 	}
 	/*
-	 * 0789: localize the 0788 SError. Drop the no-op index reset writes
-	 * (both were already 0), print the distributor state (ISENABLER6 bit
-	 * 0x100 = SPI 168 enabled?), send VERSION(1, 4) and pause 1.5 s
-	 * before reading the pending bit; pause again before rpm_poll()
-	 * reads the RX FIFO. Every mark is followed by a 1.5 s wait so the
-	 * sweetlog flusher persists it before the next risky step.
+	 * 0790: 0789 showed VERSION(1,4) gets a reply (pend 0x100, tx 8 8)
+	 * and then died at/after rpm_poll. For a silent VERSION_ACK (cmd 1)
+	 * rpm_poll does rpm_rx_advance(8), a write to msgram+0x900 -- the
+	 * same write 0788 made (and 0788 also died by SError). So peek the
+	 * reply with reads only: rx pointers, then the first 8 bytes. No
+	 * write to 0x900, no pause before the read. If this survives, the
+	 * 0x900 write is the SError; if it panics, the RX data read is.
 	 */
-	{
-		uint32_t isen = *(volatile uint32_t *)(gicd + 0x118);
-
-		printf("SWEET RPM: 0789 isen6 %x\n", isen);
-	}
-	wlan_wait(1500);
-	printf("SWEET RPM: 0789 send version 1:4\n");
+	printf("SWEET RPM: 0790 start\n");
 	rpm_cmd(0, 1, 4);
-	wlan_wait(1500);
 	{
-		uint32_t pend = *(volatile uint32_t *)(gicd + 0x218);
+		uint32_t pend = 0;
+		unsigned w;
 
-		printf("SWEET RPM: 0789 post ver pend %x tx %x %x\n", pend,
-		    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4));
-		wlan_wait(1500);
+		for (w = 0; w < 100; w++) {
+			pend = *(volatile uint32_t *)(gicd + 0x218);
+			if ((pend & RPM_GIC_BIT) != 0) {
+				break;
+			}
+			wlan_wait(1);
+		}
+		printf("SWEET RPM: 0790 pend %x at %u\n", pend, w);
 		if ((pend & RPM_GIC_BIT) != 0) {
+			uint32_t rxr, rxw, avail;
+			uint8_t b[8];
+
 			*(volatile uint32_t *)(gicd + 0x298) = RPM_GIC_BIT;
 			wlan_mb();
-			printf("SWEET RPM: 0789 poll now\n");
-			wlan_wait(1500);
-			rpm_poll();
-			printf("SWEET RPM: 0789 post poll ver %u\n",
-			    rpm_ver);
-			wlan_wait(1500);
+			rxr = rpm_rd32(rpm_rx_off);
+			rxw = rpm_rd32(rpm_rx_off + 4);
+			avail = rxw >= rxr ? rxw - rxr :
+			    rpm_rx_len - rxr + rxw;
+			printf("SWEET RPM: 0790 rx %x %x avail %u\n",
+			    rxr, rxw, avail);
+			if (avail >= 8) {
+				rpm_rx_peek(b, 0, 8);
+				printf("SWEET RPM: 0790 hdr %02x %02x %02x %02x %02x %02x %02x %02x\n",
+				    b[0], b[1], b[2], b[3], b[4], b[5], b[6],
+				    b[7]);
+			}
 		}
 	}
-	printf("SWEET RPM: 0789 done\n");
 	wlan_wait(1500);
+	printf("SWEET RPM: 0790 alive 1\n");
+	wlan_wait(1500);
+	printf("SWEET RPM: 0790 alive 2\n");
 	printf("SWEET RPM: end\n");
 }
 
