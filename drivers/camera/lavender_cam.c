@@ -6164,8 +6164,11 @@ cam_f6d_s5kgm1(void)
 	    sizeof(cam_s5kgm1_res_1280x720[0])));
 	(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0000u);
 	(void)cam_i2c_wr16(0x10u, 0x0114u, 0x0300u); /* 4-lane */
-	/* Clean indoor exposure/gain for S5KGM1 preview */
-	(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0580u);
+	/* 4x line_length_pck (0x09d0 -> 0x2740) to eliminate WM0 UB overflow (bus=0),
+	 * and 2x frame_length_lines (0x0330 -> 0x0660) so 0x0202=0x0640 fits cleanly. */
+	(void)cam_i2c_wr16(0x10u, 0x0340u, 0x0660u);
+	(void)cam_i2c_wr16(0x10u, 0x0342u, 0x2740u);
+	(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0640u);
 	(void)cam_i2c_wr16(0x10u, 0x0204u, 0x0180u);
 	printf("SWEET CAM: F6d: S5KGM1 init+1280x720 written\n");
 
@@ -6314,7 +6317,7 @@ cam_f6d_s5kgm1(void)
 		if ((s0 & 0x100u) != 0u) { break; }
 		cam_wait(1);
 	}
-	cam_wait(250);
+	cam_wait(450);
 	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
 
 	for (i = 0; i < slot; i += 4u) {
