@@ -1,0 +1,121 @@
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index 881cd00..287ff88 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3471,82 +3471,6 @@ wlan_rails_on(void)
+ 	 * register.
+ 	 */
+ 	wlan_wait(3000);
+-	/*
+-	 * 0786: 0785 showed that writing the ownership table
+-	 * (cfg+0x700+4*apid) also kills the SoC: the AP cannot move the
+-	 * APID to EE0. But the arbiter v2/v3 channel offset is
+-	 * 0x1000*ee + 0x8000*apid (spmi-pmic-arb.c offset_v2) and the AP's
+-	 * DT maps the whole 16 MiB chnls block: try the l5 write through
+-	 * the EE4 page of APID 98 (chnls + 0x8000*98 + 0x1000*4). If the
+-	 * arbiter takes the EE from the window, the owner (4) matches and
+-	 * the write is a normal owner write. Marks pause 1.5 s so the
+-	 * sweetlog flusher persists each step before the next one.
+-	 */
+-	printf("SWEET RPM: 0786 start\n");
+-	wlan_wait(1500);
+-	{
+-		vm_offset_t core = ml_io_map(WLAN_SPMI_CORE_PA, 0x1000);
+-		vm_offset_t cfg = ml_io_map(WLAN_SPMI_CFG_PA, 0x1000);
+-		vm_offset_t chan = 0;
+-		uint16_t apid = WLAN_SPMI_NO_APID;
+-		uint8_t en0 = 0, en1 = 0;
+-		uint32_t own0 = 0;
+-		int werr = -1;
+-
+-		if (core != 0) {
+-			apid = wlan_spmi_apid(core, 1, 0x44);
+-			if (apid != WLAN_SPMI_NO_APID) {
+-				if (cfg != 0) {
+-					own0 = wlan_rd(cfg,
+-					    0x700u + 4u * apid);
+-				}
+-				printf("SWEET RPM: 0786 apid %u own %x\n",
+-				    apid, own0);
+-				wlan_wait(1500);
+-				(void)wlan_spmi_read(core, apid, 0x4446,
+-				    &en0);
+-				printf("SWEET RPM: 0786 pre en %x\n", en0);
+-				wlan_wait(1500);
+-				chan = ml_io_map(WLAN_SPMI_CHNLS_PA +
+-				    WLAN_SPMI_STRIDE * apid + 0x4000u,
+-				    0x1000);
+-				if (chan != 0) {
+-					uint32_t st, cmd;
+-					unsigned j;
+-
+-					wlan_wr(chan, 0x10,
+-					    (uint8_t)(en0 | 0x80));
+-					cmd = (0u << 27) | (0x46u << 4);
+-					wlan_wr(chan, 0x00, cmd);
+-					werr = 110;
+-					for (j = 0; j < 1000; j++) {
+-						st = wlan_rd(chan, 0x08);
+-						if (st & 1u) {
+-							werr = (st & 0x0eu) ?
+-							    (int)(st & 0x0eu) :
+-							    0;
+-							break;
+-						}
+-						wlan_wait(1);
+-					}
+-					printf("SWEET RPM: 0786 wr ret "
+-					    "%d\n", werr);
+-					wlan_wait(1500);
+-					(void)wlan_spmi_read(core, apid,
+-					    0x4446, &en1);
+-					printf("SWEET RPM: 0786 post en "
+-					    "%x\n", en1);
+-					wlan_wait(1500);
+-				} else {
+-					printf("SWEET RPM: 0786 chan map "
+-					    "failed\n");
+-					wlan_wait(1500);
+-				}
+-			}
+-		}
+-		printf("SWEET RPM: 0786 done en %x\n", en1);
+-		wlan_wait(1500);
+-	}
+ 	/*
+ 	 * 0773: heartbeats for the persistent console log. The sweetlog
+ 	 * flusher writes about once a second, so wait 30 s after the auth
+@@ -3707,6 +3631,33 @@ wlan_rails_on(void)
+ 			printf("SWEET RPM: spmi done\n");
+ 		}
+ 	}
++	/*
++	 * 0787: is any RPM reply fatal, or only the effect of a vote? Send
++	 * a request for a resource type the RPM cannot know ("xxxx", id 0):
++	 * the rpm-smd server still has to answer (error ack). If the board
++	 * survives, replies are harmless and the earlier deaths came from
++	 * the vote's hardware effect; if it dies, ANY RPM reply kills.
++	 * Marks pause 1.5 s so the sweetlog flusher persists them.
++	 */
++	printf("SWEET RPM: 0787 start\n");
++	wlan_wait(1500);
++	{
++		uint32_t k[1] = { RPM_KEY_UV };
++		uint32_t v[1] = { 0 };
++		boolean_t sent;
++
++		sent = rpm_request_ex(0x78787878u, 0, RPM_SET_ACTIVE,
++		    k, v, 1);
++		printf("SWEET RPM: 0787 req sent %d tx %x %x\n", sent,
++		    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4));
++		wlan_wait(1500);
++		printf("SWEET RPM: 0787 alive 1 tx %x %x\n",
++		    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4));
++		wlan_wait(1500);
++		printf("SWEET RPM: 0787 alive 2\n");
++		wlan_wait(1500);
++		printf("SWEET RPM: 0787 alive 3\n");
++	}
+ 	printf("SWEET RPM: end\n");
+ }
+ 
