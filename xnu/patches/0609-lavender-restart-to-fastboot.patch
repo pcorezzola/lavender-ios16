@@ -14,7 +14,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
  #include <IOKit/IOLib.h>
 +#include <IOKit/IOPlatformExpert.h>
 +#include <sys/sysctl.h>
-+#include <machine/machine_routines.h>
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  #include <libkern/c++/OSData.h>
  #include <libkern/c++/OSNumber.h>
  #include <arm64/proc_reg.h>
