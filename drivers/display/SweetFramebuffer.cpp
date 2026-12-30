@@ -135,6 +135,19 @@ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
 
 class IOMobileFramebufferUserClient;
 
+/*
+ * 0384: lavender display path, boot-arg sweetmdp, changed live with the sysctl kern.sweet_mdp (bsd/dev/lavender_gpu.c):
+ *   0  the MDP is not touched (as before: frames are copied into the scanned boot framebuffer)
+ *   1  look for the pipe the bootloader left scanning the framebuffer and print its registers; nothing is written
+ *   2  frames are copied into a cached back buffer and the pipe is pointed at it (no tearing)
+ *   3  a full-screen surface of the reserved pool is scanned itself, without a copy; the rest as 2
+ * Only the pipe that already scans the framebuffer is used, and only its source address and stride are written.
+ */
+static uint32_t sweet_mdp_mode __attribute__((unused));
+extern SweetSurface *sweet_surface_create_scanout(uint32_t width, uint32_t height, uint32_t pixelFormat);
+extern "C" uint32_t sweet_mdp_get(void);
+extern "C" int sweet_mdp_set(uint32_t mode);
+
 class AppleCLCD;
 static AppleCLCD *sweet_fb_shot_fb;     /* the framebuffer kern.sweet_fb_shot reads (patch 0348) */
 
@@ -154,6 +167,7 @@ public:
 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
 	IOMemoryMap  *fMap;
+	SweetSurface *fDefault;         /* 0384: what clients get as the default surface instead of the scanned memory, or NULL */
 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
 	IOLock       *fLock;            /* swaps and client list */
 	OSArray      *fClients;
@@ -192,6 +206,14 @@ public:
 	SweetSurface *fLastSurf;      /* keeps fLastVA alive */
 	SweetSurface *fPendHold[4], *fShowHold[4], *fRetireHold[4];   /* in-use holds */
 	void          fadeStep(const uint8_t *src, uint32_t srcStride, uint32_t step);
+	void          lavenderMdpInit(void);
+	bool          mdpReady(void) { return fVig0 != NULL && fFlip[0] != NULL; }
+	uint32_t      fFlushBits;       /* CTL_FLUSH bits of the pipe plus the CTL itself */
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	bool          flipOn(void) { return fFlip[0] != NULL && fVig0 != NULL && sweet_mdp_mode >= 2; }
+#else
+	bool          flipOn(void) { return fFlip[0] != NULL; }
+#endif
 
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
@@ -549,6 +571,9 @@ AppleCLCD::start(IOService *provider)
 		}
 	}
 #endif
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	lavenderMdpInit();
+#endif
 	uint32_t hz = 10;
 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
@@ -607,7 +632,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			sender->setTimeoutUS(SWEET_FB_VSYNC_US);
 			return;
 		}
-		if (fb->fFadeOrig != NULL) {
+		if (fb->fFadeOrig != NULL && fb->flipOn()) {
 			uint32_t step = fb->fFadeStep;
 			if (step <= SWEET_FB_FADE_STEPS) {
 				fb->fFadeStep = step + 1;
@@ -775,6 +800,133 @@ AppleCLCD::swap(const uint8_t *rec)
 	}
 }
 
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+/*
+ * 0384. SDM660 MDP5 (Xiaomi lavender-q-oss: sdm660-mdss.dtsi, mdss_mdp_hwio.h, mdss_mdp_ctl.c; it has no RGB pipes). Pipes and
+ * CTLs sit at the same offsets as on the topaz path above, with the same SRC0_ADDR, YSTRIDE0 and CTL_FLUSH. The pipe the
+ * bootloader uses is not documented, so it is found: the one whose SRC0_ADDR lies in the boot framebuffer, staged in some
+ * CTL's layer mixer. Without both the MDP stays untouched.
+ */
+#define SWEET_MDP5_PA   0x0c901000ull
+#define SWEET_MDP5_SIZE 0x00029000u
+
+void
+AppleCLCD::lavenderMdpInit(void)
+{
+	static const struct {
+		const char *name;
+		uint32_t off, flush, layer, stage;      /* block, CTL_FLUSH bit, CTL_LAYER or CTL_LAYER_EXTN2, shift of its stage there */
+	} pipes[] = {
+		{ "VIG0", 0x04000, 1u << 0, 0x00, 0 }, { "VIG1", 0x06000, 1u << 1, 0x00, 3 },
+		{ "DMA0", 0x24000, 1u << 11, 0x00, 18 }, { "DMA1", 0x26000, 1u << 12, 0x00, 21 },
+		{ "DMA2", 0x28000, 1u << 24, 0x70, 0 },
+	};
+	uint32_t mode = 0;
+
+	PE_parse_boot_argn("sweetmdp", &mode, sizeof(mode));
+	sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
+	/*
+	 * CoreAnimation takes turns drawing in the default surface and in one of its own. The default one was the scanned
+	 * memory: half of the frames appeared while being drawn, and its 4320-byte rows are no render target for the GPU.
+	 */
+	fDefault = sweet_surface_create_scanout(fWidth, fHeight, SWEET_FB_FORMAT_BGRA);
+	if (fDefault != NULL) {
+		IOLog("SWEET MDP: default surface %u at %#llx, %u bytes a row\n", fDefault->id, fDefault->scanoutPhys, fDefault->bytesPerRow);
+	}
+	if (mode == 0) {
+		return;
+	}
+	volatile uint32_t *mdp = (volatile uint32_t *)ml_io_map(SWEET_MDP5_PA, SWEET_MDP5_SIZE);
+	if (mdp == NULL) {
+		IOLog("SWEET MDP: map failed\n");
+		return;
+	}
+	IOLog("SWEET MDP: hw version %#x, framebuffer %#llx stride %u\n", mdp[0], fPhys, fRowBytes);
+	const uint64_t fbEnd = fPhys + (uint64_t)fRowBytes * fHeight;
+	int found = -1, ctl = -1;
+	for (unsigned i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) {
+		volatile uint32_t *r = mdp + pipes[i].off / 4;
+		uint32_t src = r[0x14 / 4];
+		if (src == 0) {
+			continue;
+		}
+		IOLog("SWEET MDP: %s size %#x img %#x xy %#x out %#x outxy %#x src %#x stride %#x fmt %#x unpack %#x op %#x\n",
+		    pipes[i].name, r[0], r[1], r[2], r[3], r[4], src, r[0x24 / 4], r[0x30 / 4], r[0x34 / 4], r[0x38 / 4]);
+		if (found < 0 && src >= fPhys && src < fbEnd) {
+			found = (int)i;
+		}
+	}
+	for (int c = 0; c < 5; c++) {
+		volatile uint32_t *r = mdp + (0x1000 + 0x200 * c) / 4;
+		IOLog("SWEET MDP: CTL%d layers %#x %#x %#x %#x %#x top %#x flush %#x ext %#x\n", c, r[0], r[1], r[2], r[3], r[4],
+		    r[0x14 / 4], r[0x18 / 4], r[0x40 / 4]);
+		for (int lm = 0; lm < 5 && ctl < 0 && found >= 0; lm++) {
+			if ((r[pipes[found].layer / 4 + lm] >> pipes[found].stage) & 7) {
+				ctl = c;
+			}
+		}
+	}
+	if (found < 0 || ctl < 0) {
+		IOLog("SWEET MDP: no pipe scans the framebuffer (pipe %d ctl %d): copy path\n", found, ctl);
+		return;
+	}
+	volatile uint32_t *pipe = mdp + pipes[found].off / 4;
+	fBootSrc = pipe[0x14 / 4];
+	fBootStride = pipe[0x24 / 4];
+	fScanPhys = fBootSrc;
+	fScanStride = fBootStride;
+	fFlushBits = pipes[found].flush | (1u << 17);
+	IOLog("SWEET MDP: %s through CTL%d scans %#x stride %u, flush bits %#x\n", pipes[found].name, ctl, fBootSrc,
+	    fBootStride, fFlushBits);
+	if (mode < 2) {
+		return;
+	}
+	vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
+	for (int i = 0; i < 2; i++) {
+		fFlip[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, fsz, 0x00000000fffff000ull);
+		fFlipPhys[i] = fFlip[i] ? fFlip[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+	}
+	fFadeOrig = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, fsz, page_size);
+	if (fFlipPhys[0] == 0 || fFlipPhys[1] == 0 || fFadeOrig == NULL) {
+		OSSafeReleaseNULL(fFlip[0]);
+		OSSafeReleaseNULL(fFlip[1]);
+		OSSafeReleaseNULL(fFadeOrig);
+		IOLog("SWEET MDP: no memory for the back buffers: copy path\n");
+		return;
+	}
+	fCtl0 = mdp + (0x1000 + 0x200 * ctl) / 4;
+	fVig0 = pipe;
+	sweet_cons_fb = this;
+	sweet_console_show_hook = sweet_cons_show;      /* panics go back to the boot framebuffer */
+	sweet_mdp_mode = mode > 3 ? 3 : mode;
+	IOLog("SWEET MDP: page flip on, mode %u, back buffers %#llx %#llx\n", sweet_mdp_mode, fFlipPhys[0], fFlipPhys[1]);
+}
+
+uint32_t
+sweet_mdp_get(void)
+{
+	return sweet_mdp_mode;
+}
+
+/* the next presented frame takes the new path; 0 and 1 go back to the boot framebuffer */
+int
+sweet_mdp_set(uint32_t mode)
+{
+	AppleCLCD *fb = __atomic_load_n(&sweet_fb_shot_fb, __ATOMIC_ACQUIRE);
+
+	if (mode > 3) {
+		return EINVAL;
+	}
+	if (fb == NULL || !fb->mdpReady()) {
+		return ENODEV;
+	}
+	sweet_mdp_mode = mode;
+	IOLog("SWEET MDP: mode %u\n", mode);
+	return 0;
+}
+#endif
+
 void
 AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
 {
@@ -782,7 +934,11 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
 	fVig0[0x14 / 4] = (uint32_t)pa;
 	fVig0[0x24 / 4] = stride;
 	__asm__ volatile("dsb sy" ::: "memory");
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	fCtl0[0x18 / 4] = fFlushBits;
+#else
 	fCtl0[0x18 / 4] = 0x20001;      /* flush VIG0 + CTL: latched at the next vsync */
+#endif
 	__asm__ volatile("dsb sy" ::: "memory");
 	fScanPhys = pa;
 	fScanStride = stride;
@@ -1059,6 +1215,15 @@ static void
 sweet_cons_show(void)
 {
 	AppleCLCD *fb = sweet_cons_fb;
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	/* the console draws into the boot framebuffer here */
+	if (fb != NULL && fb->fVig0 != NULL) {
+		if (fb->fScanPhys != fb->fBootSrc) {
+			fb->scanFrom(fb->fBootSrc, fb->fBootStride);
+		}
+		return;
+	}
+#endif
 	if (fb != NULL && fb->fVig0 != NULL && fb->fScanPhys != fb->fConsPhys) {
 		fb->scanFrom(fb->fConsPhys, fb->fRowBytes);
 	}
@@ -1217,6 +1382,11 @@ AppleCLCD::directPresent(const uint8_t *rec)
 	if (fVig0 == NULL) {
 		return false;
 	}
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	if (!flipOn()) {
+		return false;
+	}
+#endif
 	uint32_t mask = get32(rec, 0x104), layer = 32, n = 0;
 	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
 		if ((mask & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) {
@@ -1249,7 +1419,15 @@ AppleCLCD::directPresent(const uint8_t *rec)
 				 * next frame in this surface at once, so scanning it directly let
 				 * the panel show frames half drawn. Cached to cached, a few ms.
 				 */
-				if (fFlip[0] != NULL) {
+				bool copy = fFlip[0] != NULL;
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+				copy = sweet_mdp_mode < 3;
+				if (!copy) {
+					sweet_fps_draw((uint8_t *)(va + s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4),
+					    s->bytesPerRow, fWidth, fHeight);
+				}
+#endif
+				if (copy) {
 					flipFrom((const uint8_t *)(va + s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4),
 					    s->bytesPerRow);
 				} else {
@@ -1309,8 +1487,9 @@ AppleCLCD::present(const uint8_t *rec)
 	 * flip, like the direct path. Composing into the scanned, uncached boot
 	 * framebuffer showed every multi-layer frame (dims, apps) drawn top-down.
 	 */
-	uint8_t *dst = fFlip[0] != NULL ? backBuffer() : (uint8_t *)fPixels;
-	if (fFlip[0] == NULL && fVig0 != NULL && fScanPhys != fBootSrc) {
+	const bool flip = flipOn();
+	uint8_t *dst = flip ? backBuffer() : (uint8_t *)fPixels;
+	if (!flip && fVig0 != NULL && fScanPhys != fBootSrc) {
 		scanFrom(fBootSrc, fBootStride);
 	}
 
@@ -1400,7 +1579,7 @@ AppleCLCD::present(const uint8_t *rec)
 		}
 		s->release();
 	}
-	if (fFlip[0] != NULL) {
+	if (flip) {
 		flipBack();
 	} else {
 		/* 0383: lavender has no MDP flip (fVig0 is NULL): the layers were copied straight into the scanned memory, draw the meter there */
@@ -1490,7 +1669,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 
 	switch (selector) {
 	case kSweetFBGetLayerDefaultSurface:
-		out[0] = sweet_surface_port_in_task(fFB->fSurface, fTask);
+		out[0] = sweet_surface_port_in_task(fFB->fDefault != NULL ? fFB->fDefault : fFB->fSurface, fTask);
 		outCount = 1;
 		break;
 	case kSweetFBSwapBegin:

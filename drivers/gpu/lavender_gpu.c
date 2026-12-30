@@ -601,6 +601,13 @@ rpmv_request(uint32_t set, uint32_t rtype, uint32_t rid, uint32_t key, uint32_t 
 	return 1;
 }
 
+/* 0385: the RPM's answer to the last request: "req", length, then "msg#", 4, id; a refusal carries an "err" chunk after it */
+static int
+rpmv_ok(void)
+{
+	return rpmv_resp_n >= 2 && rpmv_resp_w[0] == RPMV_SVC_REQ && rpmv_resp_w[1] == 12;
+}
+
 static void
 lav_bimc_vote(void)
 {
@@ -705,22 +712,79 @@ lav_bimc_vote(void)
 #define PLL_TEST_CTL    0x20u
 #define PLL_TEST_CTL_U  0x24u
 
-static void
-lav_gpu_clock(void)
+/*
+ * 0385: 370 and 465 MHz (kgsl's levels 3 and 4), and changing the clock while running (sysctl kern.lavgpuclk).
+ * The GFX rail is the CX rail through the head switch (ldo_bhs_mode), so what it needs is a CX level voted at the RPM, as
+ * sdm660-regulator.dtsi does: 160/266 LOW_SVS (64), 370 SVS (128), 465 SVS_PLUS (192). MX, which feeds the PLLs, gets the same
+ * level first. Levels are only ever raised here, before the clock; if the RPM does not answer, the clock stays as it is.
+ * PLL0 like the 266 MHz row: 19.2 MHz * (L + ALPHA / 2^40) = twice the rate, VCO 2 (500-1000 MHz), RCG divider 2.
+ */
+#define RPMV_RWCX         0x78637772u
+#define RPMV_RWMX         0x786d7772u
+#define RPMV_KEY_VLVL     0x6c766c76u
+
+static uint32_t lav_clk_now;            /* MHz the GPU runs at, as far as we set it */
+static volatile uint32_t lav_clk_want;  /* a change asked by the sysctl: done at the next submit, when the GPU is idle */
+static uint32_t lav_cx_level;
+
+static int
+lav_cx_vote(uint32_t level)
 {
-	uint32_t mhz = 0, base, l, alpha, alpha_u, user, cfg, v;
+	if (level <= lav_cx_level) {
+		return 1;
+	}
+	if (!rpmv_open_acked) {
+		printf("LAVGPU: clock: the RPM channel is not open (needs lavbimc), no CX vote\n");
+		return 0;
+	}
+	if (!rpmv_request(0, RPMV_RWMX, 0, RPMV_KEY_VLVL, level, "MX level vote") || !rpmv_ok() ||
+	    !rpmv_request(0, RPMV_RWCX, 0, RPMV_KEY_VLVL, level, "CX level vote") || !rpmv_ok()) {
+		printf("LAVGPU: clock: CX/MX level %u refused\n", level);
+		return 0;
+	}
+	lav_cx_level = level;
+	lav_wait(2);
+	return 1;
+}
+
+static void
+lav_gpu_clock_set(uint32_t mhz)
+{
+	uint32_t base, l, alpha, alpha_u, user, cfg, v;
 	int i;
 
-	if (!PE_parse_boot_argn("lavgpuclk", &mhz, sizeof(mhz)) || mhz == 0) {
-		return;
-	}
 	if (mhz == 160) {
 		base = CC_GPU_PLL1_MODE; l = 0x21; alpha = 0x55555600u; alpha_u = 0x55; user = 0x01200101u; cfg = 0x303;
 	} else if (mhz == 266) {
 		base = CC_GPU_PLL0_MODE; l = 0x1b; alpha = 0x55555600u; alpha_u = 0xb5; user = 0x01200001u; cfg = 0x103;
+	} else if (mhz == 370) {
+		base = CC_GPU_PLL0_MODE; l = 0x26; alpha = 0xaaaaab00u; alpha_u = 0x8a; user = 0x01200001u; cfg = 0x103;
+	} else if (mhz == 465) {
+		base = CC_GPU_PLL0_MODE; l = 0x30; alpha = 0; alpha_u = 0x70; user = 0x01200001u; cfg = 0x103;
 	} else {
-		printf("LAVGPU: lavgpuclk=%u is not 160 or 266\n", mhz);
+		printf("LAVGPU: lavgpuclk=%u is not 160, 266, 370 or 465\n", mhz);
 		return;
+	}
+	if (mhz > 266 && !lav_cx_vote(mhz == 465 ? 192 : 128)) {
+		if (lav_clk_now != 0) {
+			return;
+		}
+		printf("LAVGPU: clock: 266 MHz instead of %u\n", mhz);
+		mhz = 266;
+		l = 0x1b; alpha = 0x55555600u; alpha_u = 0xb5;
+	}
+	if (lav_clk_now != 0) {
+		/* the PLL about to be reprogrammed may be the one in use: run from XO meanwhile */
+		wr(gpucc, CC_GFX3D_RCG_CFG, 0);
+		wr(gpucc, CC_GFX3D_RCG_CMD, rd(gpucc, CC_GFX3D_RCG_CMD) | 1u);
+		for (i = 0; i < 100 && (rd(gpucc, CC_GFX3D_RCG_CMD) & 1u); i++) {
+			lav_wait(1);
+		}
+		if (i >= 100) {
+			printf("LAVGPU: clock: the RCG did not take XO, nothing changed\n");
+			return;
+		}
+		lav_clk_now = 19;
 	}
 	printf("LAVGPU: clock: gfx3d rcg cfg %08x, PLL mode %08x -> %u MHz\n", rd(gpucc, CC_GFX3D_RCG_CFG),
 	    rd(gpucc, base + PLL_MODE), mhz);
@@ -761,6 +825,19 @@ lav_gpu_clock(void)
 	}
 	printf("LAVGPU: clock: gfx3d rcg cmd %08x cfg %08x (%s)\n", rd(gpucc, CC_GFX3D_RCG_CMD),
 	    rd(gpucc, CC_GFX3D_RCG_CFG), (i < 100) ? "switched" : "update TIMED OUT");
+	if (i < 100) {
+		lav_clk_now = mhz;
+	}
+}
+
+static void
+lav_gpu_clock(void)
+{
+	uint32_t mhz = 0;
+
+	if (PE_parse_boot_argn("lavgpuclk", &mhz, sizeof(mhz)) && mhz != 0) {
+		lav_gpu_clock_set(mhz);
+	}
 }
 
 static void
@@ -3187,6 +3264,15 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
 		*status = EINVAL;
 		return 0;
 	}
+	if (lav_clk_want != 0) {
+		/* 0385: the previous stream's fence was waited for, so the GPU is idle here */
+		uint32_t want = lav_clk_want;
+
+		lav_clk_want = 0;
+		if (want != lav_clk_now) {
+			lav_gpu_clock_set(want);
+		}
+	}
 	seq = ++lav_svc_seq;
 	ring_wait_polls = 1500;				/* 15 s for a service stream */
 	for (uint32_t i = 0; i < count; i++) {
@@ -3437,6 +3523,47 @@ lavender_gpu_probe(void)
 	}
 	return 0;
 }
+
+/* 0384: kern.sweet_mdp, the display path (SweetFramebuffer.cpp); 0385: kern.lavgpuclk, the GPU clock in MHz. Root only. */
+extern uint32_t sweet_mdp_get(void);
+extern int sweet_mdp_set(uint32_t mode);
+
+static int
+sweet_mdp_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int v = (int)sweet_mdp_get(), changed = 0;
+	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+
+	if (err == 0 && changed) {
+		err = kauth_cred_issuser(kauth_cred_get()) ? sweet_mdp_set((uint32_t)v) : EPERM;
+	}
+	return err;
+}
+
+static int
+lavgpuclk_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int v = (int)lav_clk_now, changed = 0;
+	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+
+	if (err == 0 && changed) {
+		if (!kauth_cred_issuser(kauth_cred_get())) {
+			return EPERM;
+		}
+		if (v != 160 && v != 266 && v != 370 && v != 465) {
+			return EINVAL;
+		}
+		lav_clk_want = (uint32_t)v;
+	}
+	return err;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, sweet_mdp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sweet_mdp_sysctl, "I",
+    "display path: 0 copy, 2 page flip, 3 scan the surface");
+SYSCTL_PROC(_kern, OID_AUTO, lavgpuclk, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, lavgpuclk_sysctl, "I",
+    "GPU clock in MHz: 160, 266, 370, 465");
 
 #else /* !ARM64_BOARD_CONFIG_LAVENDER */
 

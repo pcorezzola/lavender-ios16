@@ -1,0 +1,660 @@
+From: port_ios lavender
+Subject: [PATCH 0384] lavender: contiguous display surfaces, MDP page flip, GPU at 370/465 MHz
+
+Boot-arg sweetfb_reserve=N keeps N contiguous 16 MB display surfaces below 4 GB, so the GPU can render straight into
+them. Boot-arg sweetmdp=1|2|3 (live: kern.sweet_mdp) finds the MDP pipe the bootloader left scanning and flips it between
+cached back buffers instead of copying into the scanned memory. kern.lavgpuclk / lavgpuclk=370|465 with CX and MX votes.
+Everything is off without the boot-args.
+
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -37,6 +37,10 @@
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++#include <IOKit/IOSubMemoryDescriptor.h>
++extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);
++#endif
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/c++/OSArray.h>
+@@ -102,6 +106,10 @@
+ static uint32_t sweet_scanout_used;             /* bit per slot, sweet_surface_lock */
+ static uint32_t sweet_scanout_w[2], sweet_scanout_h[2];
+ static int      sweet_scanout_enabled = -1;
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++static IOBufferMemoryDescriptor *sweet_scanout_reserved[SWEET_SCANOUT_SLOTS];
++static uint64_t sweet_scanout_reserved_pa[SWEET_SCANOUT_SLOTS];
++#endif
+ 
+ void
+ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
+@@ -110,6 +118,40 @@
+ 	sweet_scanout_h[0] = h1;
+ 	sweet_scanout_w[1] = w2;
+ 	sweet_scanout_h[1] = h2;
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	int slots = 0;
++	int enabled = 1;
++	PE_parse_boot_argn("sweetfb_reserve", &slots, sizeof(slots));
++	PE_parse_boot_argn("sweetfb_direct", &enabled, sizeof(enabled));
++	sweet_scanout_enabled = 0;
++	if (!enabled || slots <= 0) {
++		return;
++	}
++	if (slots > SWEET_SCANOUT_SLOTS) {
++		slots = SWEET_SCANOUT_SLOTS;
++	}
++	int reserved = 0;
++	for (int i = 0; i < slots; i++) {
++		if (sweet_scanout_reserved[i] == NULL) {
++			IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++			    SWEET_SCANOUT_SLOT, 0x00000000fffff000ull);
++			IOByteCount length = 0;
++			uint64_t pa = buffer != NULL ? buffer->getPhysicalSegment(0, &length, kIOMemoryMapperNone) : 0;
++			if (pa == 0 || pa > (1ull << 32) - SWEET_SCANOUT_SLOT || length < SWEET_SCANOUT_SLOT) {
++				OSSafeReleaseNULL(buffer);
++				break;
++			}
++			sweet_scanout_reserved[i] = buffer;
++			sweet_scanout_reserved_pa[i] = pa;
++			OSAddAtomic64(SWEET_SCANOUT_SLOT, (volatile SInt64 *)&sweet_surface_wired);
++		}
++		reserved++;
++	}
++	sweet_scanout_enabled = reserved != 0;
++	IOLog("SWEET SURF: scanout reserved %d/%d slots below 4 GiB (%u bytes each)\n",
++	    reserved, slots, SWEET_SCANOUT_SLOT);
++#endif
+ }
+ 
+ static bool
+@@ -138,6 +180,11 @@
+ 	int slot = -1;
+ 	IOLockLock(sweet_surface_lock);
+ 	for (int i = 0; i < SWEET_SCANOUT_SLOTS; i++) {
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++		if (sweet_scanout_reserved[i] == NULL) {
++			continue;
++		}
++#endif
+ 		if (!(sweet_scanout_used & (1u << i))) {
+ 			sweet_scanout_used |= 1u << i;
+ 			slot = i;
+@@ -338,6 +385,43 @@
+ 	return s;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++/* 0384: a kernel-owned display surface in a reserved slot (contiguous, below 4 GB, 64-byte rows), or NULL */
++SweetSurface *
++sweet_surface_create_scanout(uint32_t width, uint32_t height, uint32_t pixelFormat)
++{
++	int slot = sweet_scanout_enabled > 0 ? sweet_scanout_alloc_slot() : -1;
++	SweetSurface *s = slot >= 0 ? sweet_surface_alloc() : NULL;
++
++	if (s == NULL) {
++		sweet_scanout_free_slot(slot);
++		return NULL;
++	}
++	s->width = width;
++	s->height = height;
++	s->bytesPerRow = (width * 4 + 255) & ~255u;
++	s->bytesPerElement = 4;
++	s->elementWidth = s->elementHeight = 1;
++	s->pixelFormat = pixelFormat;
++	s->allocSize = (uint32_t)round_page(s->bytesPerRow * height);
++	s->memory = s->allocSize <= SWEET_SCANOUT_SLOT ? IOSubMemoryDescriptor::withSubRange(sweet_scanout_reserved[slot], 0,
++	    s->allocSize, kIODirectionInOut) : NULL;
++	s->mapCache = kIOMapDefaultCache;
++	s->scanoutPhys = sweet_scanout_reserved_pa[slot];
++	s->scanoutSlot = slot;
++	if (s->memory != NULL) {
++		void *bytes = sweet_scanout_reserved[slot]->getBytesNoCopy();
++		bzero(bytes, s->allocSize);
++		sweet_dcache_clean((vm_offset_t)(uintptr_t)bytes, s->allocSize);
++	}
++	if (s->memory == NULL || !sweet_surface_publish(s)) {
++		s->release();           /* gives the slot back */
++		return NULL;
++	}
++	return s;
++}
++#endif
++
+ mach_port_name_t
+ sweet_surface_port_in_task(SweetSurface *s, task_t task)
+ {
+@@ -849,6 +933,12 @@
+ 	if (ret == kIOReturnSuccess && s->memory == NULL && sweet_scanout_eligible(s)) {
+ 		int slot = sweet_scanout_alloc_slot();
+ 		if (slot >= 0) {
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++			IOBufferMemoryDescriptor *buffer = sweet_scanout_reserved[slot];
++			IOMemoryDescriptor *cmem = IOSubMemoryDescriptor::withSubRange(buffer, 0, s->allocSize,
++			    kIODirectionInOut);
++			uint64_t pa = sweet_scanout_reserved_pa[slot];
++#else
+ 			/*
+ 			 * Real RAM, physically contiguous and below 4 GiB (the display SMMU is
+ 			 * bypassed). A raw physical window outside the kernel's RAM maps as
+@@ -865,18 +955,31 @@
+ 			if (cmem != NULL) {
+ 				OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 			}
++#endif
+ 			s->memory = cmem;
+ 			if (s->memory != NULL) {
+ 				s->scanoutPhys = pa;
+ 				s->scanoutSlot = slot;
+ 				s->mapCache = kIOMapDefaultCache;
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++				void *bytes = buffer->getBytesNoCopy();
++				bzero(bytes, s->allocSize);
++				sweet_dcache_clean((vm_offset_t)(uintptr_t)bytes, s->allocSize);
++#else
+ 				uintptr_t va = s->kernelAddress();
+ 				if (va != 0) {
+ 					bzero((void *)va, s->allocSize);
+ 				}
++#endif
+ 				if (!sweet_surface_publish(s)) {
+ 					ret = kIOReturnNoResources;
+ 				}
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++				else {
++					IOLog("SWEET SURF: reserved scanout slot %d id %u size %u\n",
++					    slot, s->id, s->allocSize);
++				}
++#endif
+ 			} else {
+ 				sweet_scanout_free_slot(slot);
+ 			}
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -135,6 +135,19 @@
+ 
+ class IOMobileFramebufferUserClient;
+ 
++/*
++ * 0384: lavender display path, boot-arg sweetmdp, changed live with the sysctl kern.sweet_mdp (bsd/dev/lavender_gpu.c):
++ *   0  the MDP is not touched (as before: frames are copied into the scanned boot framebuffer)
++ *   1  look for the pipe the bootloader left scanning the framebuffer and print its registers; nothing is written
++ *   2  frames are copied into a cached back buffer and the pipe is pointed at it (no tearing)
++ *   3  a full-screen surface of the reserved pool is scanned itself, without a copy; the rest as 2
++ * Only the pipe that already scans the framebuffer is used, and only its source address and stride are written.
++ */
++static uint32_t sweet_mdp_mode __attribute__((unused));
++extern SweetSurface *sweet_surface_create_scanout(uint32_t width, uint32_t height, uint32_t pixelFormat);
++extern "C" uint32_t sweet_mdp_get(void);
++extern "C" int sweet_mdp_set(uint32_t mode);
++
+ class AppleCLCD;
+ static AppleCLCD *sweet_fb_shot_fb;     /* the framebuffer kern.sweet_fb_shot reads (patch 0348) */
+ 
+@@ -154,6 +167,7 @@
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
++	SweetSurface *fDefault;         /* 0384: what clients get as the default surface instead of the scanned memory, or NULL */
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+ 	IOLock       *fLock;            /* swaps and client list */
+ 	OSArray      *fClients;
+@@ -192,6 +206,14 @@
+ 	SweetSurface *fLastSurf;      /* keeps fLastVA alive */
+ 	SweetSurface *fPendHold[4], *fShowHold[4], *fRetireHold[4];   /* in-use holds */
+ 	void          fadeStep(const uint8_t *src, uint32_t srcStride, uint32_t step);
++	void          lavenderMdpInit(void);
++	bool          mdpReady(void) { return fVig0 != NULL && fFlip[0] != NULL; }
++	uint32_t      fFlushBits;       /* CTL_FLUSH bits of the pipe plus the CTL itself */
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	bool          flipOn(void) { return fFlip[0] != NULL && fVig0 != NULL && sweet_mdp_mode >= 2; }
++#else
++	bool          flipOn(void) { return fFlip[0] != NULL; }
++#endif
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+@@ -549,6 +571,9 @@
+ 		}
+ 	}
+ #endif
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	lavenderMdpInit();
++#endif
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+@@ -607,7 +632,7 @@
+ 			sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 			return;
+ 		}
+-		if (fb->fFadeOrig != NULL) {
++		if (fb->fFadeOrig != NULL && fb->flipOn()) {
+ 			uint32_t step = fb->fFadeStep;
+ 			if (step <= SWEET_FB_FADE_STEPS) {
+ 				fb->fFadeStep = step + 1;
+@@ -775,6 +800,133 @@
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++/*
++ * 0384. SDM660 MDP5 (Xiaomi lavender-q-oss: sdm660-mdss.dtsi, mdss_mdp_hwio.h, mdss_mdp_ctl.c; it has no RGB pipes). Pipes and
++ * CTLs sit at the same offsets as on the topaz path above, with the same SRC0_ADDR, YSTRIDE0 and CTL_FLUSH. The pipe the
++ * bootloader uses is not documented, so it is found: the one whose SRC0_ADDR lies in the boot framebuffer, staged in some
++ * CTL's layer mixer. Without both the MDP stays untouched.
++ */
++#define SWEET_MDP5_PA   0x0c901000ull
++#define SWEET_MDP5_SIZE 0x00029000u
++
++void
++AppleCLCD::lavenderMdpInit(void)
++{
++	static const struct {
++		const char *name;
++		uint32_t off, flush, layer, stage;      /* block, CTL_FLUSH bit, CTL_LAYER or CTL_LAYER_EXTN2, shift of its stage there */
++	} pipes[] = {
++		{ "VIG0", 0x04000, 1u << 0, 0x00, 0 }, { "VIG1", 0x06000, 1u << 1, 0x00, 3 },
++		{ "DMA0", 0x24000, 1u << 11, 0x00, 18 }, { "DMA1", 0x26000, 1u << 12, 0x00, 21 },
++		{ "DMA2", 0x28000, 1u << 24, 0x70, 0 },
++	};
++	uint32_t mode = 0;
++
++	PE_parse_boot_argn("sweetmdp", &mode, sizeof(mode));
++	sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
++	/*
++	 * CoreAnimation takes turns drawing in the default surface and in one of its own. The default one was the scanned
++	 * memory: half of the frames appeared while being drawn, and its 4320-byte rows are no render target for the GPU.
++	 */
++	fDefault = sweet_surface_create_scanout(fWidth, fHeight, SWEET_FB_FORMAT_BGRA);
++	if (fDefault != NULL) {
++		IOLog("SWEET MDP: default surface %u at %#llx, %u bytes a row\n", fDefault->id, fDefault->scanoutPhys, fDefault->bytesPerRow);
++	}
++	if (mode == 0) {
++		return;
++	}
++	volatile uint32_t *mdp = (volatile uint32_t *)ml_io_map(SWEET_MDP5_PA, SWEET_MDP5_SIZE);
++	if (mdp == NULL) {
++		IOLog("SWEET MDP: map failed\n");
++		return;
++	}
++	IOLog("SWEET MDP: hw version %#x, framebuffer %#llx stride %u\n", mdp[0], fPhys, fRowBytes);
++	const uint64_t fbEnd = fPhys + (uint64_t)fRowBytes * fHeight;
++	int found = -1, ctl = -1;
++	for (unsigned i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) {
++		volatile uint32_t *r = mdp + pipes[i].off / 4;
++		uint32_t src = r[0x14 / 4];
++		if (src == 0) {
++			continue;
++		}
++		IOLog("SWEET MDP: %s size %#x img %#x xy %#x out %#x outxy %#x src %#x stride %#x fmt %#x unpack %#x op %#x\n",
++		    pipes[i].name, r[0], r[1], r[2], r[3], r[4], src, r[0x24 / 4], r[0x30 / 4], r[0x34 / 4], r[0x38 / 4]);
++		if (found < 0 && src >= fPhys && src < fbEnd) {
++			found = (int)i;
++		}
++	}
++	for (int c = 0; c < 5; c++) {
++		volatile uint32_t *r = mdp + (0x1000 + 0x200 * c) / 4;
++		IOLog("SWEET MDP: CTL%d layers %#x %#x %#x %#x %#x top %#x flush %#x ext %#x\n", c, r[0], r[1], r[2], r[3], r[4],
++		    r[0x14 / 4], r[0x18 / 4], r[0x40 / 4]);
++		for (int lm = 0; lm < 5 && ctl < 0 && found >= 0; lm++) {
++			if ((r[pipes[found].layer / 4 + lm] >> pipes[found].stage) & 7) {
++				ctl = c;
++			}
++		}
++	}
++	if (found < 0 || ctl < 0) {
++		IOLog("SWEET MDP: no pipe scans the framebuffer (pipe %d ctl %d): copy path\n", found, ctl);
++		return;
++	}
++	volatile uint32_t *pipe = mdp + pipes[found].off / 4;
++	fBootSrc = pipe[0x14 / 4];
++	fBootStride = pipe[0x24 / 4];
++	fScanPhys = fBootSrc;
++	fScanStride = fBootStride;
++	fFlushBits = pipes[found].flush | (1u << 17);
++	IOLog("SWEET MDP: %s through CTL%d scans %#x stride %u, flush bits %#x\n", pipes[found].name, ctl, fBootSrc,
++	    fBootStride, fFlushBits);
++	if (mode < 2) {
++		return;
++	}
++	vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
++	for (int i = 0; i < 2; i++) {
++		fFlip[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, fsz, 0x00000000fffff000ull);
++		fFlipPhys[i] = fFlip[i] ? fFlip[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
++	}
++	fFadeOrig = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, fsz, page_size);
++	if (fFlipPhys[0] == 0 || fFlipPhys[1] == 0 || fFadeOrig == NULL) {
++		OSSafeReleaseNULL(fFlip[0]);
++		OSSafeReleaseNULL(fFlip[1]);
++		OSSafeReleaseNULL(fFadeOrig);
++		IOLog("SWEET MDP: no memory for the back buffers: copy path\n");
++		return;
++	}
++	fCtl0 = mdp + (0x1000 + 0x200 * ctl) / 4;
++	fVig0 = pipe;
++	sweet_cons_fb = this;
++	sweet_console_show_hook = sweet_cons_show;      /* panics go back to the boot framebuffer */
++	sweet_mdp_mode = mode > 3 ? 3 : mode;
++	IOLog("SWEET MDP: page flip on, mode %u, back buffers %#llx %#llx\n", sweet_mdp_mode, fFlipPhys[0], fFlipPhys[1]);
++}
++
++uint32_t
++sweet_mdp_get(void)
++{
++	return sweet_mdp_mode;
++}
++
++/* the next presented frame takes the new path; 0 and 1 go back to the boot framebuffer */
++int
++sweet_mdp_set(uint32_t mode)
++{
++	AppleCLCD *fb = __atomic_load_n(&sweet_fb_shot_fb, __ATOMIC_ACQUIRE);
++
++	if (mode > 3) {
++		return EINVAL;
++	}
++	if (fb == NULL || !fb->mdpReady()) {
++		return ENODEV;
++	}
++	sweet_mdp_mode = mode;
++	IOLog("SWEET MDP: mode %u\n", mode);
++	return 0;
++}
++#endif
++
+ void
+ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
+ {
+@@ -782,7 +934,11 @@
+ 	fVig0[0x14 / 4] = (uint32_t)pa;
+ 	fVig0[0x24 / 4] = stride;
+ 	__asm__ volatile("dsb sy" ::: "memory");
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	fCtl0[0x18 / 4] = fFlushBits;
++#else
+ 	fCtl0[0x18 / 4] = 0x20001;      /* flush VIG0 + CTL: latched at the next vsync */
++#endif
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	fScanPhys = pa;
+ 	fScanStride = stride;
+@@ -1059,6 +1215,15 @@
+ sweet_cons_show(void)
+ {
+ 	AppleCLCD *fb = sweet_cons_fb;
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	/* the console draws into the boot framebuffer here */
++	if (fb != NULL && fb->fVig0 != NULL) {
++		if (fb->fScanPhys != fb->fBootSrc) {
++			fb->scanFrom(fb->fBootSrc, fb->fBootStride);
++		}
++		return;
++	}
++#endif
+ 	if (fb != NULL && fb->fVig0 != NULL && fb->fScanPhys != fb->fConsPhys) {
+ 		fb->scanFrom(fb->fConsPhys, fb->fRowBytes);
+ 	}
+@@ -1217,6 +1382,11 @@
+ 	if (fVig0 == NULL) {
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	if (!flipOn()) {
++		return false;
++	}
++#endif
+ 	uint32_t mask = get32(rec, 0x104), layer = 32, n = 0;
+ 	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+ 		if ((mask & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) {
+@@ -1249,7 +1419,15 @@
+ 				 * next frame in this surface at once, so scanning it directly let
+ 				 * the panel show frames half drawn. Cached to cached, a few ms.
+ 				 */
+-				if (fFlip[0] != NULL) {
++				bool copy = fFlip[0] != NULL;
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++				copy = sweet_mdp_mode < 3;
++				if (!copy) {
++					sweet_fps_draw((uint8_t *)(va + s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4),
++					    s->bytesPerRow, fWidth, fHeight);
++				}
++#endif
++				if (copy) {
+ 					flipFrom((const uint8_t *)(va + s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4),
+ 					    s->bytesPerRow);
+ 				} else {
+@@ -1309,8 +1487,9 @@
+ 	 * flip, like the direct path. Composing into the scanned, uncached boot
+ 	 * framebuffer showed every multi-layer frame (dims, apps) drawn top-down.
+ 	 */
+-	uint8_t *dst = fFlip[0] != NULL ? backBuffer() : (uint8_t *)fPixels;
+-	if (fFlip[0] == NULL && fVig0 != NULL && fScanPhys != fBootSrc) {
++	const bool flip = flipOn();
++	uint8_t *dst = flip ? backBuffer() : (uint8_t *)fPixels;
++	if (!flip && fVig0 != NULL && fScanPhys != fBootSrc) {
+ 		scanFrom(fBootSrc, fBootStride);
+ 	}
+ 
+@@ -1400,7 +1579,7 @@
+ 		}
+ 		s->release();
+ 	}
+-	if (fFlip[0] != NULL) {
++	if (flip) {
+ 		flipBack();
+ 	} else {
+ 		/* 0383: lavender has no MDP flip (fVig0 is NULL): the layers were copied straight into the scanned memory, draw the meter there */
+@@ -1490,7 +1669,7 @@
+ 
+ 	switch (selector) {
+ 	case kSweetFBGetLayerDefaultSurface:
+-		out[0] = sweet_surface_port_in_task(fFB->fSurface, fTask);
++		out[0] = sweet_surface_port_in_task(fFB->fDefault != NULL ? fFB->fDefault : fFB->fSurface, fTask);
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBSwapBegin:
+--- a/iokit/Kernel/arm/LavenderGPU.cpp
++++ b/iokit/Kernel/arm/LavenderGPU.cpp
+@@ -458,7 +458,10 @@
+ 		gLavLast = out->fence;
+ 	}
+ 	IOLockUnlock(gLavLock);
+-	IOLog("LavenderGPU: submit of %llu bytes: fence %u status %d, first words %08x %08x %08x %08x\n", (unsigned long long)size, out->fence, status, size >= 4 ? words[0] : 0, size >= 8 ? words[1] : 0, size >= 12 ? words[2] : 0, size >= 16 ? words[3] : 0);
++	/* 0384: the first submits and the failures only: a line per submit (over the live log too) was most of the log and slowed every draw */
++	if (out->fence == 0 || status != 0 || out->fence <= 16) {
++		IOLog("LavenderGPU: submit of %llu bytes: fence %u status %d, first words %08x %08x %08x %08x\n", (unsigned long long)size, out->fence, status, size >= 4 ? words[0] : 0, size >= 8 ? words[1] : 0, size >= 12 ? words[2] : 0, size >= 16 ? words[3] : 0);
++	}
+ 	out->status = (uint32_t)status;
+ 	if (status != 0) {
+ 		ret = kIOReturnIOError;
+--- a/bsd/dev/lavender_gpu.c
++++ b/bsd/dev/lavender_gpu.c
+@@ -601,6 +601,13 @@
+ 	return 1;
+ }
+ 
++/* 0385: the RPM's answer to the last request: "req", length, then "msg#", 4, id; a refusal carries an "err" chunk after it */
++static int
++rpmv_ok(void)
++{
++	return rpmv_resp_n >= 2 && rpmv_resp_w[0] == RPMV_SVC_REQ && rpmv_resp_w[1] == 12;
++}
++
+ static void
+ lav_bimc_vote(void)
+ {
+@@ -705,23 +712,80 @@
+ #define PLL_TEST_CTL    0x20u
+ #define PLL_TEST_CTL_U  0x24u
+ 
++/*
++ * 0385: 370 and 465 MHz (kgsl's levels 3 and 4), and changing the clock while running (sysctl kern.lavgpuclk).
++ * The GFX rail is the CX rail through the head switch (ldo_bhs_mode), so what it needs is a CX level voted at the RPM, as
++ * sdm660-regulator.dtsi does: 160/266 LOW_SVS (64), 370 SVS (128), 465 SVS_PLUS (192). MX, which feeds the PLLs, gets the same
++ * level first. Levels are only ever raised here, before the clock; if the RPM does not answer, the clock stays as it is.
++ * PLL0 like the 266 MHz row: 19.2 MHz * (L + ALPHA / 2^40) = twice the rate, VCO 2 (500-1000 MHz), RCG divider 2.
++ */
++#define RPMV_RWCX         0x78637772u
++#define RPMV_RWMX         0x786d7772u
++#define RPMV_KEY_VLVL     0x6c766c76u
++
++static uint32_t lav_clk_now;            /* MHz the GPU runs at, as far as we set it */
++static volatile uint32_t lav_clk_want;  /* a change asked by the sysctl: done at the next submit, when the GPU is idle */
++static uint32_t lav_cx_level;
++
++static int
++lav_cx_vote(uint32_t level)
++{
++	if (level <= lav_cx_level) {
++		return 1;
++	}
++	if (!rpmv_open_acked) {
++		printf("LAVGPU: clock: the RPM channel is not open (needs lavbimc), no CX vote\n");
++		return 0;
++	}
++	if (!rpmv_request(0, RPMV_RWMX, 0, RPMV_KEY_VLVL, level, "MX level vote") || !rpmv_ok() ||
++	    !rpmv_request(0, RPMV_RWCX, 0, RPMV_KEY_VLVL, level, "CX level vote") || !rpmv_ok()) {
++		printf("LAVGPU: clock: CX/MX level %u refused\n", level);
++		return 0;
++	}
++	lav_cx_level = level;
++	lav_wait(2);
++	return 1;
++}
++
+ static void
+-lav_gpu_clock(void)
++lav_gpu_clock_set(uint32_t mhz)
+ {
+-	uint32_t mhz = 0, base, l, alpha, alpha_u, user, cfg, v;
++	uint32_t base, l, alpha, alpha_u, user, cfg, v;
+ 	int i;
+ 
+-	if (!PE_parse_boot_argn("lavgpuclk", &mhz, sizeof(mhz)) || mhz == 0) {
+-		return;
+-	}
+ 	if (mhz == 160) {
+ 		base = CC_GPU_PLL1_MODE; l = 0x21; alpha = 0x55555600u; alpha_u = 0x55; user = 0x01200101u; cfg = 0x303;
+ 	} else if (mhz == 266) {
+ 		base = CC_GPU_PLL0_MODE; l = 0x1b; alpha = 0x55555600u; alpha_u = 0xb5; user = 0x01200001u; cfg = 0x103;
++	} else if (mhz == 370) {
++		base = CC_GPU_PLL0_MODE; l = 0x26; alpha = 0xaaaaab00u; alpha_u = 0x8a; user = 0x01200001u; cfg = 0x103;
++	} else if (mhz == 465) {
++		base = CC_GPU_PLL0_MODE; l = 0x30; alpha = 0; alpha_u = 0x70; user = 0x01200001u; cfg = 0x103;
+ 	} else {
+-		printf("LAVGPU: lavgpuclk=%u is not 160 or 266\n", mhz);
++		printf("LAVGPU: lavgpuclk=%u is not 160, 266, 370 or 465\n", mhz);
+ 		return;
+ 	}
++	if (mhz > 266 && !lav_cx_vote(mhz == 465 ? 192 : 128)) {
++		if (lav_clk_now != 0) {
++			return;
++		}
++		printf("LAVGPU: clock: 266 MHz instead of %u\n", mhz);
++		mhz = 266;
++		l = 0x1b; alpha = 0x55555600u; alpha_u = 0xb5;
++	}
++	if (lav_clk_now != 0) {
++		/* the PLL about to be reprogrammed may be the one in use: run from XO meanwhile */
++		wr(gpucc, CC_GFX3D_RCG_CFG, 0);
++		wr(gpucc, CC_GFX3D_RCG_CMD, rd(gpucc, CC_GFX3D_RCG_CMD) | 1u);
++		for (i = 0; i < 100 && (rd(gpucc, CC_GFX3D_RCG_CMD) & 1u); i++) {
++			lav_wait(1);
++		}
++		if (i >= 100) {
++			printf("LAVGPU: clock: the RCG did not take XO, nothing changed\n");
++			return;
++		}
++		lav_clk_now = 19;
++	}
+ 	printf("LAVGPU: clock: gfx3d rcg cfg %08x, PLL mode %08x -> %u MHz\n", rd(gpucc, CC_GFX3D_RCG_CFG),
+ 	    rd(gpucc, base + PLL_MODE), mhz);
+ 	wr(gpucc, base + PLL_MODE, 0);
+@@ -761,6 +825,19 @@
+ 	}
+ 	printf("LAVGPU: clock: gfx3d rcg cmd %08x cfg %08x (%s)\n", rd(gpucc, CC_GFX3D_RCG_CMD),
+ 	    rd(gpucc, CC_GFX3D_RCG_CFG), (i < 100) ? "switched" : "update TIMED OUT");
++	if (i < 100) {
++		lav_clk_now = mhz;
++	}
++}
++
++static void
++lav_gpu_clock(void)
++{
++	uint32_t mhz = 0;
++
++	if (PE_parse_boot_argn("lavgpuclk", &mhz, sizeof(mhz)) && mhz != 0) {
++		lav_gpu_clock_set(mhz);
++	}
+ }
+ 
+ static void
+@@ -3187,6 +3264,15 @@
+ 		*status = EINVAL;
+ 		return 0;
+ 	}
++	if (lav_clk_want != 0) {
++		/* 0385: the previous stream's fence was waited for, so the GPU is idle here */
++		uint32_t want = lav_clk_want;
++
++		lav_clk_want = 0;
++		if (want != lav_clk_now) {
++			lav_gpu_clock_set(want);
++		}
++	}
+ 	seq = ++lav_svc_seq;
+ 	ring_wait_polls = 1500;				/* 15 s for a service stream */
+ 	for (uint32_t i = 0; i < count; i++) {
+@@ -3438,6 +3524,47 @@
+ 	return 0;
+ }
+ 
++/* 0384: kern.sweet_mdp, the display path (SweetFramebuffer.cpp); 0385: kern.lavgpuclk, the GPU clock in MHz. Root only. */
++extern uint32_t sweet_mdp_get(void);
++extern int sweet_mdp_set(uint32_t mode);
++
++static int
++sweet_mdp_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int v = (int)sweet_mdp_get(), changed = 0;
++	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
++
++	if (err == 0 && changed) {
++		err = kauth_cred_issuser(kauth_cred_get()) ? sweet_mdp_set((uint32_t)v) : EPERM;
++	}
++	return err;
++}
++
++static int
++lavgpuclk_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int v = (int)lav_clk_now, changed = 0;
++	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
++
++	if (err == 0 && changed) {
++		if (!kauth_cred_issuser(kauth_cred_get())) {
++			return EPERM;
++		}
++		if (v != 160 && v != 266 && v != 370 && v != 465) {
++			return EINVAL;
++		}
++		lav_clk_want = (uint32_t)v;
++	}
++	return err;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_mdp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sweet_mdp_sysctl, "I",
++    "display path: 0 copy, 2 page flip, 3 scan the surface");
++SYSCTL_PROC(_kern, OID_AUTO, lavgpuclk, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, lavgpuclk_sysctl, "I",
++    "GPU clock in MHz: 160, 266, 370, 465");
++
+ #else /* !ARM64_BOARD_CONFIG_LAVENDER */
+ 
+ int lavender_gpu_probe(void);

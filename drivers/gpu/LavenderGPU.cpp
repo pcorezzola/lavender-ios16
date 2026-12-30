@@ -46,11 +46,12 @@ enum {
 	kLavSubmit      = 3,
 	kLavSubmitBuf   = 4,
 	kLavMetal       = 5,
+	kLavSegs        = 6,
 };
 
 #define LAV_BUFFERS     256
 #define LAV_BUFFER_MAX  (16ull << 20)
-#define LAV_SUBMIT_MAX  16384           /* bytes of PM4 words in one stream */
+#define LAV_SUBMIT_MAX  65536           /* bytes of PM4 words in one stream (0367: a batch of draws) */
 
 struct lav_info {
 	uint32_t version, ready, submits, last_fence;
@@ -336,7 +337,7 @@ LavenderGPUUserClient::bufferNew(struct lav_buf_new * request)
 	if (request->size == 0 || size > LAV_BUFFER_MAX) {
 		return kIOReturnBadArgument;
 	}
-	if (gPool != NULL) {
+	if (gPool != NULL && !(request->pad & 1)) {
 		int64_t first;
 
 		npages = (uint32_t)(size / LAV_POOL_PAGE);
@@ -361,7 +362,7 @@ LavenderGPUUserClient::bufferNew(struct lav_buf_new * request)
 		npages = 0;
 		/* below 4 GB and in one piece: the GPU's page table is the identity of the first four gigabytes */
 		memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | ((request->pad & 1) ? 0 : kIOMapWriteCombineCache),
 		    size, 0x00000000FFFFF000ULL);
 	}
 	if (memory == NULL) {
@@ -457,7 +458,10 @@ LavenderGPUUserClient::run(uint32_t * words, size_t size, struct lav_submit_out 
 		gLavLast = out->fence;
 	}
 	IOLockUnlock(gLavLock);
-	IOLog("LavenderGPU: submit of %llu bytes: fence %u status %d, first words %08x %08x %08x %08x\n", (unsigned long long)size, out->fence, status, size >= 4 ? words[0] : 0, size >= 8 ? words[1] : 0, size >= 12 ? words[2] : 0, size >= 16 ? words[3] : 0);
+	/* 0384: the first submits and the failures only: a line per submit (over the live log too) was most of the log and slowed every draw */
+	if (out->fence == 0 || status != 0 || out->fence <= 16) {
+		IOLog("LavenderGPU: submit of %llu bytes: fence %u status %d, first words %08x %08x %08x %08x\n", (unsigned long long)size, out->fence, status, size >= 4 ? words[0] : 0, size >= 8 ? words[1] : 0, size >= 12 ? words[2] : 0, size >= 16 ? words[3] : 0);
+	}
 	out->status = (uint32_t)status;
 	if (status != 0) {
 		ret = kIOReturnIOError;
@@ -558,6 +562,67 @@ LavenderGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 			return kIOReturnBadArgument;
 		}
 		ret = lavMetalSet(*(const uint32_t *)args->structureInput);
+		break;
+	case kLavSegs:
+		/* 0361: the physical runs behind a range of the caller's memory (an IOSurface), to see whether the GPU could render into it */
+		if (args->structureInput == NULL || size < 16 || args->structureOutput == NULL || args->structureOutputSize < 24) {
+			return kIOReturnBadArgument;
+		}
+		{
+			uint64_t va = ((const uint64_t *)args->structureInput)[0], len = ((const uint64_t *)args->structureInput)[1];
+			uint64_t * o = (uint64_t *)args->structureOutput;
+			uint32_t maxe = (args->structureOutputSize - 24) / 16, ne = 0;
+			uint64_t nseg = 0, longest = 0, total = 0, off = 0, curpa = 0, curlen = 0;
+			IOMemoryDescriptor * md = IOMemoryDescriptor::withAddressRange(va, len, kIODirectionInOut, current_task());
+
+			if (md == NULL) {
+				return kIOReturnNoMemory;
+			}
+			ret = md->prepare();
+			if (ret == kIOReturnSuccess) {
+				while (off < len) {
+					IOByteCount seglen = 0;
+					addr64_t pa = md->getPhysicalSegment(off, &seglen, kIOMemoryMapperNone);
+
+					if (pa == 0 || seglen == 0) {
+						break;
+					}
+					if (curlen != 0 && curpa + curlen == pa) {
+						curlen += seglen;
+					} else {
+						if (curlen != 0) {
+							nseg++;
+							total += curlen;
+							longest = curlen > longest ? curlen : longest;
+							if (ne < maxe) {
+								o[3 + 2 * ne] = curpa;
+								o[4 + 2 * ne] = curlen;
+								ne++;
+							}
+						}
+						curpa = pa;
+						curlen = seglen;
+					}
+					off += seglen;
+				}
+				if (curlen != 0) {
+					nseg++;
+					total += curlen;
+					longest = curlen > longest ? curlen : longest;
+					if (ne < maxe) {
+						o[3 + 2 * ne] = curpa;
+						o[4 + 2 * ne] = curlen;
+						ne++;
+					}
+				}
+				md->complete(kIODirectionInOut);
+			}
+			md->release();
+			o[0] = nseg;
+			o[1] = longest;
+			o[2] = total;
+			args->structureOutputSize = 24 + 16 * ne;
+		}
 		break;
 	default:
 		IOLog("LavenderGPU: request %u is not known here\n", selector);

@@ -37,6 +37,10 @@
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+#include <IOKit/IOSubMemoryDescriptor.h>
+extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);
+#endif
 #include <IOKit/system.h>
 #include <pexpert/pexpert.h>
 #include <libkern/c++/OSArray.h>
@@ -102,6 +106,10 @@ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
 static uint32_t sweet_scanout_used;             /* bit per slot, sweet_surface_lock */
 static uint32_t sweet_scanout_w[2], sweet_scanout_h[2];
 static int      sweet_scanout_enabled = -1;
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+static IOBufferMemoryDescriptor *sweet_scanout_reserved[SWEET_SCANOUT_SLOTS];
+static uint64_t sweet_scanout_reserved_pa[SWEET_SCANOUT_SLOTS];
+#endif
 
 void
 sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
@@ -110,6 +118,40 @@ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
 	sweet_scanout_h[0] = h1;
 	sweet_scanout_w[1] = w2;
 	sweet_scanout_h[1] = h2;
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	int slots = 0;
+	int enabled = 1;
+	PE_parse_boot_argn("sweetfb_reserve", &slots, sizeof(slots));
+	PE_parse_boot_argn("sweetfb_direct", &enabled, sizeof(enabled));
+	sweet_scanout_enabled = 0;
+	if (!enabled || slots <= 0) {
+		return;
+	}
+	if (slots > SWEET_SCANOUT_SLOTS) {
+		slots = SWEET_SCANOUT_SLOTS;
+	}
+	int reserved = 0;
+	for (int i = 0; i < slots; i++) {
+		if (sweet_scanout_reserved[i] == NULL) {
+			IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+			    SWEET_SCANOUT_SLOT, 0x00000000fffff000ull);
+			IOByteCount length = 0;
+			uint64_t pa = buffer != NULL ? buffer->getPhysicalSegment(0, &length, kIOMemoryMapperNone) : 0;
+			if (pa == 0 || pa > (1ull << 32) - SWEET_SCANOUT_SLOT || length < SWEET_SCANOUT_SLOT) {
+				OSSafeReleaseNULL(buffer);
+				break;
+			}
+			sweet_scanout_reserved[i] = buffer;
+			sweet_scanout_reserved_pa[i] = pa;
+			OSAddAtomic64(SWEET_SCANOUT_SLOT, (volatile SInt64 *)&sweet_surface_wired);
+		}
+		reserved++;
+	}
+	sweet_scanout_enabled = reserved != 0;
+	IOLog("SWEET SURF: scanout reserved %d/%d slots below 4 GiB (%u bytes each)\n",
+	    reserved, slots, SWEET_SCANOUT_SLOT);
+#endif
 }
 
 static bool
@@ -138,6 +180,11 @@ sweet_scanout_alloc_slot(void)
 	int slot = -1;
 	IOLockLock(sweet_surface_lock);
 	for (int i = 0; i < SWEET_SCANOUT_SLOTS; i++) {
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+		if (sweet_scanout_reserved[i] == NULL) {
+			continue;
+		}
+#endif
 		if (!(sweet_scanout_used & (1u << i))) {
 			sweet_scanout_used |= 1u << i;
 			slot = i;
@@ -337,6 +384,43 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
 	}
 	return s;
 }
+
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+/* 0384: a kernel-owned display surface in a reserved slot (contiguous, below 4 GB, 64-byte rows), or NULL */
+SweetSurface *
+sweet_surface_create_scanout(uint32_t width, uint32_t height, uint32_t pixelFormat)
+{
+	int slot = sweet_scanout_enabled > 0 ? sweet_scanout_alloc_slot() : -1;
+	SweetSurface *s = slot >= 0 ? sweet_surface_alloc() : NULL;
+
+	if (s == NULL) {
+		sweet_scanout_free_slot(slot);
+		return NULL;
+	}
+	s->width = width;
+	s->height = height;
+	s->bytesPerRow = (width * 4 + 255) & ~255u;
+	s->bytesPerElement = 4;
+	s->elementWidth = s->elementHeight = 1;
+	s->pixelFormat = pixelFormat;
+	s->allocSize = (uint32_t)round_page(s->bytesPerRow * height);
+	s->memory = s->allocSize <= SWEET_SCANOUT_SLOT ? IOSubMemoryDescriptor::withSubRange(sweet_scanout_reserved[slot], 0,
+	    s->allocSize, kIODirectionInOut) : NULL;
+	s->mapCache = kIOMapDefaultCache;
+	s->scanoutPhys = sweet_scanout_reserved_pa[slot];
+	s->scanoutSlot = slot;
+	if (s->memory != NULL) {
+		void *bytes = sweet_scanout_reserved[slot]->getBytesNoCopy();
+		bzero(bytes, s->allocSize);
+		sweet_dcache_clean((vm_offset_t)(uintptr_t)bytes, s->allocSize);
+	}
+	if (s->memory == NULL || !sweet_surface_publish(s)) {
+		s->release();           /* gives the slot back */
+		return NULL;
+	}
+	return s;
+}
+#endif
 
 mach_port_name_t
 sweet_surface_port_in_task(SweetSurface *s, task_t task)
@@ -849,6 +933,12 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 	if (ret == kIOReturnSuccess && s->memory == NULL && sweet_scanout_eligible(s)) {
 		int slot = sweet_scanout_alloc_slot();
 		if (slot >= 0) {
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+			IOBufferMemoryDescriptor *buffer = sweet_scanout_reserved[slot];
+			IOMemoryDescriptor *cmem = IOSubMemoryDescriptor::withSubRange(buffer, 0, s->allocSize,
+			    kIODirectionInOut);
+			uint64_t pa = sweet_scanout_reserved_pa[slot];
+#else
 			/*
 			 * Real RAM, physically contiguous and below 4 GiB (the display SMMU is
 			 * bypassed). A raw physical window outside the kernel's RAM maps as
@@ -865,18 +955,31 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			if (cmem != NULL) {
 				OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
 			}
+#endif
 			s->memory = cmem;
 			if (s->memory != NULL) {
 				s->scanoutPhys = pa;
 				s->scanoutSlot = slot;
 				s->mapCache = kIOMapDefaultCache;
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+				void *bytes = buffer->getBytesNoCopy();
+				bzero(bytes, s->allocSize);
+				sweet_dcache_clean((vm_offset_t)(uintptr_t)bytes, s->allocSize);
+#else
 				uintptr_t va = s->kernelAddress();
 				if (va != 0) {
 					bzero((void *)va, s->allocSize);
 				}
+#endif
 				if (!sweet_surface_publish(s)) {
 					ret = kIOReturnNoResources;
 				}
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+				else {
+					IOLog("SWEET SURF: reserved scanout slot %d id %u size %u\n",
+					    slot, s->id, s->allocSize);
+				}
+#endif
 			} else {
 				sweet_scanout_free_slot(slot);
 			}
