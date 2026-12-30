@@ -1,0 +1,188 @@
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index 287ff88..7b4f51d 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3553,110 +3553,89 @@ wlan_rails_on(void)
+ 		    *(volatile uint32_t *)(gicd + 0xc30));
+ 	}
+ 	/*
+-	 * 0769: ICFGR holds 16 interrupts per register, so ID 200 uses
+-	 * ICFGR12 (0xC30), not ICFGR6. The earlier builds left the
+-	 * SPI level-triggered and a pulsed RPM kick could be missed.
+-	 * The RPM negotiated GLINK with ABL before booting iOS, so
+-	 * its core is already OPENED and glink_core_rx_cmd_version()
+-	 * returns early on our VERSION without replying (0765-0767: the
+-	 * message is consumed, tx read == head, but no interrupt). Skip
+-	 * the version exchange and open the channel directly, as the
+-	 * Linux rpm-smd client does. The SPI is already Group1NS/edge,
+-	 * so the RPM OPEN_ACK interrupt latches in GICD_ISPENDR.
+-	 */
+-	/*
+-	 * 0770: do not send CH_OPEN. 0769 died right after the OPEN kick:
+-	 * the RPM answers that one and something in its handling (likely
+-	 * the duplicate remote open left by ABL) resets the SoC. If ABL
+-	 * left rpm_requests open with lcid 1, TX_DATA on lcid 1 is still
+-	 * routed to the rpm-smd server, so send the rail and clock
+-	 * requests directly. If the channel is closed at the RPM the
+-	 * requests are dropped harmlessly.
+-	 */
+-	/*
+-	 * 0782: SPMI probe of the PM660 LDOs (SID 1). 0781 showed that even a
+-	 * sleep-set-only request kills the SoC, so the RPM path is out. The
+-	 * audio/camera drivers access the PMIC directly over SPMI; read the
+-	 * WCN3990 rails the same way. Bases from mainline
+-	 * qcom_spmi-regulator: pm660 l5 0x4400 (CX, do not touch), l6 0x4500
+-	 * (1.3 V RFA), l9 0x4800 (1.8 V XO), l19 0x5200 (3.3 V CH0).
++	 * 0788: replicate Linux's glink-rpm bring-up (TWRP shows the working
++	 * system: rpm_requests lcid 1 rcid 2 on xprt smem OPENED/OPENED;
++	 * smem|rpm version 1 features 4). glink_smem_native probe zeroes tx
++	 * write_index and rx read_index before link_up, and
++	 * glink_core_link_up sends VERSION with versions[0] = version 1,
++	 * features 4 (TRACER_PKT_FEATURE). Our 0765-0767 VERSION carried
++	 * features 0 and never reset the indices. Wait for the reply through
++	 * the GIC edge (SPI 168 -> INTID 200, ICFGR12 edge), accept
++	 * VERSION_ACK / OPEN_ACK, and only with the channel OPENED send the
++	 * l5 vote (ldoa5 swen=1 uv=800000, the Xiaomi icnss value).
+ 	 */
++	rpm_wr32(rpm_tx_off + 4, 0);
++	rpm_wr32(rpm_rx_off, 0);
++	printf("SWEET RPM: 0788 reset tx %x %x rx %x %x\n",
++	    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4),
++	    rpm_rd32(rpm_rx_off), rpm_rd32(rpm_rx_off + 4));
++	wlan_wait(1500);
++	printf("SWEET RPM: 0788 send version 1:4\n");
++	rpm_cmd(0, 1, 4);
+ 	{
+-		vm_offset_t core = ml_io_map(WLAN_SPMI_CORE_PA, 0x1000);
+-		vm_offset_t cfg = ml_io_map(WLAN_SPMI_CFG_PA, 0x1000);
+-		static const uint16_t bases[4] = { 0x4400, 0x4500, 0x4800,
+-		    0x5200 };
+-		static const char *names[4] = { "l5", "l6", "l9", "l19" };
+-
+-		if (core == 0) {
+-			printf("SWEET RPM: SPMI core map failed\n");
+-		} else {
+-			printf("SWEET RPM: spmi version %x\n", wlan_rd(core, 0));
+-			for (unsigned k = 0; k < 4; k++) {
+-				uint16_t base = bases[k];
+-				uint16_t apid = wlan_spmi_apid(core, 1,
+-				    base >> 8);
+-				uint32_t owner = 0xffffffffu;
+-				uint8_t rev = 0, typ = 0, sub = 0, rng = 0;
+-				uint8_t set = 0, mode = 0, en = 0, pd = 0;
+-				int ok = 0;
+-
+-				if (apid != WLAN_SPMI_NO_APID) {
+-					if (cfg != 0) {
+-						owner = wlan_rd(cfg,
+-						    0x700u + 4u * apid);
+-					}
+-					ok = wlan_spmi_read(core, apid,
+-					    base + 0x01, &rev) == 0 &&
+-					    wlan_spmi_read(core, apid,
+-					    base + 0x04, &typ) == 0 &&
+-					    wlan_spmi_read(core, apid,
+-					    base + 0x05, &sub) == 0 &&
+-					    wlan_spmi_read(core, apid,
+-					    base + 0x40, &rng) == 0 &&
+-					    wlan_spmi_read(core, apid,
+-					    base + 0x41, &set) == 0 &&
+-					    wlan_spmi_read(core, apid,
+-					    base + 0x45, &mode) == 0 &&
+-					    wlan_spmi_read(core, apid,
+-					    base + 0x46, &en) == 0 &&
+-					    wlan_spmi_read(core, apid,
+-					    base + 0x48, &pd) == 0;
+-				}
+-				printf("SWEET RPM: spmi %s apid %u own %x ok %d "
+-				    "rev %x typ %x sub %x rng %x set %x mode %x "
+-				    "en %x pd %x\n", names[k], apid, owner, ok,
+-				    rev, typ, sub, rng, set, mode, en, pd);
++		unsigned w;
++		uint32_t pend = 0;
++
++		for (w = 0; w < 300; w++) {
++			pend = *(volatile uint32_t *)(gicd + 0x218);
++			if ((pend & RPM_GIC_BIT) != 0) {
++				break;
++			}
++			wlan_wait(1);
++		}
++		printf("SWEET RPM: 0788 ver wait %u pend %x\n", w, pend);
++		if ((pend & RPM_GIC_BIT) != 0) {
++			*(volatile uint32_t *)(gicd + 0x298) =
++			    RPM_GIC_BIT;
++			wlan_mb();
++			rpm_poll();
++			printf("SWEET RPM: 0788 poll ver %u\n", rpm_ver);
++		}
++	}
++	if (rpm_ver) {
++		uint8_t open[32];
++		uint32_t name_len = sizeof(RPM_CHAN);
++		uint32_t olen = (8 + name_len + 7) & ~7u;
++		unsigned w;
++		uint32_t pend;
++
++		memset(open, 0, sizeof(open));
++		open[0] = 2;           /* CMD_OPEN */
++		open[2] = (uint8_t)RPM_LCID;
++		open[4] = (uint8_t)name_len;
++		memcpy(open + 8, RPM_CHAN, name_len);
++		printf("SWEET RPM: 0788 open %s (%u bytes)\n", RPM_CHAN,
++		    olen);
++		wlan_wait(1500);
++		(void)rpm_tx(open, olen, NULL, 0);
++		for (w = 0; w < 300 && !rpm_open; w++) {
++			pend = *(volatile uint32_t *)(gicd + 0x218);
++			if ((pend & RPM_GIC_BIT) != 0) {
++				*(volatile uint32_t *)(gicd + 0x298) =
++				    RPM_GIC_BIT;
++				wlan_mb();
++				printf("SWEET RPM: 0788 open irq %u\n", w);
++				rpm_poll();
++			}
++			if (!rpm_open) {
++				wlan_wait(1);
+ 			}
+-			printf("SWEET RPM: spmi done\n");
+ 		}
++		printf("SWEET RPM: 0788 open state %u\n", rpm_open);
+ 	}
+-	/*
+-	 * 0787: is any RPM reply fatal, or only the effect of a vote? Send
+-	 * a request for a resource type the RPM cannot know ("xxxx", id 0):
+-	 * the rpm-smd server still has to answer (error ack). If the board
+-	 * survives, replies are harmless and the earlier deaths came from
+-	 * the vote's hardware effect; if it dies, ANY RPM reply kills.
+-	 * Marks pause 1.5 s so the sweetlog flusher persists them.
+-	 */
+-	printf("SWEET RPM: 0787 start\n");
+-	wlan_wait(1500);
+-	{
+-		uint32_t k[1] = { RPM_KEY_UV };
+-		uint32_t v[1] = { 0 };
+-		boolean_t sent;
++	if (rpm_open) {
++		uint32_t k1[2] = { RPM_KEY_SWEN, RPM_KEY_UV };
++		uint32_t v1[2] = { 1, 800000 };
+ 
+-		sent = rpm_request_ex(0x78787878u, 0, RPM_SET_ACTIVE,
+-		    k, v, 1);
+-		printf("SWEET RPM: 0787 req sent %d tx %x %x\n", sent,
+-		    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4));
+ 		wlan_wait(1500);
+-		printf("SWEET RPM: 0787 alive 1 tx %x %x\n",
++		printf("SWEET RPM: 0788 voting l5\n");
++		(void)rpm_request(5, RPM_SET_ACTIVE, k1, v1, 2);
++		printf("SWEET RPM: 0788 l5 vote sent tx %x %x\n",
+ 		    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4));
+ 		wlan_wait(1500);
+-		printf("SWEET RPM: 0787 alive 2\n");
++		printf("SWEET RPM: 0788 alive after vote\n");
+ 		wlan_wait(1500);
+-		printf("SWEET RPM: 0787 alive 3\n");
++		printf("SWEET RPM: 0788 alive 2\n");
+ 	}
+ 	printf("SWEET RPM: end\n");
+ }
