@@ -14,6 +14,7 @@ source file, so that someone else can repeat them.
 | Keychain (AppleKeyStore key wrap, patch `0605`) | verified: `bluetoothd` stays up |
 | BlueTool stand-in (step 5) | verified: `boot` and `init` answered, `bluetoothd` opens the port |
 | HCI through the port | standard init commands answered; `bluetoothd` closes the port after `0x0c31` |
+| HCI compatibility (patch `0606`) | built, **not yet tested** |
 
 ## Hardware
 
@@ -50,7 +51,8 @@ Build XNU as usual ([BUILD.md](BUILD.md)). Build the shim with the usual command
 | --- | --- |
 | `lavbt=1..3` | bring-up stages for diagnosis, see the header of `lavender_bt.c` |
 | `lavbt=4` | firmware, then serve the controller to iOS as `com.apple.uart.bluetooth` |
-| `lavbtdelay=S` | seconds after boot (default 8 for `lavbt=4`, 30 otherwise) |
+| `lavbtdelay=S` | seconds after boot (default 2 for `lavbt=4`, 30 otherwise) |
+| `lavbtcompat=0..2` | correct HCI replies for `bluetoothd`: 0 off, 1 standard commands, 2 (default) Broadcom ones too |
 
 ### 3. Phone: the environment of `bluetoothd`
 
@@ -109,7 +111,6 @@ In the live log ([SSH.md](SSH.md) for access):
 ## Not done
 
 - The controller has the firmware's default address (`39:90:21:64:07:00`), not the phone's own.
-- Broadcom vendor commands sent by `bluetoothd` may need answers from the kernel.
 - 115200 baud only: not enough for audio.
 
 Research on the iOS side of the transport comes from the bergamota port's notes.
