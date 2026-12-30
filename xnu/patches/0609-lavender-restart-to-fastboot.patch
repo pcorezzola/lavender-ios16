@@ -1,0 +1,70 @@
+From: port_ios lavender
+Subject: [PATCH 0609] lavender: restart into fastboot on request
+
+sysctl debug.lav_fastboot=1 makes the next reboot(2) leave the bootloader
+restart reason in IMEM and reset through PSCI.
+
+---
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -8,6 +8,8 @@
+ #if defined(SWEET)
+ #include <IOKit/IOCPU.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <sys/sysctl.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <arm64/proc_reg.h>
+@@ -38,6 +40,37 @@
+ 	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+ 	    "x14", "x15", "x16", "x17", "cc", "memory");
+ 	return (int32_t)x0;
++}
++
++/*
++ * Restart into fastboot on request: userland/reboot/lavreboot sets
++ * debug.lav_fastboot and calls reboot(2). ABL reads the reason from IMEM, as
++ * shim/shim.c does when a boot fails. Other restarts are left as they were.
++ */
++#define LAV_IMEM_PAGE           0x146bc000ULL   /* 16 KiB page of the word */
++#define LAV_IMEM_REASON         0x365cULL       /* 0x146bf65c */
++#define LAV_REASON_BOOTLOADER   0x77665500U
++
++static int lav_fastboot;
++SYSCTL_INT(_debug, OID_AUTO, lav_fastboot, CTLFLAG_RW | CTLFLAG_LOCKED,
++    &lav_fastboot, 0, "restart into fastboot");
++static volatile uint32_t *lav_reason;
++
++static int
++lav_halt_restart(unsigned int type)
++{
++	if (type != kPERestartCPU || !lav_fastboot) {
++		return -1;
++	}
++	printf("LAV: restarting into fastboot\n");
++	*lav_reason = LAV_REASON_BOOTLOADER;
++	__asm__ volatile("dsb sy" ::: "memory");
++	register uint64_t x0 __asm__("x0") = 0x84000009ULL;     /* PSCI SYSTEM_RESET */
++	__asm__ volatile("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "x4", "x5",
++	    "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++	    "x16", "x17", "cc", "memory");
++	printf("LAV: PSCI SYSTEM_RESET returned %d\n", (int)x0);
++	return -1;
+ }
+ 
+ class SweetCPU : public IOCPU {
+@@ -132,6 +165,12 @@
+ 	IOLog("SWEET CPU: requested=%u selected=%u (limit=%u)\n",
+ 	    requested, topology->num_cpus, SWEET_SMP_MAX_CPUS);
+ 
++	vm_offset_t imem = ml_io_map(LAV_IMEM_PAGE, 0x4000);
++	if (imem != 0) {
++		lav_reason = (volatile uint32_t *)(imem + LAV_IMEM_REASON);
++		PE_halt_restart = lav_halt_restart;
++	}
++
+ 	uint64_t deadline;
+ 	nanoseconds_to_deadline(10 * NSEC_PER_SEC, &deadline);
+ 	while (__atomic_load_n(&sweet_cpus_registered, __ATOMIC_ACQUIRE) != topology->num_cpus) {
