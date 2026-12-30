@@ -1,0 +1,83 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index f99b362..c7004b3 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -6247,17 +6247,12 @@ cam_f6d_s5kgm1(void)
+ 	(void)cam_i2c_wr16(0x10u, 0x0114u, 0x0300u); /* 4-lane */
+ 	/* 4x line_length_pck (0x09d0 -> 0x2740) to eliminate WM0 UB overflow (bus=0),
+ 	 * and 2x frame_length_lines (0x0330 -> 0x0660) so 0x0202=0x0640 fits cleanly. */
+-	/* Revert to 1112's winning sensor config (0x0310=0x5B, 0x0342=0x9D00), which gave
+-	 * irq0=0x120, irq1=0x20000000, ispif=0x0000e000, p0=3750016 (exact 15 MB)!
+-	 * Also match 720p's 0x0d00=0x0100, 0x0d02=0x0001 to see if they cause the
+-	 * deterministic mid-row RAW10 phase shifts at col=2650/3050. */
+-	(void)cam_i2c_wr16(0x10u, 0x0d00u, 0x0100u);
+-	(void)cam_i2c_wr16(0x10u, 0x0d02u, 0x0001u);
++	/* Restore 1115 config (0x0d00/0x0d02 didn't change the col=2600/3050 jump). */
+ 	(void)cam_i2c_wr16(0x10u, 0x0310u, 0x005Bu);
+ 	(void)cam_i2c_wr16(0x10u, 0x0342u, 0x9D00u);
+ 	(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0180u);
+ 	(void)cam_i2c_wr16(0x10u, 0x0204u, 0x0040u);
+-	printf("SWEET CAM: F6d: S5KGM1 init+4000x3000 (12MP d00=0100 d02=0001 op_pll=0x5b) written\n");
++	printf("SWEET CAM: F6d: S5KGM1 init+4000x3000 (12MP transition dump) written\n");
+ 
+ 	if (cam_domain_power_up() != 0) {
+ 		printf("SWEET CAM: F6d: camss_top failed\n");
+@@ -6432,50 +6427,15 @@ cam_f6d_s5kgm1(void)
+ 	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
+ 
+ 	if (no0 >= 3000000u) {
+-		unsigned off, p, k, n;
+-		for (k = 0u; k < 8u; k++) {
+-			static const unsigned pts[8] = {
+-				0u, 1280u, 2560u, 4990u, 5000u, 5120u, 9990u, 10000u
+-			};
+-			off = pts[k];
+-			printf("SWEET CAM: F6d: @%5u:", off);
+-			for (n = 0u; n < 15u; n++) {
+-				printf(" %02x", *(volatile uint8_t *)(va + off + n));
+-			}
+-			printf("\n");
+-		}
+-		/* Find exact byte offsets where RAW10 5-byte LSB phase changes! */
+-		{
+-			int prev_p = -1;
+-			unsigned found = 0u;
+-			for (off = 0u; off + 200u < 60000u && found < 16u; off += 50u) {
+-				unsigned sum_d[5] = { 0, 0, 0, 0, 0 };
+-				unsigned best_p = 0u, best_v = 0u, second_v = 0u;
+-				for (n = 0u; n < 40u; n++) {
+-					for (p = 0u; p < 5u; p++) {
+-						uint8_t b0 = *(volatile uint8_t *)(va + off + n * 5u + p);
+-						uint8_t b1 = *(volatile uint8_t *)(va + off + (n + 1u) * 5u + p);
+-						unsigned d = (b0 > b1) ? (b0 - b1) : (b1 - b0);
+-						sum_d[p] += d;
+-					}
+-				}
+-				for (p = 0u; p < 5u; p++) {
+-					if (sum_d[p] > best_v) {
+-						second_v = best_v;
+-						best_v = sum_d[p];
+-						best_p = p;
+-					} else if (sum_d[p] > second_v) {
+-						second_v = sum_d[p];
+-					}
+-				}
+-				if (best_v > second_v * 3u && best_v > 400u) {
+-					if ((int)best_p != prev_p) {
+-						printf("SWEET CAM: F6d: LSB phase %d->%u at off=%u (row=%u col=%u)\n",
+-						    prev_p, best_p, off, off / 5000u, off % 5000u);
+-						prev_p = (int)best_p;
+-						found++;
+-					}
++		unsigned base, n, r;
++		static const unsigned win[4] = { 2580u, 5220u, 7980u, 12960u };
++		for (r = 0u; r < 4u; r++) {
++			for (base = win[r]; base < win[r] + 150u; base += 25u) {
++				printf("SWEET CAM: F6d: %5u:", base);
++				for (n = 0u; n < 25u; n++) {
++					printf(" %02x", *(volatile uint8_t *)(va + base + n));
+ 				}
++				printf("\n");
+ 			}
+ 		}
+ 	}
