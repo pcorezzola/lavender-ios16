@@ -3368,6 +3368,29 @@ cam_csiphy0_start_2lane(vm_offset_t p, uint32_t settle)
 	cam_csiphy0_cfg_variant(p, 0x200u, 0x85u, 0x02u, settle);
 }
 
+static void
+cam_csiphy0_start_4lane(vm_offset_t p, uint32_t settle)
+{
+	cam_wr(p, 0x800u, 0x1u);
+	cam_wait(6);
+	cam_wr(p, 0x800u, 0x0u);
+	cam_wr(p, 0x814u, 0x0u);
+	cam_wr(p, 0x818u, 0x1u);                  /* ctrl6: PWRDN_B */
+	cam_wr(p, 0x81Cu, 0x02u);                 /* ctrl7 */
+	cam_csiphy0_lane_2ph(p, 0x000u, settle, 0);
+	cam_csiphy0_lane_2ph(p, 0x200u, settle, 0);
+	cam_csiphy0_lane_2ph(p, 0x400u, settle, 0);
+	cam_csiphy0_lane_2ph(p, 0x600u, settle, 0);
+	cam_csiphy0_lane_2ph(p, 0x700u, settle, 1);
+	cam_wr(p, 0x814u, 0xD5u);                 /* clk + lanes 0..3 */
+	for (unsigned k = 0; k < 11u; k++) {
+		cam_wr(p, 0x858u + 4u * k, 0xFFu);
+	}
+	cam_wr(p, 0x828u, 0x01u);
+	cam_wait(1);
+	cam_wr(p, 0x828u, 0x00u);
+}
+
 /* 1054: official register tables extracted from
  * libmmcamera_lavender_s5k5e8_ofilm_i.so (Redmi Note 7 lavender). */
 struct cam_s5k_reg {
@@ -5663,9 +5686,15 @@ cam_f6c_ov13855(void)
 	/* CSIPHY2 clk mux -> CSID2 */
 	v = cam_rd(camss, 0x128u);
 	cam_wr(camss, 0x128u, (v & ~0xFu) | 2u);
-	/* Configure CSIPHY2 v3.5 for 4-lane (reuse helper with base = phy2) */
-	cam_csiphy0_start_2lane(phy2, 0x14u);
-	cam_csiphy0_cfg_variant(phy2, 0x200u, 0xD5u, 0x02u, 0x14u); /* 4 lanes */
+	/* Configure CSIPHY2 v3.5 for all 4 data lanes (0x000..0x600) + clk (0x700) */
+	cam_csiphy0_start_4lane(phy2, 0x14u);
+	printf("SWEET CAM: F6c: mux128 %08x->%08x phy2 c5 %02x c6 %02x c7 %02x l0 %02x l1 %02x l2 %02x l3 %02x ck %02x\n",
+	    v, cam_rd(camss, 0x128u),
+	    cam_rd(phy2, 0x814u) & 0xFFu, cam_rd(phy2, 0x818u) & 0xFFu,
+	    cam_rd(phy2, 0x81Cu) & 0xFFu,
+	    cam_rd(phy2, 0x000u) & 0xFFu, cam_rd(phy2, 0x200u) & 0xFFu,
+	    cam_rd(phy2, 0x400u) & 0xFFu, cam_rd(phy2, 0x600u) & 0xFFu,
+	    cam_rd(phy2, 0x700u) & 0xFFu);
 
 	/* CSID2 reset + 4-lane sensor mode + phy_sel=2 */
 	cam_wr(csid2, 0x10u, 0x7FFFu);
@@ -5678,6 +5707,9 @@ cam_f6c_ov13855(void)
 	cam_wr(csid2, 0x08u, 0x20000Fu);  /* phy_sel=2 */
 	cam_wr(csid2, 0x14u, 0x2Bu);      /* RAW10 */
 	cam_wr(csid2, 0x24u, 0x23u);
+	printf("SWEET CAM: F6c: csid2 v %08x cc0 %08x cc1 %08x lut %08x cid0 %08x\n",
+	    cam_rd(csid2, 0x00u), cam_rd(csid2, 0x04u), cam_rd(csid2, 0x08u),
+	    cam_rd(csid2, 0x14u), cam_rd(csid2, 0x24u));
 
 	/* ISPIF RDI0 <- CSID2 */
 	cam_wr(ispif, CAM_ISPIF_RST_CMD, CAM_ISPIF_RST_MASK);
