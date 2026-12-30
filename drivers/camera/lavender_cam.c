@@ -6268,8 +6268,8 @@ cam_f6d_s5kgm1(void)
 	}
 	cam_vfe_clk_576();
 	cam_rcg_on(CAM_MMCC_VFE0_CLK_SRC, CAM_CFG_VFE0_576MHZ);
-	cam_rcg_on(CAM_MMCC_CSI0_CLK_SRC, CAM_CFG_CSI0_200MHZ);
-	cam_rcg_on(CAM_MMCC_CSIPHY_SRC, CAM_CFG_CSI0_200MHZ);
+	cam_rcg_on(CAM_MMCC_CSI0_CLK_SRC, 0x0503u); /* 300 MHz (GPLL0/2) for 5000 B/line */
+	cam_rcg_on(CAM_MMCC_CSIPHY_SRC, 0x0503u);
 	cam_rcg_on(0x3030u, CAM_CFG_CSI0_200MHZ); /* csi1phytimer_clk_src */
 	(void)cam_branch_on(0x3668u);
 	(void)cam_branch_on(0x36a8u);
