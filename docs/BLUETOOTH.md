@@ -11,7 +11,8 @@ source file, so that someone else can repeat them.
 | Firmware download (`lavbt=3`) | verified: HCI 5.0, patch version `0x0200` |
 | Kernel control and ADT `bluetooth` node (`lavbt=4`) | control registers; no client connected yet |
 | `bluetoothd` environment on the phone (step 3) | verified: `bluetoothd` no longer crashes |
-| Keychain (AppleKeyStore key wrap, patch `0605`) | built, **not yet tested**; without it `bluetoothd` quits with `LeSecurityManager hit a keychain problem` |
+| Keychain (AppleKeyStore key wrap, patch `0605`) | verified: `bluetoothd` stays up |
+| BlueTool stand-in (step 5) | built, **not yet tested** |
 
 ## Hardware
 
@@ -80,6 +81,20 @@ On the unit used for the port, the first attempt edited the LaunchDaemons file b
 Patch `0605` lets securityd save keys. There is no Secure Enclave and no passcode, so **keychain items are then
 readable from the disk**, Wi-Fi passwords included. Do not keep sensitive credentials on such a phone.
 
+### 5. BlueTool
+
+`bluetoothd` asks `/usr/sbin/BlueTool` to boot the chip before it opens the port. The stock tool only knows
+Broadcom controllers. [`userland/bluetooth`](../userland/bluetooth) is a stand-in that answers "done", because the
+kernel already loaded the firmware:
+
+```bash
+userland/bluetooth/build.sh out                       # on macOS with Xcode
+tools/bt-phone-setup.sh bluetool out/BlueTool         # keeps Apple's as BlueTool.orig; then reboot
+```
+
+It logs what it is asked in `/var/tmp/bluetool-stub.log`. `restore` puts Apple's binary back. Not yet tested on
+this phone.
+
 ## Checking
 
 In the live log ([SSH.md](SSH.md) for access):
@@ -93,7 +108,6 @@ In the live log ([SSH.md](SSH.md) for access):
 
 ## Not done
 
-- `/usr/sbin/BlueTool` runs Broadcom scripts that this controller does not know. Probably needs a replacement.
 - The controller has the firmware's default address (`39:90:21:64:07:00`), not the phone's own.
 - Broadcom vendor commands sent by `bluetoothd` may need answers from the kernel.
 - 115200 baud only: not enough for audio.

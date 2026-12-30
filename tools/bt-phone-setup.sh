@@ -5,7 +5,9 @@
 #
 #   tools/bt-phone-setup.sh status    show the current environment of bluetoothd
 #   tools/bt-phone-setup.sh apply     back the plist up and add the two variables
-#   tools/bt-phone-setup.sh restore   put the backed-up plist back
+#   tools/bt-phone-setup.sh bluetool FILE  install the BlueTool stand-in
+#                                     (userland/bluetooth/build.sh builds it)
+#   tools/bt-phone-setup.sh restore   put the plist and BlueTool back
 #
 # SWEET_PHONE (default root@192.168.7.2), SWEET_SSH_KEY (default
 # ~/.ssh/id_ed25519_lavender), PYTHON (default python3).
@@ -52,6 +54,8 @@ for k in sorted(env):
 EOF
 }
 
+TOOL=/usr/sbin/BlueTool
+
 fetch() { phone "cat $PLIST" > "$TMP/current.plist"; }
 
 case ${1:-} in
@@ -71,14 +75,23 @@ apply)
 	install_plist "$TMP/new.plist"
 	echo "applied; reboot the phone"
 	;;
+bluetool)
+	[ -s "${2:-}" ] || { echo "usage: $0 bluetool FILE" >&2; exit 2; }
+	sum=$(sha256sum < "$2" | cut -d' ' -f1)
+	# .orig is written once, so it stays Apple's binary.
+	phone "[ -e $TOOL.orig ] || cp -p $TOOL $TOOL.orig"
+	phone "set -e; cat > $TOOL.tmp; [ \$(sha256sum < $TOOL.tmp | cut -d' ' -f1) = $sum ]; chown root:wheel $TOOL.tmp; chmod 755 $TOOL.tmp; mv $TOOL.tmp $TOOL; sync" < "$2"
+	echo "installed; reboot the phone"
+	;;
 restore)
+	phone "if [ -s $TOOL.orig ]; then cp -p $TOOL.orig $TOOL.tmp && mv $TOOL.tmp $TOOL; fi"
 	phone "[ -s $BACKUP ]" || { echo "no backup at $BACKUP on the phone" >&2; exit 1; }
 	phone "cat $BACKUP" > "$TMP/backup.plist"
 	install_plist "$TMP/backup.plist"
 	echo "restored; reboot the phone"
 	;;
 *)
-	echo "usage: $0 status|apply|restore" >&2
+	echo "usage: $0 status|apply|bluetool FILE|restore" >&2
 	exit 2
 	;;
 esac
