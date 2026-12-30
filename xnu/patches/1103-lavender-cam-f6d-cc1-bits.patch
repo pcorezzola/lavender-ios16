@@ -1,0 +1,69 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 48525c1..6cb7501 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -6336,44 +6336,41 @@ cam_f6d_s5kgm1(void)
+ 		(void)cam_branch_on(0x30D4u); /* csi0_rdi */
+ 		(void)cam_branch_on(0x3730u); /* cphy_csid0 */
+ 		printf("SWEET CAM: F6d: mux124 def=%08x\n", v_m124);
+-		for (p = 0u; p < 5u; p++) {
++		/* Exhaustive single-bit sweep of CSID0 cc1 (0x08, mask 0x003fffff) for phy1! */
++		(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0000u);
++		(void)cam_i2c_wr16(0x10u, 0x0114u, 0x0100u); /* 2-lane */
++		cam_wait(15);
++		cam_wr(camss, 0x124u, 0x00u);
++		cam_csiphy0_start_2lane(phy1, 0x14u);
++		(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0100u);
++		for (p = 4u; p < 22u; p++) {
++			uint32_t cc1 = (1u << p) | 0x0Fu;
+ 			uint32_t tot, ecc, crc, cst;
+-			(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0000u);
+-			(void)cam_i2c_wr16(0x10u, 0x0114u, sw_2l[p] ? 0x0100u : 0x0300u);
+-			cam_wait(15);
+-			cam_wr(camss, 0x124u, sw_m[p]);
+-			if (sw_2l[p]) {
+-				cam_csiphy0_start_2lane(phy1, sw_s[p]);
+-			} else {
+-				cam_csiphy0_start_4lane(phy1, sw_s[p]);
+-			}
+ 			cam_wr(csid0, 0x10u, 0x7FFFu);
+-			for (k = 0; k < 100u; k++) {
++			for (k = 0; k < 50u; k++) {
+ 				if (cam_rd(csid0, 0x6Cu) & (1u << 11)) { break; }
+ 				cam_wait(1);
+ 			}
+ 			cam_wr(csid0, 0x64u, cam_rd(csid0, 0x6Cu));
+-			cam_wr(csid0, 0x04u, sw_cc0[p]);
+-			cam_wr(csid0, 0x08u, sw_cc1[p]);
++			cam_wr(csid0, 0x04u, 0x00032101u);
++			cam_wr(csid0, 0x08u, cc1);
+ 			cam_wr(csid0, 0x14u, 0x2Bu);
+ 			cam_wr(csid0, 0x24u, 0x23u);
+-			(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0100u);
+-			cam_wait(150);
++			cam_wait(100);
+ 			tot = cam_rd(csid0, 0x98u);
+ 			ecc = cam_rd(csid0, 0x9Cu);
+ 			crc = cam_rd(csid0, 0xA0u);
+ 			cst = cam_rd(csid0, 0x6Cu);
+-			printf("SWEET CAM: F6d: p%u m=%02x 2l=%u s=%02x cc0=%08x cc1=%08x csid0 tot=%08x ecc=%08x crc=%08x st=%08x phy1 %02x %02x %02x %02x %02x %02x %02x %02x\n",
+-			    p, sw_m[p], sw_2l[p], sw_s[p], sw_cc0[p], sw_cc1[p],
+-			    tot, ecc, crc, cst,
+-			    cam_rd(phy1, 0x8B0u) & 0xFFu, cam_rd(phy1, 0x8B4u) & 0xFFu,
+-			    cam_rd(phy1, 0x8B8u) & 0xFFu, cam_rd(phy1, 0x8BCu) & 0xFFu,
+-			    cam_rd(phy1, 0x8C0u) & 0xFFu, cam_rd(phy1, 0x8C4u) & 0xFFu,
+-			    cam_rd(phy1, 0x8C8u) & 0xFFu, cam_rd(phy1, 0x8CCu) & 0xFFu);
+-			if (tot != 0u || ecc != 0u || crc != 0u) {
++			if (tot != 0u || ecc != 0u || crc != 0u || (cst & ~0x800u) != 0u) {
++				printf("SWEET CAM: F6d: HIT b%u cc1=%08x tot=%08x ecc=%08x crc=%08x st=%08x\n",
++				    p, cc1, tot, ecc, crc, cst);
+ 				break;
+ 			}
++			if (p == 21u) {
++				printf("SWEET CAM: F6d: cc1 bits 4..21 all 0\n");
++			}
+ 		}
++		(void)sw_cc0; (void)sw_cc1; (void)sw_m; (void)sw_2l; (void)sw_s;
+ 		cam_branch_off(0x3730u);
+ 		cam_branch_off(0x30D4u);
+ 		cam_branch_off(0x30E4u);
