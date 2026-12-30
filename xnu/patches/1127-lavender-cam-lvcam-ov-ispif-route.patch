@@ -1,0 +1,19 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index b7137d5..b2bd32a 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -6998,8 +6998,13 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
+ 	cam_wr(csid2, 0x24u, 0x23u);
+ 	cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
+ 	cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
+-	cam_wr(vfe, 0x58u, 1u);
++	/* Re-write ISPIF VFE0 routing after CSID2 relock: 1126 showed INSEL=0 and
++	 * RDICID0=0 even after the earlier setup. */
++	cam_wr(ispif, CAM_ISPIF_VFE0_CTRL0, 1u << 6);
++	cam_wr(ispif, CAM_ISPIF_VFE0_INSEL, (2u << 4));
++	cam_wr(ispif, CAM_ISPIF_VFE0_RDICID0, 1u);
+ 	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFDFFu);
++	cam_wr(vfe, 0x58u, 1u);
+ 	for (i = 0; i < 400u; i++) {
+ 		s0 = cam_rd(vfe, 0x6Cu);
+ 		s1 = cam_rd(vfe, 0x70u);
