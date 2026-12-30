@@ -11,7 +11,7 @@ source file, so that someone else can repeat them.
 | Firmware download (`lavbt=3`) | verified: HCI 5.0, patch version `0x0200` |
 | Kernel control and ADT `bluetooth` node (`lavbt=4`) | control registers; no client connected yet |
 | `bluetoothd` environment on the phone (step 3) | verified: `bluetoothd` no longer crashes |
-| Keychain (AppleKeyStore key wrap) | **missing**: `bluetoothd` quits with `LeSecurityManager hit a keychain problem` |
+| Keychain (AppleKeyStore key wrap, patch `0605`) | built, **not yet tested**; without it `bluetoothd` quits with `LeSecurityManager hit a keychain problem` |
 
 ## Hardware
 
@@ -74,6 +74,11 @@ not disturbed.
 
 On the unit used for the port, the first attempt edited the LaunchDaemons file by hand (no effect); its backup is
 `/var/root/com.apple.bluetoothd.plist.before-bt-2026-12-30`.
+
+### 4. Keychain
+
+Patch `0605` lets securityd save keys. There is no Secure Enclave and no passcode, so **keychain items are then
+readable from the disk**, Wi-Fi passwords included. Do not keep sensitive credentials on such a phone.
 
 ## Checking
 
