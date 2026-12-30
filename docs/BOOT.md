@@ -145,3 +145,12 @@ To get back to TWRP, flash `twrp-3.7.0_9-0-lavender.img` to `recovery` from fast
 - `SWEET AKS: securityd sel 10 … -> 0xe00002c7` — `WrapKey` is not implemented in the AKS stub; `kIOReturnUnsupported`.
 - `CRASH driverkitd` — known userspace crash; it does not stop the boot.
 - `CODE SIGNING: cs_validate_page … no hash to validate` — expected with the unsealed root; not fatal.
+
+## Restarting a running iOS into fastboot
+
+Status: built, **not yet tested on a phone**.
+
+With kernel patch `0609`, `lavreboot` (built by `userland/reboot/build.sh`, copied by
+hand to `/usr/local/bin/lavreboot` on the phone) restarts into fastboot. From the PC:
+`tools/phone-fastboot.sh`. A normal restart is not changed, and a hung phone still
+needs the keys. The phone is shared: only do this when your own test is over.
