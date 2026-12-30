@@ -77,6 +77,12 @@ All dates are 2026-11-19 unless noted. This is the lavender-specific delta on to
 
 - **The iOS brightness slider drives the real panel.** `AppleARMBacklight` with `IODisplayParameters` (patch `0379`) makes CoreBrightness send levels, and the kernel writes them to the PM660L WLED over SPMI (`0376`, floor `0380`). Enable with `sweetbl=1`; see `docs/BRIGHTNESS.md`.
 
+## Speaker audio (2026-12-29)
+
+- **A 1 kHz tone was heard on the speaker** (audio shim `0582`). The amplifier is a MAX98937 on I2C6 `0x3a` fed by Primary MI2S RX (`0x1000`), not the PM660L codec. The last two obstacles were in the LPASS SMMU: the PCM buffer must be IOVA `0x10000000` through SID 1, and its page-table entries need `AP=01`.
+- `/dev/lavender-audio` (raw 48 kHz stereo S16LE) was created by `0583`; patch `0584` joins the driver with the GPU series. See `docs/AUDIO.md`.
+- **iOS ringtones play** (shim `0404`, confirmed by ear in Settings > Sounds): the HAL plug-in `userland/audio/LavenderAudio.driver` feeds `/dev/lavender-audio` and `mediaserverd` stays up.
+
 ## Rejected variants
 
 - `0192b` with a 1 s `CMD6_BUSY_TIMEOUT_NS` wait: CI run `44636855966`, kernel `2a6b542159cf5f314d907edddc7f7af96311e89c6cfcd11a24af7dcb56130d8b`. It stopped at `cc_fips_test`, earlier than the 30 s version. The 30 s timeout is the working one.

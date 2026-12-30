@@ -1,5 +1,48 @@
 # Audio
 
+Status 2026-12-29: **iOS ringtones and alerts play on the speaker**, through the HAL plug-in in
+[`userland/audio`](../userland/audio/README.md). (1 kHz tone heard with audio shim `0582`; `/dev/lavender-audio` created by `0583`.) Patch `0584` carries the final driver on top of the GPU series.
+
+## How it works
+
+| Piece | Value |
+| --- | --- |
+| Amplifier | MAX98937 (`0x0600` = `43`), I2C6 `0x3a`, bit-banged on gpio22/23 |
+| Digital audio | AFE Primary MI2S RX, port `0x1000`: gpio12 clock, gpio13 word select, gpio14 data out, gpio15 data in |
+| ADSP | firmware from the modem partition, loaded through TrustZone; GLINK `apr_audio_svc`; AFE, ADM, ASM |
+| PCM buffer | 4 x 16 KiB at IOVA `0x10000000`, `pool=3`, `high=1` (SID 1), with the real map handle |
+| LPASS SMMU | `0x05100000`, context bank 0, stage 1; PTEs `0x643`/`0x641` (`AP=01`, RW EL0+EL1) |
+| Userland | `/dev/lavender-audio`, 48 kHz, 2 channels, S16LE; up to four buffers are queued in the ADSP, then writes block |
+
+Boot-args: `lavaud=14` (full bring-up), `lavaudforce=1` (reload the ADSP), `lavaudchime=1` (1 s test tone;
+silent without it), `lavauddelay=S` (default 25). The whole boot command line is limited to 607 bytes.
+
+## Do not
+
+- read `SMR[16..31]` of the LPASS SMMU (hangs the bus) or context bank 14 (hangs the thread);
+- use `S2CR` BYPASS (it reads back as FAULT);
+- write with `high=0` and a physical address (freezes the phone);
+- map the 12 MB of the TLMM, or use the RPM GLINK/PM660 S4 vote from the audio driver.
+
+## Differences between 0584 and the tested 0583
+
+- DMA buffers are allocated below 4 GB, as `0350` does for the eMMC, USB and GPU: the audio shims ran with
+  1 GB of RAM and this build uses 3.5 GB.
+- The RPM message RAM, SMEM APPS<->RPM and PM660 S4 probes are not run, and `sweet_spmi.c` is unchanged:
+  the BIMC vote, the keys and the brightness use those buses.
+- The four-buffer queue replaced the single buffer of the first `0584`. The ringtones were heard with the single
+  buffer (shim `0404`); the queue is built (shim `0405`) but not tested on the phone yet.
+- The bring-up thread runs below the user interface, and nothing is logged per write once the device is ready.
+
+## Missing
+
+- Amplifier power-down while idle, microphone, headset and earpiece.
+
+# History (before the MAX98937 was found)
+
+The notes below assume the PM660L internal codec is the speaker path. **That was wrong**; they are kept for
+the ADSP, GLINK and APR details.
+
 Status: **bring-up started (2026-11-21)**. No sound yet. Patches `0500` (read-only probe),
 `0501` (LPASS/ADSP power-up), `0502` (ADSP firmware dry run), `0503` (TrustZone PAS load),
 `0504` (post-PAS inventory), `0505` (SDM660 SMP2P v1 layout + vendor ids), `0506` (SMP2P
@@ -47,7 +90,7 @@ stalls. The **WSA881x amplifiers are not fitted**
 (`qcom,wsa-disable`), so the speaker path is the PM660L's internal SWR DAC port, not an
 external amp. The headset path uses the same LPASS/SWR block.
 
-The README's [Audio section](../README.md#audio) has the summary, the grouped patch table and
+The [technical overview](TECHNICAL.md#audio) has the summary, the grouped patch table and
 the traps; this document keeps the register-level notes and the early ladder.
 
 ## What the phone actually has

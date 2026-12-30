@@ -1,0 +1,2417 @@
+From: port_ios lavender
+Subject: [PATCH 0584] lavender: speaker audio (MAX98937 over Primary MI2S) and /dev/lavender-audio
+
+One patch with the final state of the audio driver, instead of the 0528-0583
+experiments (work/audio-patch, docs/AUDIO.md). A 1 kHz tone was heard on the
+speaker with 0582.
+
+Changes made when joining it with the GPU series:
+- DMA buffers below 4 GB (as 0350): SWEET_MEM_SIZE puts kernel RAM above 4 GB.
+- No RPM message RAM, SMEM APPS<->RPM or PM660 S4 probes at boot, and no change
+  to sweet_spmi.c: those buses serve the BIMC vote, the keys and the WLED.
+- The bring-up thread runs at BASEPRI_FOREGROUND, below the user interface.
+- /dev/lavender-audio queues up to four buffers in the DSP (gapless).
+- No per-message log once the device is ready; silent start (lavaudchime=1
+  plays the tone).
+
+Boot-args: lavaud=14 lavaudforce=1 lavaudcopy=1 [lavaudchime=1]
+
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+index dd7e212..d6424cc 100644
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -47,20 +47,28 @@
+  *                   peripheral 0xf0) read-only
+  *   lavaud=9        also test the guarded SPMI write path on the PM660L DIG
+  *                   spare register 0xf070 (write/read-back/restore)
+- *   lavaud=10       also configure and start the AFE INT4_MI2S_RX port 0x1036
++ *   lavaud=10       also configure and start the AFE INT0_MI2S_RX port 0x102E
+  *                   over APR (I2S 48 kHz/16-bit/SD0, then DEVICE_START)
+- *   lavaud=11       also open an ADM playback device path (COPP) to 0x1036
++ *   lavaud=11       also open an ADM playback device path (COPP) to 0x102E
+  *   lavaud=12       also open the ASM stream, route it to the COPP, set the
+  *                   media format and run it
+  *   lavaud=13       also map a 16 KiB tone buffer and write it with ASM
+  *   lavaud=14       also enable the PM660L speaker PA/boost path
+  *   lavaud=15       read the PM660L clock/PA state and the LPASS MCLK (no writes)
++ *   lavaudchime=1   play a ~1 s 1 kHz tone at the end of the bring-up (0584;
++ *                   default off: the device comes up silently)
+  *   lavaudforce=1   A3: load even if SMEM shows an ADSP from an earlier run
+  *   lavaudcopy=0    A3: skip the segment copy (test a preloaded carve-out)
+  *   lavaudprobe=1   A3: read the carve-out and print copy progress every 256K
+  *   lavauddelay=S   seconds to wait after boot before it (default 25), so the
+  *                   console ring flusher and the USB live log are up
+  *
++ * 0563-0583, confirmed by ear on the phone (0582): the speaker amplifier is a
++ * MAX98937 (I2C6 0x3a) fed by Primary MI2S RX (0x1000), not the PM660L codec.
++ * lavaud=14 brings it up and creates /dev/lavender-audio (raw 48 kHz stereo
++ * S16LE). Traps: read only SMR[0..15] of the LPASS SMMU, never CB14; the PCM
++ * buffer is IOVA 0x10000000 through SID 1 (high=1, pool 3, AP=01 in the PTEs).
++ *
+  * The phone does NOT have a WCD9335: the live DTBO disables the SLIMbus audio
+  * controller ("slim_aud") and the enabled sound card is qcom,sdm660-asoc-snd
+  * with the PM660L analog codec (SPMI 0xf000) plus the LPASS digital codec
+@@ -99,6 +107,10 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
++#include <sys/ioccom.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -124,9 +136,30 @@ extern int sweet_spmi_lavender_read(unsigned sid, unsigned addr,
+ extern int sweet_spmi_lavender_write(unsigned sid, unsigned addr,
+     uint8_t val);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++/* 0584: osfmk/kern/thread.h and sched.h are not visible from bsd/dev */
++extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *,
++    integer_t, thread_t *);
++#define AUDIO_THREAD_PRI    47      /* BASEPRI_FOREGROUND: at 31 the firmware copy took 150 s */
+ 
+ #define GCC_PA              0x00100000u
+ #define GCC_SIZE            0x94000u
++#define RPM_MSG_RAM_PA      0x00778000u
++#define RPM_MSG_RAM_SIZE    0x00007000u
++#define RPM_TOC_MAGIC       0x67727430u
++#define RPM_TX_FIFO_ID      0x61703272u
++#define RPM_RX_FIFO_ID      0x72326170u
++#define RPM_IRQ_BIT         0u
++#define RPM_LCID            1u
++#define RPM_SVC_REQUEST     0x00716572u
++#define RPM_MSG_ID_TYPE     0x2367736du
++#define RPM_MSG_ERR_TYPE    0x00727265u
++#define RPM_TYPE_SMPA       0x61706d73u
++#define RPM_KEY_SWEN        0x6e657773u
++#define RPM_KEY_UV          0x00007675u
++#define RPM_KEY_MA          0x0000616du
++#ifndef VM_WIMG_POSTED
++#define VM_WIMG_POSTED      0x27u
++#endif
+ #define Q6SS_PA             0x15700000u
+ #define Q6SS_SIZE           0x00001000u
+ #define LPASS_SMMU_PA       0x05100000u
+@@ -134,7 +167,13 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ #define LPASS_CODEC_PA      0x152c0000u
+ #define LPASS_CODEC_SIZE    0x00002000u
+ #define LPASS_PINCTRL_PA    0x15070000u
+-#define LPASS_PINCTRL_SIZE  0x00001000u
++#define LPASS_PINCTRL_SIZE  0x00020000u
++#define TLMM_I2C_PA         0x03516000u  /* gpio22/23 CENTER */
++#define TLMM_I2C_SIZE       0x00002000u
++#define TLMM_MI2S_PA        0x0390c000u  /* gpio12-15 NORTH */
++#define TLMM_MI2S_SIZE      0x00004000u
++#define TLMM_SPK_PA         0x03949000u  /* gpio73/77 NORTH */
++#define TLMM_SPK_SIZE       0x00005000u
+ #define LPASS_MCLK_PA       0x15020000u
+ #define LPASS_MCLK_SIZE     0x00001000u
+ #define LPASS_AVTIMER_PA    0x150f7000u
+@@ -322,10 +361,15 @@ struct smp2p_entry {
+ #define AFE_PARAM_ID_I2S_CONFIG        0x0001020Du
+ #define AFE_MODULE_CLOCK_SET           0x0001028Fu
+ #define AFE_PARAM_ID_CLOCK_SET         0x00010290u
+-#define AFE_CLK_INT4_MI2S_IBIT         0x00000113u
++#define AFE_CLK_INT0_MI2S_IBIT         0x0000010Fu
++#define AFE_CLK_PRI_MI2S_IBIT          0x00000100u
++#define AFE_CLK_INT_MCLK_0             0x00000305u
+ #define AFE_CLK_INT_MCLK_1             0x00000306u
+ #define AFE_CLK_SWR_NPL                0x00000307u
+-#define AFE_PORT_INT4_MI2S_RX          0x1036u
++#define AFE_CLK_MCLK_1                 0x00000300u
++#define AFE_PARAM_ID_LPASS_CORE_SHARED_CLOCK 0x0001028Cu
++#define AFE_PORT_INT0_MI2S_RX          0x102Eu
++#define AFE_PORT_PRIMARY_MI2S_RX       0x1000u
+ 
+ /* ADM, F6: the playback device path (COPP) to the AFE port. */
+ #define APR_SVC_ASM                    7u
+@@ -394,6 +438,19 @@ struct afe_clock_set {
+ #define HWLOCK_APPS_ID          1u
+ 
+ static vm_offset_t gcc, q6ss, smmu, codec, pinctrl, mclk, avtimer, smem, apcs;
++static uint32_t smmu_saved_slot = 0xffffffffu;
++static uint32_t smmu_saved_smr, smmu_saved_s2cr, smmu_saved_gfsr, smmu_saved_gfar;
++static uint32_t smmu_saved_valid;
++static vm_offset_t tone_va_early;
++static uint64_t tone_pa_early;
++#define AUDIO_IOVA_BASE 0x10000000u
++/* 0584: the DSP is given up to four buffers ahead, so that it never runs dry between two writes */
++#define AUDIO_SLOTS     4u
++#define AUDIO_SLOT_SIZE 16384u
++#define AUDIO_BUF_SIZE  (AUDIO_SLOTS * AUDIO_SLOT_SIZE)
++/* how many buffers it takes ahead (a kernel without this ioctl: one) */
++#define LAVENDER_AUDIO_GET_SLOTS _IOR('L', 1, uint32_t)
++static vm_offset_t tlmm_i2c, tlmm_mi2s, tlmm_spk;
+ static vm_offset_t tcsr;
+ static int lpass_on;
+ static uint32_t audio_step;
+@@ -405,6 +462,7 @@ static int fat_ready;
+ static int audio_force;
+ static int audio_copy = 1;
+ static int audio_probe;
++static int audio_chime;
+ /* The ADSP's item 443 is cached before the 429 kick; after the kick the
+  * partition scan can stall, and the item does not move once allocated. */
+ static uint8_t *smp2p_in;
+@@ -422,6 +480,14 @@ static unsigned glink_intent_log;
+ static uint32_t adm_status, adm_copp;
+ static uint32_t asm_map_handle, asm_map_status;
+ static volatile uint32_t asm_write_done;
++static uint32_t asm_write_status;
++static volatile uint32_t asm_done_count;      /* WRITE_DONEs ever */
++static uint32_t audio_sent_count;             /* buffers given through /dev/lavender-audio */
++static uint32_t audio_next_slot;
++static volatile int audio_dev_ready;
++static volatile int audio_dev_busy;
++static uint32_t audio_dev_token = 100;
++static int audio_cmajor = -1;
+ static uint32_t afe_vote_handle;
+ static volatile uint32_t afe_vote_seen;
+ static uint32_t afe_vote_status;
+@@ -442,6 +508,23 @@ audio_wr(vm_offset_t base, uint32_t off, uint32_t val)
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++/* The LPASS digital codec registers are 8-bit. */
++static uint8_t
++audio_rd8(vm_offset_t base, uint32_t off)
++{
++	uint8_t v = *(volatile uint8_t *)(base + off);
++
++	__asm__ volatile("dsb ld" ::: "memory");
++	return v;
++}
++
++static void
++audio_wr8(vm_offset_t base, uint32_t off, uint8_t val)
++{
++	*(volatile uint8_t *)(base + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
+ /*
+  * The carve-out mapping is Device-nGnRnE. XNU's memset/memcpy store engine
+  * emits STNP pairs, which are not safe on Device memory (the modem's 0247
+@@ -1107,7 +1190,13 @@ audio_contig(vm_size_t size, vm_offset_t *va, uint64_t *pa)
+ {
+ 	ppnum_t pn;
+ 
+-	if (kmem_alloc_contig(kernel_map, va, size, PAGE_MASK, 0, 0,
++	/*
++	 * 0584: below 4 GB, as 0350 does for the eMMC, USB and GPU buffers. With
++	 * SWEET_MEM_SIZE the kernel RAM crosses 4 GB, and TrustZone, the LPASS
++	 * SMMU tables and the ADSP were only ever tested with low addresses.
++	 */
++	if (kmem_alloc_contig(kernel_map, va, size, PAGE_MASK,
++	    (ppnum_t)((0x100000000ull >> PAGE_SHIFT) - 1), 0,
+ 	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		return ENOMEM;
+ 	}
+@@ -2106,8 +2195,7 @@ glink_tx_write(const void *hdr, uint32_t hlen, const void *data,
+ 	head = (head + 7) & ~7u;
+ 	if (head >= GLINK_TX_SIZE) {
+ 		head -= GLINK_TX_SIZE;
+-	}
+-	glink_mb();
++	}	glink_mb();
+ 	glink_desc_wr(1, head);
+ 	glink_mb();
+ 	audio_wr(apcs, 0x008, 1u << GLINK_IRQ_BIT);
+@@ -2198,8 +2286,10 @@ glink_send_apr_pkt(uint8_t dest_svc, uint16_t src_port, uint16_t dest_port,
+ 		}
+ 	}
+ 	if (i == glink_ri_count) {
+-		printf("SWEET AUDIO: no remote GLINK intent for APR svc %u "
+-		    "opcode %08x (%u)\n", dest_svc, opcode, glink_ri_count);
++		if (!audio_dev_ready) {
++			printf("SWEET AUDIO: no remote GLINK intent for APR svc %u "
++			    "opcode %08x (%u)\n", dest_svc, opcode, glink_ri_count);
++		}
+ 		return 0;
+ 	}
+ 	h.m.cmd = GCMD_TX_DATA;
+@@ -2212,8 +2302,10 @@ glink_send_apr_pkt(uint8_t dest_svc, uint16_t src_port, uint16_t dest_port,
+ 		glink_ri[i].used = 0;
+ 		return 0;
+ 	}
+-	printf("SWEET AUDIO: APR -> svc %u opcode %08x len %u intent %u\n",
+-	    dest_svc, opcode, h.chunk, glink_ri[i].id);
++	if (!audio_dev_ready) {
++		printf("SWEET AUDIO: APR -> svc %u opcode %08x len %u "
++		    "intent %u\n", dest_svc, opcode, h.chunk, glink_ri[i].id);
++	}
+ 	return 1;
+ }
+ 
+@@ -2270,7 +2362,7 @@ glink_rx_one(void)
+ 		if (avail < len) {
+ 			return 0;
+ 		}
+-		if (glink_intent_log < 6 || m.p2 != 0) {
++		if (!audio_dev_ready && glink_intent_log < 6) {
+ 			uint8_t raw[16];
+ 
+ 			glink_rx_peek(0, raw, sizeof(raw));
+@@ -2291,7 +2383,7 @@ glink_rx_one(void)
+ 				glink_ri_count++;
+ 			}
+ 		}
+-		if (glink_ri_count != 0) {
++		if (!audio_dev_ready && glink_ri_count < GLINK_MAX_INTENTS) {
+ 			printf("SWEET AUDIO: glink got %u remote intents\n",
+ 			    glink_ri_count);
+ 		}
+@@ -2327,12 +2419,18 @@ glink_rx_one(void)
+ 			    (const struct apr_hdr *)(const void *)buf;
+ 
+ 			if (a->opcode == 0x00010D99u) {
++				asm_write_status = (len >= 4) ?
++				    audio_le32(buf + len - 4) : 0xffffffffu;
+ 				asm_write_done = 1;
++				asm_done_count++;
++			}
++			/* 0584: quiet while /dev/lavender-audio is playing */
++			if (!audio_dev_ready) {
++				printf("SWEET AUDIO: APR rx src %u/%u dst %u/%u "
++				    "opcode %08x token %u len %u\n", a->src_svc,
++				    a->src_domain, a->dest_svc, a->dest_domain,
++				    a->opcode, a->token, len);
+ 			}
+-			printf("SWEET AUDIO: APR rx src %u/%u dst %u/%u "
+-			    "opcode %08x token %u len %u\n", a->src_svc,
+-			    a->src_domain, a->dest_svc, a->dest_domain,
+-			    a->opcode, a->token, len);
+ 			{
+ 				uint32_t hdr_bytes =
+ 				    ((a->hdr_field >> 4) & 0x0fu) * 4u;
+@@ -2382,14 +2480,16 @@ glink_rx_one(void)
+ 					printf("SWEET AUDIO: AFE vote "
+ 					    "handle %x\n", afe_vote_handle);
+ 				}
+-				printf("SWEET AUDIO: APR raw len %u pkt %u "
+-				    "hdr %04x chunk %u:", len, a->pkt_size,
+-				    a->hdr_field, h.chunk);
+-				for (uint32_t bi = 0; bi < len && bi < 48;
+-				    bi++) {
+-					printf(" %02x", buf[bi]);
++				if (audio_probe) {
++					printf("SWEET AUDIO: APR raw len %u "
++					    "pkt %u hdr %04x chunk %u:", len,
++					    a->pkt_size, a->hdr_field, h.chunk);
++					for (uint32_t bi = 0;
++					    bi < len && bi < 48; bi++) {
++						printf(" %02x", buf[bi]);
++					}
++					printf("\n");
+ 				}
+-				printf("\n");
+ 			}
+ 		} else {
+ 			printf("SWEET AUDIO: glink rx data len %u (no APR)\n",
+@@ -2522,8 +2622,697 @@ audio_glink_apr(void)
+ 	    glink_tx_msgs, glink_rx_msgs);
+ }
+ 
++static void audio_dig_early_init(void);
++
++/*
++ * SmartPA probe: the speaker on lavender is driven by an external I2S
++ * SmartPA (TAS2557 / MAX98927 / TFA98xx) on BLSP2 QUP2 (I2C6 at
++ * 0xc1b6000): SDA gpio22, SCL gpio23 (CENTER TLMM tile 0x00500000),
++ * reset gpio77 (NORTH tile 0x00900000, active low).  Bit-bang a slow
++ * 500 Hz open-drain I2C on the TLMM GPIO mode so we can see which chip
++ * answers without depending on the QUP clocks.
++ */
++#define TLMM_GPIO12_OFF   0x0000u
++#define TLMM_GPIO13_OFF   0x1000u
++#define TLMM_GPIO14_OFF   0x2000u
++#define TLMM_GPIO15_OFF   0x3000u
++#define TLMM_GPIO22_OFF   0x0000u
++#define TLMM_GPIO23_OFF   0x1000u
++#define TLMM_GPIO73_OFF   0x0000u
++#define TLMM_GPIO77_OFF   0x4000u
++
++static void
++tlmm_cfg(vm_offset_t base, uint32_t off, uint32_t pull, uint32_t drv,
++    uint32_t oe)
++{
++	audio_wr(base, off, (pull & 3u) | ((drv & 7u) << 6) |
++	    ((oe & 1u) << 9));
++}
++
++static void
++tlmm_out(vm_offset_t base, uint32_t off, int val)
++{
++	uint32_t v = audio_rd(base, off + 4);
++
++	v &= ~2u;
++	if (val) {
++		v |= 2u;
++	}
++	audio_wr(base, off + 4, v);
++}
++
++static void
++tlmm_oe(vm_offset_t base, uint32_t off, int oe)
++{
++	uint32_t v = audio_rd(base, off);
++
++	v &= ~(1u << 9);
++	if (oe) {
++		v |= (1u << 9);
++	}
++	audio_wr(base, off, v);
++}
++
++static int
++tlmm_in(vm_offset_t base, uint32_t off)
++{
++	return (int)(audio_rd(base, off + 4) & 1u);
++}
++
++static void
++bb_cfg(uint32_t off, uint32_t pull, uint32_t drv, uint32_t oe)
++{
++	tlmm_cfg(tlmm_i2c, off, pull, drv, oe);
++}
++
++static void
++bb_out(uint32_t off, int val)
++{
++	tlmm_out(tlmm_i2c, off, val);
++}
++
++static void
++bb_oe(uint32_t off, int oe)
++{
++	tlmm_oe(tlmm_i2c, off, oe);
++}
++
++static int
++bb_in(uint32_t off)
++{
++	return tlmm_in(tlmm_i2c, off);
++}
++
++static void
++bb_sda(int high)
++{
++	if (high) {
++		bb_oe(TLMM_GPIO22_OFF, 0);
++	} else {
++		bb_out(TLMM_GPIO22_OFF, 0);
++		bb_oe(TLMM_GPIO22_OFF, 1);
++	}
++}
++
++static void
++bb_scl(int high)
++{
++	if (high) {
++		bb_oe(TLMM_GPIO23_OFF, 0);
++	} else {
++		bb_out(TLMM_GPIO23_OFF, 0);
++		bb_oe(TLMM_GPIO23_OFF, 1);
++	}
++}
++
++static void
++bb_start(void)
++{
++	bb_sda(1);
++	bb_scl(1);
++	delay(1);
++	bb_sda(0);
++	delay(1);
++	bb_scl(0);
++	delay(1);
++}
++
++static void
++bb_stop(void)
++{
++	bb_sda(0);
++	delay(1);
++	bb_scl(1);
++	delay(1);
++	bb_sda(1);
++	delay(1);
++}
++
++static int
++bb_wr(uint8_t b)
++{
++	int i, ack;
++
++	for (i = 7; i >= 0; i--) {
++		bb_sda((b >> i) & 1);
++		delay(1);
++		bb_scl(1);
++		delay(1);
++		bb_scl(0);
++		delay(1);
++	}
++	bb_sda(1);
++	delay(1);
++	bb_scl(1);
++	delay(1);
++	ack = !bb_in(TLMM_GPIO22_OFF);
++	bb_scl(0);
++	delay(1);
++	return ack;
++}
++
++static uint8_t
++bb_rd(int send_ack)
++{
++	uint8_t b = 0;
++	int i;
++
++	bb_sda(1);
++	for (i = 7; i >= 0; i--) {
++		delay(1);
++		bb_scl(1);
++		delay(1);
++		b = (uint8_t)((b << 1) | (bb_in(TLMM_GPIO22_OFF) ? 1 : 0));
++		bb_scl(0);
++		delay(1);
++	}
++	bb_sda(send_ack ? 0 : 1);
++	delay(1);
++	bb_scl(1);
++	delay(1);
++	bb_scl(0);
++	delay(1);
++	bb_sda(1);
++	return b;
++}
++
++static int
++bb_probe_addr(uint8_t addr)
++{
++	int ack;
++
++	bb_start();
++	ack = bb_wr((uint8_t)(addr << 1));
++	bb_stop();
++	return ack;
++}
++
++static int
++bb_read8(uint8_t addr, uint8_t reg, uint8_t *buf, int len)
++{
++	int i;
++
++	bb_start();
++	if (!bb_wr((uint8_t)(addr << 1))) {
++		bb_stop();
++		return -1;
++	}
++	if (!bb_wr(reg)) {
++		bb_stop();
++		return -2;
++	}
++	bb_start();
++	if (!bb_wr((uint8_t)((addr << 1) | 1))) {
++		bb_stop();
++		return -3;
++	}
++	for (i = 0; i < len; i++) {
++		buf[i] = bb_rd(i < len - 1);
++	}
++	bb_stop();
++	return 0;
++}
++
++static int
++bb_read16(uint8_t addr, uint16_t reg, uint8_t *buf, int len)
++{
++	int i;
++
++	bb_start();
++	if (!bb_wr((uint8_t)(addr << 1))) {
++		bb_stop();
++		return -1;
++	}
++	if (!bb_wr((uint8_t)(reg >> 8)) || !bb_wr((uint8_t)(reg & 0xff))) {
++		bb_stop();
++		return -2;
++	}
++	bb_start();
++	if (!bb_wr((uint8_t)((addr << 1) | 1))) {
++		bb_stop();
++		return -3;
++	}
++	for (i = 0; i < len; i++) {
++		buf[i] = bb_rd(i < len - 1);
++	}
++	bb_stop();
++	return 0;
++}
++
++static int
++bb_write16(uint8_t addr, uint16_t reg, uint8_t val)
++{
++	bb_start();
++	if (!bb_wr((uint8_t)(addr << 1))) {
++		bb_stop();
++		return -1;
++	}
++	if (!bb_wr((uint8_t)(reg >> 8)) || !bb_wr((uint8_t)(reg & 0xff)) ||
++	    !bb_wr(val)) {
++		bb_stop();
++		return -2;
++	}
++	bb_stop();
++	return 0;
++}
++
++static void audio_max989xx_init(void);
++static void audio_max98927_enable(void);
++static int max989xx_type; /* 0 = none, 1 = MAX98927, 2 = MAX98937 */
++
++static void
++audio_smartpa_probe(void)
++{
++	static const struct {
++		uint8_t addr;
++		const char *name;
++	} amps[] = {
++		{ 0x34, "TFA98xx" },
++		{ 0x3a, "MAX989xx" },
++		{ 0x4c, "TAS2557" },
++	};
++	uint32_t i;
++	int ack, err;
++
++	if (tlmm_i2c == 0 || tlmm_spk == 0) {
++		printf("SWEET AUDIO: TLMM not mapped; SmartPA probe skipped\n");
++		return;
++	}
++	audio_announce("SmartPA I2C6 bit-bang probe (SDA gpio22, SCL gpio23)");
++	bb_cfg(TLMM_GPIO22_OFF, 3, 1, 0);
++	bb_cfg(TLMM_GPIO23_OFF, 3, 1, 0);
++	bb_out(TLMM_GPIO22_OFF, 0);
++	bb_out(TLMM_GPIO23_OFF, 0);
++	tlmm_cfg(tlmm_spk, TLMM_GPIO77_OFF, 0, 1, 0);
++	tlmm_out(tlmm_spk, TLMM_GPIO77_OFF, 0);
++	tlmm_oe(tlmm_spk, TLMM_GPIO77_OFF, 1);
++	delay(5);
++	tlmm_out(tlmm_spk, TLMM_GPIO77_OFF, 1);
++	delay(10);
++	bb_sda(1);
++	bb_scl(1);
++	delay(5);
++	printf("SWEET AUDIO: SPK i2c idle sda=%d scl=%d\n",
++	    bb_in(TLMM_GPIO22_OFF), bb_in(TLMM_GPIO23_OFF));
++	for (i = 0; i < 9 && !bb_in(TLMM_GPIO22_OFF); i++) {
++		bb_scl(0);
++		delay(1);
++		bb_scl(1);
++		delay(1);
++	}
++	bb_sda(1);
++	bb_scl(1);
++	delay(2);
++	printf("SWEET AUDIO: SPK i2c recovered sda=%d scl=%d\n",
++	    bb_in(TLMM_GPIO22_OFF), bb_in(TLMM_GPIO23_OFF));
++	for (i = 0; i < sizeof(amps) / sizeof(amps[0]); i++) {
++		ack = bb_probe_addr(amps[i].addr);
++		printf("SWEET AUDIO: SPK i2c %02x %s ack=%d\n", amps[i].addr,
++		    amps[i].name, ack);
++		if (!ack) {
++			continue;
++		}
++		if (amps[i].addr == 0x3a) {
++			uint8_t rev27 = 0, rev37 = 0;
++
++			err = bb_read16(0x3a, 0x01ff, &rev27, 1);
++			printf("SWEET AUDIO: MAX98927 REV_ID 01ff=%02x err=%d\n",
++			    rev27, err);
++			err = bb_read16(0x3a, 0x0600, &rev37, 1);
++			printf("SWEET AUDIO: MAX98937 REV_ID 0600=%02x err=%d\n",
++			    rev37, err);
++			if ((rev27 & 0x40) != 0) {
++				max989xx_type = 1;
++			} else if ((rev37 & 0x40) != 0) {
++				max989xx_type = 2;
++			}
++		} else {
++			uint8_t rid[4];
++
++			memset(rid, 0, sizeof(rid));
++			err = bb_read8(amps[i].addr, 0x00, rid, 4);
++			printf("SWEET AUDIO: SPK i2c %s reg00 err=%d id=%02x "
++			    "%02x %02x %02x\n", amps[i].name, err, rid[0],
++			    rid[1], rid[2], rid[3]);
++		}
++	}
++	if (max989xx_type != 0) {
++		audio_max989xx_init();
++	} else {
++		printf("SWEET AUDIO: MAX98927/MAX98937 not detected; no init\n");
++	}
++	printf("SWEET AUDIO: SmartPA probe done\n");
++}
++
++/*
++ * MAX98927/MAX98937 on BLSP2 QUP2 (I2C6 0x3a), from the stock max98937.c
++ * driver (lavender-perf_defconfig, mono_stereo_mode=0 -> mono channel map):
++ * probe writes the channel map, then the common map.  For playback the
++ * DAI is an I2S slave at 48 kHz / 16-bit with a 32-bit BCLK/LRCLK ratio.
++ */
++static const struct {
++	uint16_t reg;
++	uint8_t val;
++} max98927_chan_mono[] = {
++	{ 0x0041, 0x01 },  /* Boost_Control_3 */
++	{ 0x001e, 0x01 },  /* PCM_Tx_Channel_Sources_A */
++	{ 0x0018, 0x03 },  /* PCM_Rx_Enables_A */
++	{ 0x001a, 0x03 },  /* PCM_Tx_Enables_A */
++	{ 0x001c, 0xfc },  /* PCM_Tx_HiZ_Control_A */
++	{ 0x0025, 0x80 },  /* PCM_to_speaker_monomix_A */
++	{ 0x0026, 0x01 },  /* PCM_to_speaker_monomix_B */
++};
++
++static const struct {
++	uint16_t reg;
++	uint8_t val;
++} max98927_common[] = {
++	{ 0x0053, 0x00 }, { 0x0055, 0x00 },
++	{ 0x0072, 0x14 }, { 0x0073, 0x00 }, { 0x0074, 0x0c },
++	{ 0x0075, 0x00 }, { 0x0076, 0x10 }, { 0x0077, 0x00 },
++	{ 0x0078, 0x0c }, { 0x0079, 0x00 }, { 0x007a, 0x0c },
++	{ 0x007b, 0x06 }, { 0x007c, 0x18 }, { 0x007d, 0x0c },
++	{ 0x007e, 0x08 }, { 0x007f, 0x0e }, { 0x0080, 0x80 },
++	{ 0x0081, 0x00 }, { 0x005e, 0x00 }, { 0x005f, 0x00 },
++	{ 0x0060, 0x00 }, { 0x0061, 0x00 }, { 0x0043, 0x07 },
++	{ 0x0014, 0x78 }, { 0x0015, 0xff }, { 0x0017, 0x55 },
++	{ 0x003f, 0xf7 }, { 0x001b, 0x00 }, { 0x0019, 0x00 },
++	{ 0x001f, 0x00 }, { 0x001d, 0xff }, { 0x003e, 0x00 },
++	{ 0x0035, 0x00 }, { 0x0036, 0x38 }, { 0x0037, 0x33 },
++	{ 0x0039, 0x01 }, { 0x003c, 0x05 }, { 0x003d, 0x85 },
++	{ 0x0040, 0x1c }, { 0x0042, 0x3e }, { 0x0044, 0x00 },
++	{ 0x0045, 0x00 }, { 0x0016, 0x00 }, { 0x0082, 0x0c },
++	{ 0x0086, 0x01 }, { 0x0052, 0x00 },
++};
++
++static const struct {
++	uint16_t reg;
++	uint8_t val;
++} max98937_chan_mono[] = {
++	{ 0x0040, 0x01 },  /* Boost_Control_3 */
++	{ 0x001e, 0x01 },  /* PCM_Tx_DOUT_Control_1 */
++	{ 0x0018, 0x03 },  /* PCM_Rx_Enables_A */
++	{ 0x001a, 0x03 },  /* PCM_Tx_Enables_A */
++	{ 0x001c, 0xfc },  /* PCM_Tx_HiZ_Control_A */
++	{ 0x0028, 0x80 },  /* PCM_to_speaker_monomix_A */
++	{ 0x0029, 0x01 },  /* PCM_to_speaker_monomix_B */
++};
++
++static const struct {
++	uint16_t reg;
++	uint8_t val;
++} max98937_common[] = {
++	{ 0x0011, 0x03 },  /* Clock_monitor_enable */
++	{ 0x0053, 0x00 }, { 0x0055, 0x00 },
++	{ 0x005e, 0x16 }, { 0x005f, 0x00 }, { 0x0060, 0x0c }, { 0x0061, 0x0c },
++	{ 0x0062, 0x12 }, { 0x0063, 0x00 }, { 0x0064, 0x0c }, { 0x0065, 0x0c },
++	{ 0x0066, 0x0e }, { 0x0067, 0x03 }, { 0x0068, 0x18 }, { 0x0069, 0x18 },
++	{ 0x006a, 0x0a }, { 0x006b, 0x00 }, { 0x006c, 0x80 }, { 0x006d, 0x00 },
++	{ 0x005a, 0x00 }, { 0x005b, 0x00 }, { 0x005c, 0x1f }, { 0x005d, 0x00 },
++	{ 0x0042, 0x07 }, { 0x0014, 0x75 }, { 0x0015, 0x8c }, { 0x0017, 0x55 },
++	{ 0x003e, 0xf7 }, { 0x0023, 0x40 }, { 0x003a, 0x00 }, { 0x001b, 0x00 },
++	{ 0x0019, 0x00 }, { 0x001f, 0x03 }, { 0x001d, 0xff }, { 0x003d, 0x03 },
++	{ 0x0035, 0x00 }, { 0x0036, 0x38 }, { 0x0037, 0x0f }, { 0x003b, 0x55 },
++	{ 0x003c, 0x85 }, { 0x003f, 0x1c }, { 0x0041, 0x40 }, { 0x0043, 0x00 },
++	{ 0x0044, 0xff }, { 0x0016, 0x08 }, { 0x0073, 0x0f }, { 0x0077, 0x01 },
++	{ 0x0052, 0x02 }, { 0x0020, 0x00 }, { 0x0021, 0x00 }, { 0x0022, 0x00 },
++	{ 0x004e, 0x10 }, { 0x0079, 0x45 }, { 0x007a, 0x2b }, { 0x007b, 0x04 },
++};
++
++static void
++audio_max989xx_init(void)
++{
++	const int is37 = (max989xx_type == 2);
++	const uint16_t pcm_mode = is37 ? 0x0023 : 0x0020;
++	const uint16_t pcm_mstr = is37 ? 0x0024 : 0x0021;
++	const uint16_t pcm_clk = is37 ? 0x0025 : 0x0022;
++	const uint16_t pcm_sr1 = is37 ? 0x0026 : 0x0023;
++	const uint16_t pcm_sr2 = is37 ? 0x0027 : 0x0024;
++	const uint16_t spk_gain = is37 ? 0x003b : 0x003c;
++	const uint16_t amp_en = is37 ? 0x0039 : 0x003a;
++	const uint16_t glob_en = is37 ? 0x0500 : 0x00ff;
++	const uint16_t read_regs[] = {
++		pcm_mode, pcm_mstr, pcm_clk, pcm_sr1, pcm_sr2,
++		0x0036, spk_gain, amp_en, glob_en,
++	};
++	uint32_t i;
++	uint8_t v;
++	int err;
++
++	if (max989xx_type == 0) {
++		return;
++	}
++	audio_announce(is37 ? "MAX98937 init (mono channel map + common map)" :
++	    "MAX98927 init (mono channel map + common map)");
++	if (is37) {
++		for (i = 0; i < sizeof(max98937_chan_mono) /
++		    sizeof(max98937_chan_mono[0]); i++) {
++			err = bb_write16(0x3a, max98937_chan_mono[i].reg,
++			    max98937_chan_mono[i].val);
++			if (err) {
++				printf("SWEET AUDIO: MAX37 ch %04x write err %d\n",
++				    max98937_chan_mono[i].reg, err);
++			}
++		}
++		for (i = 0; i < sizeof(max98937_common) /
++		    sizeof(max98937_common[0]); i++) {
++			err = bb_write16(0x3a, max98937_common[i].reg,
++			    max98937_common[i].val);
++			if (err) {
++				printf("SWEET AUDIO: MAX37 common %04x write err %d\n",
++				    max98937_common[i].reg, err);
++			}
++		}
++	} else {
++		for (i = 0; i < sizeof(max98927_chan_mono) /
++		    sizeof(max98927_chan_mono[0]); i++) {
++			err = bb_write16(0x3a, max98927_chan_mono[i].reg,
++			    max98927_chan_mono[i].val);
++			if (err) {
++				printf("SWEET AUDIO: MAX27 ch %04x write err %d\n",
++				    max98927_chan_mono[i].reg, err);
++			}
++		}
++		for (i = 0; i < sizeof(max98927_common) /
++		    sizeof(max98927_common[0]); i++) {
++			err = bb_write16(0x3a, max98927_common[i].reg,
++			    max98927_common[i].val);
++			if (err) {
++				printf("SWEET AUDIO: MAX27 common %04x write err %d\n",
++				    max98927_common[i].reg, err);
++			}
++		}
++	}
++	/* I2S slave, 48 kHz, 16-bit, BCLK=32*fs. */
++	(void)bb_write16(0x3a, pcm_mode, 0x40);   /* PCM_Mode_Config */
++	(void)bb_write16(0x3a, pcm_mstr, 0x00);   /* PCM_Master_Mode slave */
++	(void)bb_write16(0x3a, pcm_clk, 0x02);    /* PCM_Clock_setup BSEL=2 */
++	(void)bb_write16(0x3a, pcm_sr1, 0x08);    /* DIG_IF_SR 48k */
++	(void)bb_write16(0x3a, pcm_sr2, 0x88);    /* SPK/IVADC SR 48k */
++	delay(5);
++	printf("SWEET AUDIO: %s regs after init:",
++	    is37 ? "MAX98937" : "MAX98927");
++	for (i = 0; i < sizeof(read_regs) / sizeof(read_regs[0]); i++) {
++		v = 0;
++		err = bb_read16(0x3a, read_regs[i], &v, 1);
++		printf(" %04x=%02x/%d", read_regs[i], v, err);
++	}
++	printf("\n");
++}
++
++static void
++audio_pri_mi2s_sample(const char *when)
++{
++	uint32_t i, e[4] = { 0, 0, 0, 0 }, hi[4] = { 0, 0, 0, 0 };
++	uint32_t prev[4], cur[4];
++	static const uint32_t offs[4] = {
++		TLMM_GPIO12_OFF, TLMM_GPIO13_OFF,
++		TLMM_GPIO14_OFF, TLMM_GPIO15_OFF,
++	};
++
++	if (tlmm_mi2s == 0) {
++		return;
++	}
++	for (i = 0; i < 4; i++) {
++		prev[i] = audio_rd(tlmm_mi2s, offs[i] + 4) & 1u;
++		hi[i] += prev[i];
++	}
++	for (uint32_t s = 0; s < 20000; s++) {
++		for (i = 0; i < 4; i++) {
++			cur[i] = audio_rd(tlmm_mi2s, offs[i] + 4) & 1u;
++			if (cur[i] != prev[i]) {
++				e[i]++;
++				prev[i] = cur[i];
++			}
++			hi[i] += cur[i];
++		}
++	}
++	printf("SWEET AUDIO: PRI MI2S %s edges 12=%u 13=%u 14=%u 15=%u "
++	    "hi 12=%u 13=%u 14=%u 15=%u\n", when,
++	    e[0], e[1], e[2], e[3], hi[0], hi[1], hi[2], hi[3]);
++}
++
++static void
++audio_max98937_dump(const char *when)
++{
++	uint8_t irq[9];
++	uint8_t regs[6];
++	uint8_t more[10];
++	static const uint16_t rlist[6] = {
++		0x0039, 0x0500, 0x0036, 0x003b, 0x003a, 0x0011,
++	};
++	static const uint16_t mlist[10] = {
++		0x0018, 0x001a, 0x001c, 0x0023, 0x0024,
++		0x0025, 0x0028, 0x0029, 0x003f, 0x0041,
++	};
++	uint32_t i;
++
++	if (max989xx_type != 2) {
++		return;
++	}
++	for (i = 0; i < 9; i++) {
++		irq[i] = 0;
++		(void)bb_read16(0x3a, (uint16_t)(0x0001 + i), &irq[i], 1);
++	}
++	for (i = 0; i < 6; i++) {
++		regs[i] = 0;
++		(void)bb_read16(0x3a, rlist[i], &regs[i], 1);
++	}
++	for (i = 0; i < 10; i++) {
++		more[i] = 0;
++		(void)bb_read16(0x3a, mlist[i], &more[i], 1);
++	}
++	printf("SWEET AUDIO: MAX98937 %s raw=%02x %02x %02x state=%02x %02x "
++	    "%02x flag=%02x %02x %02x\n", when,
++	    irq[0], irq[1], irq[2], irq[3], irq[4], irq[5],
++	    irq[6], irq[7], irq[8]);
++	printf("SWEET AUDIO: MAX98937 %s regs 0039=%02x 0500=%02x 0036=%02x "
++	    "003b=%02x 003a=%02x 0011=%02x\n", when,
++	    regs[0], regs[1], regs[2], regs[3], regs[4], regs[5]);
++	printf("SWEET AUDIO: MAX98937 %s cfg 18=%02x 1a=%02x 1c=%02x "
++	    "23=%02x 24=%02x 25=%02x 28=%02x 29=%02x 3f=%02x 41=%02x\n", when,
++	    more[0], more[1], more[2], more[3], more[4],
++	    more[5], more[6], more[7], more[8], more[9]);
++	audio_pri_mi2s_sample(when);
++}
++
++static void
++audio_max98927_enable(void)
++{
++	const int is37 = (max989xx_type == 2);
++	const uint16_t amp_en = is37 ? 0x0039 : 0x003a;
++	const uint16_t glob_en = is37 ? 0x0500 : 0x00ff;
++	uint8_t amp = 0, glob = 0;
++
++	if (max989xx_type == 0) {
++		return;
++	}
++	audio_announce(is37 ? "MAX98937 enable (AMP_enables + Global_Enable)" :
++	    "MAX98927 enable (AMP_enables + Global_Enable)");
++	(void)bb_read16(0x3a, amp_en, &amp, 1);
++	amp |= 0x01;
++	(void)bb_write16(0x3a, amp_en, amp);
++	(void)bb_read16(0x3a, glob_en, &glob, 1);
++	glob |= 0x01;
++	(void)bb_write16(0x3a, glob_en, glob);
++	delay(100);
++	amp = 0;
++	glob = 0;
++	(void)bb_read16(0x3a, amp_en, &amp, 1);
++	(void)bb_read16(0x3a, glob_en, &glob, 1);
++	printf("SWEET AUDIO: %s enabled (%04x=%02x %04x=%02x)\n",
++	    is37 ? "MAX98937" : "MAX98927", amp_en, amp, glob_en, glob);
++	if (is37) {
++		audio_max98937_dump("pre-tone");
++	}
++}
++
++/*
++ * Primary MI2S pins (TLMM NORTH tile) for the SmartPA:
++ * gpio12 SCK: function pri_mi2s (index 2), 8 mA, output-high -> 0x2c8.
++ * gpio13 WS: function pri_mi2s_ws (index 3), 8 mA, output-high -> 0x2cc.
++ * gpio14 SD0 / gpio15 SD1: function pri_mi2s (index 3), 8 mA -> 0x0cc.
++ */
++static void
++audio_pri_mi2s_pins(void)
++{
++	if (tlmm_mi2s == 0) {
++		printf("SWEET AUDIO: TLMM MI2S window not mapped\n");
++		return;
++	}
++	audio_announce("Primary MI2S pinmux (gpio12-15)");
++	printf("SWEET AUDIO: PRI MI2S before 12=%08x 13=%08x 14=%08x "
++	    "15=%08x\n", audio_rd(tlmm_mi2s, TLMM_GPIO12_OFF),
++	    audio_rd(tlmm_mi2s, TLMM_GPIO13_OFF),
++	    audio_rd(tlmm_mi2s, TLMM_GPIO14_OFF),
++	    audio_rd(tlmm_mi2s, TLMM_GPIO15_OFF));
++	audio_wr(tlmm_mi2s, TLMM_GPIO12_OFF, 0x2c8);
++	audio_wr(tlmm_mi2s, TLMM_GPIO13_OFF, 0x2cc);
++	audio_wr(tlmm_mi2s, TLMM_GPIO14_OFF, 0x0cc);
++	audio_wr(tlmm_mi2s, TLMM_GPIO15_OFF, 0x0cc);
++	tlmm_out(tlmm_mi2s, TLMM_GPIO12_OFF, 1);
++	tlmm_out(tlmm_mi2s, TLMM_GPIO13_OFF, 1);
++	audio_wait(2);
++	printf("SWEET AUDIO: PRI MI2S after 12=%08x 13=%08x 14=%08x "
++	    "15=%08x\n", audio_rd(tlmm_mi2s, TLMM_GPIO12_OFF),
++	    audio_rd(tlmm_mi2s, TLMM_GPIO13_OFF),
++	    audio_rd(tlmm_mi2s, TLMM_GPIO14_OFF),
++	    audio_rd(tlmm_mi2s, TLMM_GPIO15_OFF));
++}
++
++/*
++ * F6: LPASS LPI TLMM pinmux for the digital codec PDM interface.
++ * Stock DTB states cdc_pdm_gpios_active (gpio18/19/21/23/25: function
++ * func1, drive-strength 8, output-high) and cdc_pdm_2_gpios_active
++ * (gpio20: func1, drive-strength 8). Vendor pinctrl-lpi.c selects the
++ * mux by the index of func1 in the per-pin function list (1, bits
++ * [5:2]), encodes drive-strength 8 as 8/2-1 = 3 (bits [8:6]), and
++ * output-high as OE bit9 in CFG plus value bit1 in +0x04.
++ */
++static void
++audio_lpi_pdm_pins(const char *when)
++{
++	static const struct {
++		uint32_t gpio, off, cfg, val;
++		uint8_t setval;
++	} pins[] = {
++		{ 18, 0x8000, 0x2c4, 0x2, 1 },  /* pdm_clk */
++		{ 19, 0x8010, 0x2c4, 0x2, 1 },  /* pdm_sync */
++		{ 20, 0x8020, 0x0c4, 0x0, 0 },  /* pdm_tx */
++		{ 21, 0x8030, 0x2c4, 0x2, 1 },  /* pdm_rx */
++		{ 23, 0x8050, 0x2c4, 0x2, 1 },  /* pdm_rx */
++		{ 25, 0x8070, 0x2c4, 0x2, 1 },  /* pdm_rx */
++	};
++	uint32_t i;
++
++	if (pinctrl == 0) {
++		printf("SWEET AUDIO: LPI pinctrl not mapped\n");
++		return;
++	}
++	printf("SWEET AUDIO: LPI %s in 18=%08x/%08x 20=%08x/%08x "
++	    "21=%08x/%08x\n", when, audio_rd(pinctrl, 0x8000),
++	    audio_rd(pinctrl, 0x8004), audio_rd(pinctrl, 0x8020),
++	    audio_rd(pinctrl, 0x8024), audio_rd(pinctrl, 0x8030),
++	    audio_rd(pinctrl, 0x8034));
++	for (i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
++		if (pins[i].setval) {
++			audio_wr(pinctrl, pins[i].off + 0x04, pins[i].val);
++		}
++		audio_wr(pinctrl, pins[i].off, pins[i].cfg);
++		audio_wait(2);
++	}
++	printf("SWEET AUDIO: LPI %s out 18=%08x/%08x 19=%08x/%08x "
++	    "20=%08x/%08x 21=%08x/%08x 23=%08x/%08x 25=%08x/%08x\n",
++	    when, audio_rd(pinctrl, 0x8000), audio_rd(pinctrl, 0x8004),
++	    audio_rd(pinctrl, 0x8010), audio_rd(pinctrl, 0x8014),
++	    audio_rd(pinctrl, 0x8020), audio_rd(pinctrl, 0x8024),
++	    audio_rd(pinctrl, 0x8030), audio_rd(pinctrl, 0x8034),
++	    audio_rd(pinctrl, 0x8050), audio_rd(pinctrl, 0x8054),
++	    audio_rd(pinctrl, 0x8070), audio_rd(pinctrl, 0x8074));
++}
++
+ /*
+- * F5: AFE INT4_MI2S_RX. SET_PARAM_V2 carries the I2S configuration (48 kHz,
++ * F5: AFE INT0_MI2S_RX (0x102E, internal codec). SET_PARAM_V2 carries the I2S configuration (48 kHz,
+  * 16-bit, SD0, stereo, internal WS), then DEVICE_START starts the port.
+  */
+ static void
+@@ -2545,13 +3334,28 @@ audio_afe_port(void)
+ 	} __attribute__((packed)) pkt;
+ 	struct {
+ 		uint16_t port_id, reserved;
+-	} __attribute__((packed)) start = { AFE_PORT_INT4_MI2S_RX, 0 };
++	} __attribute__((packed)) start = { AFE_PORT_PRIMARY_MI2S_RX, 0 };
++	struct {
++		uint16_t port_id, payload_size;
++		uint32_t mem[3];
++		uint32_t module, param;
++		uint16_t size, reserved;
++		uint32_t minor, enable;
++	} __attribute__((packed)) sc;
++	struct {
++		uint16_t port_id, payload_size;
++		uint32_t mem[3];
++		uint32_t module, param;
++		uint16_t size, reserved;
++		uint32_t minor, clk_val;
++		uint16_t clk_root, dc_res;
++	} __attribute__((packed)) dc;
+ 	uint32_t ms;
+ 
+ 	if (audio_step < 10) {
+ 		return;
+ 	}
+-	audio_announce("AFE INT4_MI2S_RX (0x1036) clock, I2S config and start");
++	audio_announce("AFE PRIMARY_MI2S_RX (0x1000) clock, I2S config and start");
+ 
+ 	/* The MI2S bit clock: 48 kHz * 16 bits * 2 channels = 1.536 MHz. */
+ 	memset(&clk_pkt, 0, sizeof(clk_pkt));
+@@ -2560,9 +3364,9 @@ audio_afe_port(void)
+ 	clk_pkt.param = AFE_PARAM_ID_CLOCK_SET;
+ 	clk_pkt.size = sizeof(clk_pkt.clk);
+ 	clk_pkt.clk.version = 1;
+-	clk_pkt.clk.id = AFE_CLK_INT4_MI2S_IBIT;
++	clk_pkt.clk.id = AFE_CLK_PRI_MI2S_IBIT;
+ 	clk_pkt.clk.hz = 48000 * 16 * 2;
+-	clk_pkt.clk.attribute = 4;      /* INVERT_COUPLE_NO */
++	clk_pkt.clk.attribute = 1;      /* COUPLE_NO */
+ 	clk_pkt.clk.root = 0;
+ 	clk_pkt.clk.enable = 1;
+ 	(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_SVC_CMD_SET_PARAM, &clk_pkt,
+@@ -2572,10 +3376,10 @@ audio_afe_port(void)
+ 		}
+ 		audio_wait(10);
+ 	}
+-	printf("SWEET AUDIO: AFE MI2S clock 0x113 at %u Hz sent\n", 1536000u);
++	printf("SWEET AUDIO: AFE PRI MI2S clock 0x100 at %u Hz sent\n", 1536000u);
+ 
+ 	memset(&pkt, 0, sizeof(pkt));
+-	pkt.port_id = AFE_PORT_INT4_MI2S_RX;
++	pkt.port_id = AFE_PORT_PRIMARY_MI2S_RX;
+ 	pkt.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
+ 	pkt.param = AFE_PARAM_ID_I2S_CONFIG;
+ 	pkt.size = sizeof(pkt.cfg);
+@@ -2597,7 +3401,7 @@ audio_afe_port(void)
+ 		}
+ 		audio_wait(10);
+ 	}
+-	printf("SWEET AUDIO: AFE 0x1036 I2S config sent (16-bit 48k SD0)\n");
++	printf("SWEET AUDIO: AFE 0x1000 I2S config sent (16-bit 48k SD0 stereo)\n");
+ 
+ 	if (!glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_DEVICE_START,
+ 	    &start, sizeof(start), 4)) {
+@@ -2609,7 +3413,7 @@ audio_afe_port(void)
+ 		}
+ 		audio_wait(10);
+ 	}
+-	printf("SWEET AUDIO: AFE 0x1036 start sent (tx %u rx %u)\n",
++	printf("SWEET AUDIO: AFE 0x1000 start sent (tx %u rx %u)\n",
+ 	    glink_tx_msgs, glink_rx_msgs);
+ 
+ 	/*
+@@ -2619,10 +3423,19 @@ audio_afe_port(void)
+ 	 * (9.6 MHz).  Without them the SWR master block is unclocked and an AP
+ 	 * read stalls.
+ 	 */
+-	for (uint32_t ci = 0; ci < 2; ci++) {
+-		uint32_t id = (ci == 0) ? AFE_CLK_SWR_NPL :
+-		    AFE_CLK_INT_MCLK_1;
+-		uint32_t hz = (ci == 0) ? 153600000u : 9600000u;
++	static const struct {
++		uint16_t id;
++		uint32_t hz;
++	} sdw_clks[] = {
++		{ AFE_CLK_SWR_NPL, 153600000u },
++		{ AFE_CLK_INT_MCLK_1, 9600000u },
++		{ AFE_CLK_INT_MCLK_0, 9600000u },
++		{ AFE_CLK_MCLK_1, 11289600u },
++	};
++
++	for (uint32_t ci = 0; ci < 4; ci++) {
++		uint32_t id = sdw_clks[ci].id;
++		uint32_t hz = sdw_clks[ci].hz;
+ 
+ 		memset(&clk_pkt, 0, sizeof(clk_pkt));
+ 		clk_pkt.payload_size = 12 + sizeof(clk_pkt.clk);
+@@ -2646,6 +3459,46 @@ audio_afe_port(void)
+ 		printf("SWEET AUDIO: AFE SDW clock 0x%x at %u Hz sent\n",
+ 		    id, hz);
+ 	}
++
++	/* Stock afe_enable_lpass_core_shared_clock: unlocks the LPASS core
++	 * clock that the SWR master / digital codec need, in-band on the port. */
++	memset(&sc, 0, sizeof(sc));
++	sc.port_id = AFE_PORT_INT0_MI2S_RX;
++	sc.payload_size = 12 + 8;
++	sc.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
++	sc.param = AFE_PARAM_ID_LPASS_CORE_SHARED_CLOCK;
++	sc.size = 8;
++	sc.minor = 1;   /* AFE_API_VERSION_LPASS_CORE_SHARED_CLK_CONFIG */
++	sc.enable = 1;
++	(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_SET_PARAM_V2,
++	    &sc, sizeof(sc), 50);
++	for (ms = 0; ms < 500; ms += 10) {
++		while (glink_rx_one()) {
++		}
++		audio_wait(10);
++	}
++	printf("SWEET AUDIO: LPASS core shared clock sent\n");
++
++	/* Stock afe_set_lpass_internal_digital_codec_clock: the digital codec
++	 * root clock (11.2896 MHz, DIGT_CDC_ROOT). */
++	memset(&dc, 0, sizeof(dc));
++	dc.port_id = AFE_PORT_INT0_MI2S_RX;
++	dc.payload_size = 12 + 12;
++	dc.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
++	dc.param = 0x00010239u;   /* AFE_PARAM_ID_INTERNAL_DIGIATL_CDC_CLK */
++	dc.size = 12;
++	dc.minor = 1;             /* AFE_API_VERSION_I2S_CONFIG */
++	dc.clk_val = 0xAC4400u;   /* 11.2896 MHz */
++	dc.clk_root = 5;          /* DIGT_CDC_ROOT */
++	dc.dc_res = 0;
++	(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_SET_PARAM_V2,
++	    &dc, sizeof(dc), 51);
++	for (ms = 0; ms < 500; ms += 10) {
++		while (glink_rx_one()) {
++		}
++		audio_wait(10);
++	}
++	printf("SWEET AUDIO: internal digital codec clock sent\n");
+ }
+ 
+ /*
+@@ -2668,14 +3521,14 @@ audio_adm_open(void)
+ 	if (audio_step < 11) {
+ 		return;
+ 	}
+-	audio_announce("ADM device open (COPP) for INT4_MI2S_RX 0x1036");
++	audio_announce("ADM device open (COPP) for PRIMARY_MI2S_RX 0x1000");
+ 	memset(&open, 0, sizeof(open));
+ 	open.mode = ADM_PATH_PLAYBACK;
+-	open.endpoint1 = AFE_PORT_INT4_MI2S_RX;
++	open.endpoint1 = AFE_PORT_PRIMARY_MI2S_RX;
+ 	open.endpoint2 = 0xffff;
+ 	open.topology = ADM_TOPOLOGY_NONE;
+ 	open.channels = 2;
+-	open.bits = 24;
++	open.bits = 16;
+ 	open.rate = 48000;
+ 	open.map[0] = 1;                /* PCM_CHANNEL_FL */
+ 	open.map[1] = 2;                /* PCM_CHANNEL_FR */
+@@ -2689,7 +3542,7 @@ audio_adm_open(void)
+ 		}
+ 		audio_wait(10);
+ 	}
+-	printf("SWEET AUDIO: ADM open for 0x1036 sent (tx %u rx %u)\n",
++	printf("SWEET AUDIO: ADM open for 0x1000 sent (tx %u rx %u)\n",
+ 	    glink_tx_msgs, glink_rx_msgs);
+ }
+ 
+@@ -2797,39 +3650,98 @@ audio_asm_tone(void)
+ 		return;
+ 	}
+ 	audio_announce("ASM tone buffer (16 KiB) and 1 kHz write");
+-	err = audio_contig(16384, &buf, &pa);
++	if (tone_va_early != 0 && tone_pa_early != 0) {
++		buf = tone_va_early;
++		pa = tone_pa_early;
++		err = 0;
++	} else {
++		err = audio_contig(AUDIO_BUF_SIZE, &buf, &pa);
++	}
+ 	if (err != 0) {
+ 		printf("SWEET AUDIO: tone buffer allocation failed %d\n", err);
+ 		return;
+ 	}
+ 	int16_t *s = (int16_t *)buf;
+ 	for (uint32_t i = 0; i < 4096; i++) {
+-		s[2 * i] = (int16_t)(tone[i % 48] * 8);
+-		s[2 * i + 1] = (int16_t)(tone[i % 48] * 8);
++		/* 0584: without lavaudchime=1 the first write is silence */
++		int16_t v = audio_chime ? (int16_t)(tone[i % 48] * 8) : 0;
++
++		s[2 * i] = v;
++		s[2 * i + 1] = v;
+ 	}
+ 	flush_dcache64(pa, 16384, TRUE);
+-	printf("SWEET AUDIO: tone buffer pa %llx (va %lx)\n",
+-	    (unsigned long long)pa, (unsigned long)buf);
++	printf("SWEET AUDIO: tone buffer pa %llx iova %08x (va %lx)\n",
++	    (unsigned long long)pa, AUDIO_IOVA_BASE, (unsigned long)buf);
++
++	/* 0583: use proven winning path pool=3, IOVA 0x10000000, high=1 (SID 1). */
++	uint32_t win_valid = 0;
+ 
+-	map.low = (uint32_t)pa;
+-	map.high = (uint32_t)(pa >> 32);
++	if (smmu != 0) {
++		printf("SWEET AUDIO: SMMU pre-write sGFSR=%08x sGFAR=%08x "
++		    "SMR0=%08x S2CR0=%08x CB0_FSR=%08x CB0_FAR=%08x:%08x\n",
++		    audio_rd(smmu, SMMU_SGFSR),
++		    audio_rd(smmu, SMMU_SGFAR),
++		    audio_rd(smmu, SMMU_SMR(0)),
++		    audio_rd(smmu, SMMU_S2CR(0)),
++		    audio_rd(smmu, 0x20058u),
++		    audio_rd(smmu, 0x20064u),
++		    audio_rd(smmu, 0x20060u));
++	}
++	asm_map_handle = 0;
++	asm_map_status = 0xffffffffu;
++	map.pool = 3;
++	map.regions = 1;
++	map.property = 0;
++	map.low = AUDIO_IOVA_BASE;
++	map.high = 1u;
++	map.size = AUDIO_BUF_SIZE;
+ 	(void)glink_send_apr_pkt(APR_SVC_ASM, 0, 0,
+-	    ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map), 10);
+-	for (ms = 0; ms < 500; ms += 10) {
++	    ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map), 60);
++	for (ms = 0; ms < 500 && asm_map_handle == 0 &&
++	    asm_map_status == 0xffffffffu; ms += 10) {
+ 		while (glink_rx_one()) {
+ 		}
+ 		audio_wait(10);
+ 	}
+-	printf("SWEET AUDIO: ASM map handle %x status %u\n", asm_map_handle,
+-	    asm_map_status);
+-
+-	memset(wr, 0, sizeof(wr));
+-	wr[0] = (uint32_t)pa;
+-	wr[1] = (uint32_t)(pa >> 32);
+-	wr[2] = 0;            /* 0514 proved the DSP consumes the physical address with handle 0 */
+-	wr[3] = 16384;
++	printf("SWEET AUDIO: ASM map iova=%08x handle=%x status=%u\n",
++	    AUDIO_IOVA_BASE, asm_map_handle, asm_map_status);
++	if (asm_map_handle != 0 && asm_map_status == 0) {
++		memset(wr, 0, sizeof(wr));
++		wr[0] = AUDIO_IOVA_BASE;
++		wr[1] = 1u;
++		wr[2] = asm_map_handle;
++		wr[3] = 16384;
++		asm_write_done = 0;
++		asm_write_status = 0xffffffffu;
++		(void)glink_send_apr_pkt(APR_SVC_ASM, STREAM_PORT,
++		    STREAM_PORT, ASM_DATA_CMD_WRITE_V2, wr,
++		    sizeof(wr), 61);
++		for (ms = 0; ms < 1000 && !asm_write_done; ms += 10) {
++			while (glink_rx_one()) {
++			}
++			audio_wait(10);
++		}
++		printf("SWEET AUDIO: boot chime first done=%u status=%08x\n",
++		    asm_write_done, asm_write_status);
++		if (smmu != 0) {
++			printf("SWEET AUDIO: SMMU post-write sGFSR=%08x "
++			    "CB0_FSR=%08x CB0_FSYNR0=%08x CB0_FAR=%08x:%08x\n",
++			    audio_rd(smmu, SMMU_SGFSR),
++			    audio_rd(smmu, 0x20058u),
++			    audio_rd(smmu, 0x20068u),
++			    audio_rd(smmu, 0x20064u),
++			    audio_rd(smmu, 0x20060u));
++		}
++		if (asm_write_done && asm_write_status == 0) {
++			win_valid = 1;
++		}
++	}
+ 	uint32_t reps = 0;
+-	for (uint32_t rep = 0; rep < 12; rep++) {
++	if (!win_valid) {
++		printf("SWEET AUDIO: ASM map/write failed, skipping boot chime\n");
++	}
++	/* 0583: short ~1 s boot chime (12 x 16 KiB @ 48 kHz S16LE stereo). */
++	for (uint32_t rep = 0; win_valid && audio_chime && rep < 12; rep++) {
+ 		asm_write_done = 0;
+ 		(void)glink_send_apr_pkt(APR_SVC_ASM, STREAM_PORT,
+ 		    STREAM_PORT, ASM_DATA_CMD_WRITE_V2, wr, sizeof(wr),
+@@ -2844,10 +3756,173 @@ audio_asm_tone(void)
+ 			    "stopping\n", rep);
+ 			break;
+ 		}
++		if (rep == 5) {
++			audio_pri_mi2s_sample("mid-tone");
++		}
+ 		reps++;
+ 	}
+ 	printf("SWEET AUDIO: ASM 16 KiB tone x%u (tx %u rx %u)\n", reps,
+ 	    glink_tx_msgs, glink_rx_msgs);
++	if (win_valid) {
++		audio_sent_count = asm_done_count;
++		audio_dev_ready = 1;
++	}
++}
++
++/*
++ * 0583: /dev/lavender-audio — raw 48 kHz stereo S16LE PCM playback device.
++ * A write is given to the DSP in buffers of up to 16 KiB and returns at once while
++ * the DSP has fewer than AUDIO_SLOTS of them; WRITE_DONE (00010d99) frees one.
++ */
++static int
++lavender_audio_dev_open(__unused dev_t dev, __unused int flags,
++    __unused int devtype, __unused struct proc *p)
++{
++	return audio_dev_ready ? 0 : ENXIO;
++}
++
++static int
++lavender_audio_dev_close(__unused dev_t dev, __unused int flags,
++    __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++lavender_audio_dev_read(__unused dev_t dev, __unused struct uio *uio,
++    __unused int ioflag)
++{
++	return ENOTSUP;
++}
++
++static int
++lavender_audio_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data,
++    __unused int fflag, __unused struct proc *p)
++{
++	if (cmd == LAVENDER_AUDIO_GET_SLOTS) {
++		*(uint32_t *)(void *)data = AUDIO_SLOTS;
++		return 0;
++	}
++	return ENOTTY;
++}
++
++/* Buffers the DSP still has. With audio_dev_busy held. */
++static uint32_t
++audio_in_flight(void)
++{
++	while (glink_rx_one()) {
++	}
++	if ((int32_t)(audio_sent_count - asm_done_count) < 0) {
++		audio_sent_count = asm_done_count;      /* late answers after a timeout */
++	}
++	return audio_sent_count - asm_done_count;
++}
++
++static int
++lavender_audio_dev_write(__unused dev_t dev, struct uio *uio,
++    __unused int ioflag)
++{
++	uint32_t wr[8];
++	int err = 0;
++
++	if (!audio_dev_ready || tone_va_early == 0 || tone_pa_early == 0 ||
++	    asm_map_handle == 0) {
++		return ENXIO;
++	}
++	while (__sync_lock_test_and_set(&audio_dev_busy, 1) != 0) {
++		audio_wait(5);
++	}
++	while (uio_resid(uio) > 0) {
++		int64_t rem = uio_resid(uio);
++		uint32_t chunk = (rem > AUDIO_SLOT_SIZE) ? AUDIO_SLOT_SIZE :
++		    (uint32_t)rem;
++		uint32_t off = audio_next_slot * AUDIO_SLOT_SIZE;
++		uint32_t ms;
++
++		/* Align to 4-byte stereo S16 frame boundary. */
++		chunk &= ~3u;
++		if (chunk == 0) {
++			break;
++		}
++		/*
++		 * The DSP plays the buffers in order: with fewer than
++		 * AUDIO_SLOTS in flight the next one is free.
++		 */
++		for (ms = 0; audio_in_flight() >= AUDIO_SLOTS; ms += 5) {
++			if (ms >= 1000) {
++				break;
++			}
++			audio_wait(5);
++		}
++		if (ms >= 1000) {
++			audio_sent_count = asm_done_count;
++			err = EIO;
++			break;
++		}
++		err = uiomove((caddr_t)(tone_va_early + off), (int)chunk, uio);
++		if (err != 0) {
++			break;
++		}
++		flush_dcache64(tone_pa_early + off, chunk, TRUE);
++		memset(wr, 0, sizeof(wr));
++		wr[0] = AUDIO_IOVA_BASE + off;
++		wr[1] = 1u; /* SID 1 */
++		wr[2] = asm_map_handle;
++		wr[3] = chunk;
++		/* a send can fail while the DSP has given back no intent */
++		for (ms = 0; ms < 500; ms += 5) {
++			if (glink_send_apr_pkt(APR_SVC_ASM, STREAM_PORT,
++			    STREAM_PORT, ASM_DATA_CMD_WRITE_V2, wr,
++			    sizeof(wr), audio_dev_token)) {
++				break;
++			}
++			audio_wait(5);
++			(void)audio_in_flight();
++		}
++		if (ms >= 500) {
++			err = EIO;
++			break;
++		}
++		audio_dev_token++;
++		audio_sent_count++;
++		audio_next_slot = (audio_next_slot + 1) % AUDIO_SLOTS;
++	}
++	__sync_lock_release(&audio_dev_busy);
++	return err;
++}
++
++static const struct cdevsw lavender_audio_cdevsw = {
++	.d_open       = lavender_audio_dev_open,
++	.d_close      = lavender_audio_dev_close,
++	.d_read       = lavender_audio_dev_read,
++	.d_write      = lavender_audio_dev_write,
++	.d_ioctl      = lavender_audio_dev_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0,
++};
++
++static void
++lavender_audio_dev_register(void)
++{
++	if (!audio_dev_ready || audio_cmajor >= 0) {
++		return;
++	}
++	audio_cmajor = cdevsw_add(-1, &lavender_audio_cdevsw);
++	if (audio_cmajor < 0) {
++		printf("SWEET AUDIO: cdevsw_add failed\n");
++		return;
++	}
++	devfs_make_node(makedev(audio_cmajor, 0), DEVFS_CHAR,
++	    UID_ROOT, GID_WHEEL, 0666, "lavender-audio");
++	printf("SWEET AUDIO: registered /dev/lavender-audio (major %d, "
++	    "48kHz S16LE stereo)\n", audio_cmajor);
+ }
+ 
+ /* Read-modify-write one PM660L analog register (the SPMI helper whitelists
+@@ -2869,38 +3944,70 @@ pm660l_update(uint16_t reg, uint8_t mask, uint8_t val)
+  * widget): analog clock on, VBAT LDO/power stage, RX_EAR enable, then the
+  * SPKR_DRV_CTL power-up and the PA enable bit.
+  */
++/* Write a PM660L register, then read it back and log the result. */
++static void
++pm660l_wr(uint16_t reg, uint8_t mask, uint8_t val, const char *what)
++{
++	uint8_t v = 0;
++	int e = pm660l_update(reg, mask, val);
++
++	(void)sweet_spmi_lavender_read(3, 0xf000u + reg, &v);
++	printf("SWEET AUDIO: PM660L w %04x m %02x v %02x -> %02x (%d) %s\n",
++	    reg, mask, val, v, e, what);
++}
++
++/*
++ * F4: vendor PM660L speaker power-up for codec version 2.0 (CAJON_2_0):
++ * clock block, msm_anlg_cdc_boost_on (SEC_ACCESS, PERPH_RESET_CTL3,
++ * CURRENT_LIMIT 0xA2, SPKR_DRV*, SLOPE_COMP, DAC/OCP, BOOST_EN_CTL) and
++ * the SPK PA PRE/POST_PMU sequence.
++ */
+ static void
+ audio_pm660l_speaker(void)
+ {
+ 	if (audio_step != 14) {
+ 		return;
+ 	}
+-	audio_announce("PM660L clock block + speaker PA/boost enable");
+-	/* The audio_ext_clk MCLK enable register (qcom,mclk-clk-reg). */
++	audio_announce("PM660L clock block + speaker boost/PA enable (vendor 2.0)");
+ 	audio_wr(mclk, 0x18, 1);
+ 	printf("SWEET AUDIO: LPASS MCLK 0x15020018 -> %08x\n",
+ 	    audio_rd(mclk, 0x18));
+ 	audio_wait(5);
+-	(void)pm660l_update(0x0146, 0x30, 0x30);   /* MASTER_BIAS_CTL */
+-	(void)pm660l_update(0x0046, 0x80, 0x80);   /* CDC_RST_CTL */
+-	(void)pm660l_update(0x0048, 0x0c, 0x0c);   /* CDC_TOP_CLK_CTL */
++	pm660l_wr(0x0146, 0xff, 0x30, "MASTER_BIAS_CTL=0x30");
++	pm660l_wr(0x0046, 0x80, 0x80, "CDC_RST_CTL");
++	pm660l_wr(0x0048, 0x0c, 0x0c, "CDC_TOP_CLK_CTL");
+ 	audio_wait(2);
+-	/* Vendor DAPM "SPK DAC": SPKR_DAC_CTL bit 7 = 0 enables the DAC; the
+-	 * current limit goes back to the vendor default 0x82. */
+-	(void)pm660l_update(0x00b0, 0x03, 0x03);   /* SPKR_DAC_CTL */
+-	(void)pm660l_update(0x00c0, 0x82, 0x82);   /* CURRENT_LIMIT */
++	/* msm_anlg_cdc_boost_on, version >= CAJON_2_0 */
++	pm660l_wr(0x00da, 0x0f, 0x0f, "DIGITAL_PERPH_RESET_CTL3");
++	pm660l_wr(0x01d0, 0xff, 0xa5, "ANALOG_SEC_ACCESS=0xA5");
++	pm660l_wr(0x01da, 0xff, 0x0f, "ANALOG_PERPH_RESET_CTL3");
++	pm660l_wr(0x01c0, 0xff, 0xa2, "CURRENT_LIMIT=0xA2");
++	pm660l_wr(0x01b2, 0x69, 0x69, "SPKR_DRV_CTL|=0x69");
++	pm660l_wr(0x01b7, 0x01, 0x01, "SPKR_DRV_DBG|=0x01");
++	pm660l_wr(0x01c4, 0x88, 0x88, "SLOPE_COMP_IP_ZERO|=0x88");
++	pm660l_wr(0x01b0, 0x03, 0x03, "SPKR_DAC_CTL|=0x03");
++	pm660l_wr(0x01b4, 0xe1, 0xe1, "SPKR_OCP_CTL|=0xE1");
++	pm660l_wr(0x01c3, 0x40, 0x00, "BOOST_EN_CTL clear 0x40");
++	pm660l_wr(0x004a, 0x84, 0x84, "DIG_CLK_CTL|=0x84 (RX3 CLK)");
++	pm660l_wr(0x004a, 0x20, 0x20, "DIG_CLK_CTL|=0x20 (boost clock)");
++	pm660l_wr(0x01c3, 0x80, 0x80, "BOOST_EN_CTL|=0x80");
+ 	audio_wait(1);
+-	(void)pm660l_update(0x0049, 0x10, 0x10);   /* CDC_ANA_CLK_CTL */
+-	(void)pm660l_update(0x01b5, 0x01, 0x01);   /* SPKR_PWRSTG_CTL */
++	pm660l_wr(0x01c3, 0x40, 0x40, "BOOST_EN_CTL|=0x40");
++	audio_wait(2);
++	printf("SWEET AUDIO: PM660L boost sequence done\n");
++	pm660l_wr(0x0193, 0x81, 0x81, "RX_COM_BIAS_DAC|=0x81");
++	/* SPK PA PRE_PMU / POST_PMU */
++	pm660l_wr(0x0049, 0x10, 0x10, "ANA_CLK_CTL|=0x10");
++	pm660l_wr(0x01b5, 0x01, 0x01, "SPKR_PWRSTG_CTL|=0x01");
+ 	audio_wait(2);
+-	(void)pm660l_update(0x01b5, 0xe0, 0xe0);
+-	(void)pm660l_update(0x019e, 0x01, 0x01);   /* RX_EAR_CTL */
++	pm660l_wr(0x01b5, 0xe0, 0xe0, "SPKR_PWRSTG_CTL|=0xE0");
++	pm660l_wr(0x019e, 0x01, 0x01, "RX_EAR_CTL|=0x01");
+ 	audio_wait(2);
+-	(void)pm660l_update(0x01b2, 0xef, 0xef);   /* SPKR_DRV_CTL */
+-	(void)pm660l_update(0x01b2, 0x80, 0x80);   /* SPK PA enable */
++	pm660l_wr(0x01b2, 0xef, 0xef, "SPKR_DRV_CTL|=0xEF");
++	pm660l_wr(0x01b2, 0x80, 0x80, "SPK PA enable bit7");
++	pm660l_wr(0x01b0, 0x80, 0x80, "SPK DAC enable bit7");
+ 	printf("SWEET AUDIO: PM660L speaker PA writes done\n");
+ }
+-
+ /*
+  * F4 read-only: the PM660L clock-block and speaker registers plus the LPASS
+  * MCLK/pinctrl state, so the next write sequence is based on what is on.
+@@ -2973,14 +4080,62 @@ audio_swr_state(void)
+ 	if (audio_step < 15) {
+ 		return;
+ 	}
+-	audio_announce("LPASS core HW votes");
++	audio_announce("SWR master state after the LPASS core clock");
+ 	audio_wr(mclk, 0x18, 1);
+ 	printf("SWEET AUDIO: LPASS MCLK 0x15020018 -> %08x\n",
+ 	    audio_rd(mclk, 0x18));
+-	(void)audio_afe_vote(3, "LPASS_H", 30, 1);   /* MACRO */
+-	(void)audio_afe_vote(4, "LPASS_D", 31, 1);   /* DCODEC */
+-	(void)audio_afe_vote(2, "LPASS_A", 32, 1);   /* AVTIMER */
+-	audio_announce("SWR access skipped (the AP write stalls)");
++	printf("SWEET AUDIO: GCC GDSC 7d034=%08x 7d038=%08x 7d03c=%08x "
++	    "7d040=%08x 7d044=%08x 7d048=%08x 7d04c=%08x\n",
++	    audio_rd(gcc, 0x7d034), audio_rd(gcc, 0x7d038),
++	    audio_rd(gcc, 0x7d03c), audio_rd(gcc, 0x7d040),
++	    audio_rd(gcc, 0x7d044), audio_rd(gcc, 0x7d048),
++	    audio_rd(gcc, 0x7d04c));
++	printf("SWEET AUDIO: SWR[0000]=%08x [0004]=%08x [0008]=%08x "
++	    "[1044]=%08x [1048]=%08x\n",
++	    audio_rd(codec, 0x1000), audio_rd(codec, 0x1004),
++	    audio_rd(codec, 0x1008), audio_rd(codec, 0x1044),
++	    audio_rd(codec, 0x1048));
++	audio_announce("SWR master read done");
++}
++/*
++ * Early LPASS digital codec / PDM RX3 init, executed after the LPASS power-up
++ * and BEFORE the ADSP firmware starts.  The block is readable then (the 0500
++ * probe at ~51 s returned zeros without stalling); once the DSP audio is up an
++ * AP access to 0x152c0000 stalls.  The vendor msm-digital-cdc sequence is:
++ * PDM clock, MCLK 9.6 MHz selector, RX I2S clock (48 kHz/16-bit), RX3 unmute
++ * and RX3 MIX1 INP1 = RX3 (PDM_OUT_RX3).
++ */
++static void
++audio_dig_early_init(void)
++{
++	if (audio_step < 2) {
++		return;
++	}
++	audio_announce("LPASS digital codec/PDM RX3 init");
++	printf("SWEET AUDIO: DIG w 01c (CDC_CONN)\n");
++	audio_wr8(codec, 0x01c, 0x04);   /* CLK_OTHR_CTL: CDC_CONN */
++	printf("SWEET AUDIO: DIG w 024 (CLK_MCLK)\n");
++	audio_wr8(codec, 0x024, 0x01);   /* CLK_MCLK_CTL: MCLK on */
++	printf("SWEET AUDIO: DIG w 028 (PDM)\n");
++	audio_wr8(codec, 0x028, 0x03);   /* CLK_PDM_CTL: PDM clock on */
++	printf("SWEET AUDIO: DIG w 00c (RX I2S)\n");
++	audio_wr8(codec, 0x00c, 0x33);   /* 48k, 16-bit, RX I2S clock on */
++	printf("SWEET AUDIO: DIG w 0a4 (TOP 9.6)\n");
++	audio_wr8(codec, 0x0a4, 0x01);   /* TOP_CTL: 9.6 MHz MCLK */
++	printf("SWEET AUDIO: DIG w 094/198=05/09c\n");
++	audio_wr8(codec, 0x094, 0x00);   /* RX3_B6_CTL: unmute */
++	audio_wr8(codec, 0x198, 0x05);   /* CONN_RX3_B1: INP1 = RX3 (mux idx 5) */
++	audio_wr8(codec, 0x09c, 0x00);   /* RX3_VOL: 0 dB */
++	printf("SWEET AUDIO: DIG w 020 (CLK_RX_B1 RX3)\n");
++	audio_wr8(codec, 0x020, 0x04);   /* CLK_RX_B1_CTL: RX3 interpolator clock */
++	audio_wait(2);
++	printf("SWEET AUDIO: DIG init 01c=%02x 024=%02x 028=%02x 00c=%02x "
++	    "0a4=%02x 094=%02x 198=%02x 09c=%02x 020=%02x\n",
++	    audio_rd8(codec, 0x01c), audio_rd8(codec, 0x024),
++	    audio_rd8(codec, 0x028), audio_rd8(codec, 0x00c),
++	    audio_rd8(codec, 0x0a4), audio_rd8(codec, 0x094),
++	    audio_rd8(codec, 0x198), audio_rd8(codec, 0x09c),
++	    audio_rd8(codec, 0x020));
+ }
+ /* F5 read-only: the LPASS digital codec registers that feed PDM_OUT_RX3. */
+ static void
+@@ -3123,18 +4278,115 @@ audio_lpass_smmu(void)
+ 	    audio_rd(smmu, SMMU_IDR7));
+ 	printf("SWEET AUDIO: lpass smmu sGFAR %08x sGFSR %08x\n",
+ 	    audio_rd(smmu, SMMU_SGFAR), audio_rd(smmu, SMMU_SGFSR));
++	uint32_t free_slot = 0xffffffffu, has_sid1 = 0;
++
+ 	for (uint32_t i = 0; i < 16; i++) {
+ 		uint32_t smr = audio_rd(smmu, SMMU_SMR(i));
+ 		uint32_t s2cr;
+ 
+ 		if (!(smr & SMMU_SMR_VALID)) {
++			if (free_slot == 0xffffffffu) {
++				free_slot = i;
++			}
+ 			continue;
+ 		}
++		if ((smr & 0x7fffu) == 1u) {
++			has_sid1 = 1;
++		}
+ 		s2cr = audio_rd(smmu, SMMU_S2CR(i));
+ 		printf("SWEET AUDIO: lpass SMR[%u] %08x sid %04x -> S2CR %08x "
+ 		    "%s cb %u\n", i, smr, smr & 0x7fffu, s2cr,
+ 		    audio_smmu_type(s2cr), s2cr & 0xffu);
+ 	}
++	if (!has_sid1 && free_slot != 0xffffffffu) {
++		/*
++		 * 0572 proved S2CR rejects BYPASS (0x00010000 -> reads back
++		 * 0x00020000 FAULT). Install a minimal Stage-1 AArch64 4 KiB
++		 * identity table (1 GiB blocks for 0x80000000..0xffffffff,
++		 * Normal Non-Cacheable) in a free Context Bank (0..12) and
++		 * point SMR[free_slot] (SID 1) -> S2CR TRANSLATE (TYPE=0).
++		 */
++		uint32_t cb = 0;
++		vm_offset_t cb_off;
++		vm_offset_t l1_va = 0;
++		uint64_t l1_pa = 0;
++		uint64_t *l1;
++
++		for (cb = 0; cb < 13; cb++) {
++			uint32_t sctlr = audio_rd(smmu,
++			    0x20000u + (cb << 12) + 0x00u);
++			if ((sctlr & 1u) == 0) {
++				break;
++			}
++		}
++		if (cb < 13 && audio_contig(4096, &l1_va, &l1_pa) == 0 &&
++		    audio_contig(AUDIO_BUF_SIZE, &tone_va_early, &tone_pa_early) == 0) {
++			vm_offset_t l2_va = 0, l3_va = 0;
++			uint64_t l2_pa = 0, l3_pa = 0;
++
++			l1 = (uint64_t *)l1_va;
++			/* 0582: AP=01 (bit 6, RW EL0+EL1) to fix CB0 PF (0x08). */
++			/* L1 1 GiB blocks: [1:0]=01, Attr0(NC)=0, AP=01(RW),
++			 * SH=10(OSH), AF=1 -> 0x641. */
++			l1[2] = 0x0000000080000641ULL; /* 0x80000000..0xbfffffff */
++			l1[3] = 0x00000000c0000641ULL; /* 0xc0000000..0xffffffff */
++			/* Map IOVA 0x10000000 (AUDIO_BUF_SIZE) -> tone_pa_early */
++			if (audio_contig(4096, &l2_va, &l2_pa) == 0 &&
++			    audio_contig(4096, &l3_va, &l3_pa) == 0) {
++				uint64_t *l2 = (uint64_t *)l2_va;
++				uint64_t *l3 = (uint64_t *)l3_va;
++
++				l1[0] = l2_pa | 0x3ULL;
++				l2[0x80] = l3_pa | 0x3ULL; /* 0x10000000 */
++				for (uint32_t pg = 0; pg < AUDIO_BUF_SIZE / 4096; pg++) {
++					l3[pg] = (tone_pa_early +
++					    ((uint64_t)pg << 12)) | 0x643ULL;
++				}
++				flush_dcache64(l2_pa, 4096, TRUE);
++				flush_dcache64(l3_pa, 4096, TRUE);
++			}
++			flush_dcache64(l1_pa, 4096, TRUE);
++
++			cb_off = 0x20000u + (cb << 12);
++			printf("SWEET AUDIO: about to setup SMMU CB%u "
++			    "l1_pa=%llx slot=%u\n", cb,
++			    (unsigned long long)l1_pa, free_slot);
++			audio_wait(10);
++			/* GR1: CBAR = S1_TRANS_S2_BYPASS | WB | NSH, CBA2R = 64-bit */
++			audio_wr(smmu, 0x1000u + (cb << 2), 0x0001f300u);
++			audio_wr(smmu, 0x1800u + (cb << 2), 0x00000001u);
++			/* CB registers */
++			audio_wr(smmu, cb_off + 0x00u, 0x00000000u); /* SCTLR off */
++			audio_wr(smmu, cb_off + 0x10u, 0x00000001u); /* TTBCR2 36b PA */
++			audio_wr(smmu, cb_off + 0x20u, (uint32_t)l1_pa);
++			audio_wr(smmu, cb_off + 0x24u, (uint32_t)(l1_pa >> 32));
++			audio_wr(smmu, cb_off + 0x30u, 0x00802020u); /* EPD1, OSH, T0SZ=32 */
++			audio_wr(smmu, cb_off + 0x38u, 0x00000044u); /* MAIR0: Attr0=NC */
++			audio_wr(smmu, cb_off + 0x3cu, 0x00000000u); /* MAIR1 */
++			audio_wr(smmu, cb_off + 0x58u, 0xffffffffu); /* clear FSR */
++			audio_wr(smmu, cb_off + 0x610u, 0x00000000u); /* TLBIASID */
++			audio_wr(smmu, cb_off + 0x7f0u, 0x00000000u); /* TLBSYNC */
++			audio_wait(2);
++			audio_wr(smmu, cb_off + 0x00u, 0x00000001u); /* SCTLR M=1 */
++			/* GR0: TRANSLATE (TYPE=0) -> cb, match SID 1 */
++			audio_wr(smmu, SMMU_S2CR(free_slot), cb & 0xffu);
++			audio_wr(smmu, SMMU_SMR(free_slot), SMMU_SMR_VALID | 1u);
++			audio_wait(2);
++			smmu_saved_slot = free_slot;
++			smmu_saved_smr = audio_rd(smmu, SMMU_SMR(free_slot));
++			smmu_saved_s2cr = audio_rd(smmu, SMMU_S2CR(free_slot));
++			smmu_saved_gfsr = audio_rd(smmu, cb_off + 0x58u); /* CB_FSR */
++			smmu_saved_gfar = audio_rd(smmu, cb_off + 0x00u); /* CB_SCTLR */
++			smmu_saved_valid = 1;
++			printf("SWEET AUDIO: SMMU CB%u ready SMR[%u]=%08x "
++			    "S2CR=%08x SCTLR=%08x FSR=%08x\n", cb, free_slot,
++			    smmu_saved_smr, smmu_saved_s2cr,
++			    smmu_saved_gfar, smmu_saved_gfsr);
++		} else {
++			printf("SWEET AUDIO: SMMU no free CB or L1 alloc fail "
++			    "(cb=%u)\n", cb);
++		}
++	}
+ }
+ 
+ static void
+@@ -3155,6 +4407,11 @@ audio_lpass_blocks(void)
+ 	printf("SWEET AUDIO: lpi pinctrl %08x %08x %08x %08x\n",
+ 	    audio_rd(pinctrl, 0x000), audio_rd(pinctrl, 0x004),
+ 	    audio_rd(pinctrl, 0x008), audio_rd(pinctrl, 0x00c));
++	printf("SWEET AUDIO: LPI early 18=%08x/%08x 20=%08x/%08x "
++	    "21=%08x/%08x\n", audio_rd(pinctrl, 0x8000),
++	    audio_rd(pinctrl, 0x8004), audio_rd(pinctrl, 0x8020),
++	    audio_rd(pinctrl, 0x8024), audio_rd(pinctrl, 0x8030),
++	    audio_rd(pinctrl, 0x8034));
+ 	printf("SWEET AUDIO: mclk_reg %08x, avtimer %08x %08x\n",
+ 	    audio_rd(mclk, 0x018), audio_rd(avtimer, 0x00c),
+ 	    audio_rd(avtimer, 0x010));
+@@ -3324,6 +4581,571 @@ audio_apcs(void)
+ 	    (audio_rd(apcs, 0x008) >> 10) & 1u);
+ }
+ 
++static void
++audio_rpm_probe(void)
++{
++	vm_offset_t rpm;
++
++	if (audio_step < 1) {
++		return;
++	}
++	audio_announce("read the RPM GLINK TOC at the end of the message RAM (read only)");
++	rpm = ml_io_map(RPM_MSG_RAM_PA, RPM_MSG_RAM_SIZE);
++	if (rpm == 0) {
++		printf("SWEET AUDIO: RPM message RAM map failed\n");
++		return;
++	}
++	{
++		uint32_t toc = RPM_MSG_RAM_SIZE - 256u;
++		uint32_t magic = audio_rd(rpm, toc);
++		uint32_t count = audio_rd(rpm, toc + 4);
++
++		printf("SWEET AUDIO: RPM TOC magic %08x count %u\n", magic, count);
++		if (magic != 0x67727430u || count > 20) {
++			printf("SWEET AUDIO: RPM TOC invalid\n");
++			return;
++		}
++		for (uint32_t i = 0; i < count; i++) {
++			uint32_t e = toc + 8 + i * 12;
++			uint32_t id = audio_rd(rpm, e);
++			uint32_t off = audio_rd(rpm, e + 4);
++			uint32_t size = audio_rd(rpm, e + 8);
++
++			printf("SWEET AUDIO: RPM TOC entry %u id %08x off %x size %x",
++			    i, id, off, size);
++			if ((id == 0x61703272u || id == 0x72326170u) &&
++			    off + 8 <= RPM_MSG_RAM_SIZE) {
++				printf(" tail %08x head %08x",
++				    audio_rd(rpm, off), audio_rd(rpm, off + 4));
++			}
++			printf("\n");
++		}
++	}
++	printf("SWEET AUDIO: RPM TOC done\n");
++}
++
++/*
++ * Read-only scan of the SMEM APPS<->RPM partition (0/1) at offset 0x11b000,
++ * looking for the SMD channel headers ($CH/$FIFO) and the rpm_requests name.
++ */
++static void
++audio_rpm_smem_probe(void)
++{
++	vm_offset_t s;
++	uint32_t off, w, i, j;
++	uint32_t hits = 0;
++
++	if (audio_step < 1) {
++		return;
++	}
++	s = ml_io_map_unmappable(SMEM_PA, SMEM_SIZE, VM_WIMG_IO);
++	if (s == 0) {
++		printf("SWEET AUDIO: RPM SMEM map failed\n");
++		return;
++	}
++	audio_announce("scan the SMEM APPS<->RPM partition 0/1 for SMD channels (read only)");
++	printf("SWEET AUDIO: RPM SMEM first words");
++	for (i = 0; i < 8; i++) {
++		printf(" %08x", audio_rd(s, 0x11b000 + i * 4));
++	}
++	printf("\n");
++	for (off = 0; off < 0x94000; off += 4) {
++		w = audio_rd(s, 0x11b000 + off);
++		if ((w & 0x00ffffffu) == 0x00484324u || w == 0x46494624u ||
++		    w == 0x30747267u || (w & 0x00ffffffu) == 0x006d7072u ||
++		    w == 0x5f6d7072u) {
++			printf("SWEET AUDIO: RPM SMEM hit %05x:", off);
++			for (j = 0; j < 8; j++) {
++				printf(" %08x", audio_rd(s, 0x11b000 + off + j * 4));
++			}
++			printf("\n");
++			if (++hits >= 24) {
++				printf("SWEET AUDIO: RPM SMEM more hits skipped\n");
++				break;
++			}
++		}
++	}
++	printf("SWEET AUDIO: RPM SMEM scan done (%u hits)\n", hits);
++}
++
++/* --- RPM GLINK (ap2r/r2ap) + PM660 S4 vote ----------------------------- */
++#define RPM_RI_MAX 8u
++
++struct rpm_s4_state {
++	vm_offset_t va;
++	vm_offset_t apcs_posted;
++	uint32_t tx_off, tx_len, rx_off, rx_len;
++	uint32_t tx_head, rx_tail;
++	uint32_t ri_id[RPM_RI_MAX], ri_size[RPM_RI_MAX], ri_used[RPM_RI_MAX];
++	uint32_t ri_count;
++	uint32_t ver_ack, open_ack, rcid;
++	uint32_t msg_id;
++	uint32_t ack_seen, ack_id, err_seen;
++	uint32_t tx_msgs, rx_msgs;
++};
++
++static void
++rpm_fifo_put(struct rpm_s4_state *s, const uint8_t *p, uint32_t n)
++{
++	while (n--) {
++		audio_wr8(s->va, s->tx_off + 8 + s->tx_head, *p++);
++		if (++s->tx_head >= s->tx_len) {
++			s->tx_head = 0;
++		}
++	}
++}
++
++static int
++rpm_tx_frame(struct rpm_s4_state *s, const void *hdr, uint32_t hlen,
++    const void *data, uint32_t dlen)
++{
++	uint32_t need = (hlen + dlen + 7u) & ~7u;
++	uint32_t head = 0, tail = 0, avail = 0;
++	int n;
++
++	for (n = 0; n < 500; n++) {
++		head = audio_rd(s->va, s->tx_off + 4);
++		tail = audio_rd(s->va, s->tx_off);
++		avail = tail <= head ? s->tx_len - head + tail : tail - head;
++		if (avail >= need + 8u) {
++			break;
++		}
++		audio_wait(1);
++	}
++	if (n == 500) {
++		printf("SWEET AUDIO: RPM TX full (head %x tail %x)\n", head,
++		    tail);
++		return 0;
++	}
++	{
++		uint8_t frame[512];
++
++		if (hlen + dlen > sizeof(frame)) {
++			printf("SWEET AUDIO: RPM tx frame too large %u+%u\n",
++			    hlen, dlen);
++			return 0;
++		}
++		memcpy(frame, hdr, hlen);
++		if (dlen != 0) {
++			memcpy(frame + hlen, data, dlen);
++		}
++		if (need > hlen + dlen) {
++			memset(frame + hlen + dlen, 0, need - (hlen + dlen));
++		}
++		printf("SWEET AUDIO: RPM tx put32 %u+%u at head %x (tail %x avail %x)\n",
++		    hlen, dlen, head, tail, avail);
++		for (uint32_t i = 0; i < need; i += 4) {
++			uint32_t w;
++
++			memcpy(&w, frame + i, 4);
++			audio_wr(s->va, s->tx_off + 8 + s->tx_head, w);
++			s->tx_head += 4;
++			if (s->tx_head >= s->tx_len) {
++				s->tx_head = 0;
++			}
++		}
++		printf("SWEET AUDIO: RPM tx data32 written, head %x\n",
++		    s->tx_head);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("SWEET AUDIO: RPM tx head write %x\n", s->tx_head);
++	audio_wr(s->va, s->tx_off + 4, s->tx_head);
++	printf("SWEET AUDIO: RPM tx head written, kick posted\n");
++	if (s->apcs_posted != 0) {
++		__asm__ volatile("dmb ishst" ::: "memory");
++		*(volatile uint32_t *)(s->apcs_posted + 0x008) =
++		    1u << RPM_IRQ_BIT;
++		printf("SWEET AUDIO: RPM tx kicked posted\n");
++	} else {
++		printf("SWEET AUDIO: RPM tx no posted APCS, kick skipped\n");
++	}
++	s->tx_msgs++;
++	return 1;
++}
++
++static uint32_t
++rpm_rx_avail(struct rpm_s4_state *s)
++{
++	uint32_t head = audio_rd(s->va, s->rx_off + 4);
++	uint32_t tail = s->rx_tail;
++
++	return head >= tail ? head - tail : s->rx_len - tail + head;
++}
++
++static void
++rpm_rx_peek(struct rpm_s4_state *s, uint32_t off, void *dst, uint32_t n)
++{
++	uint8_t *d = dst;
++	uint32_t p = s->rx_tail + off;
++	uint32_t i = 0;
++
++	if (p >= s->rx_len) {
++		p -= s->rx_len;
++	}
++	/* The RPM message RAM only services 32-bit accesses; read words. */
++	while (i < n) {
++		uint32_t w = audio_rd(s->va, s->rx_off + 8 + p);
++		uint32_t take = (n - i) < 4u ? (n - i) : 4u;
++
++		memcpy(d + i, &w, take);
++		i += take;
++		p += 4;
++		if (p >= s->rx_len) {
++			p = 0;
++		}
++	}
++}
++
++static void
++rpm_rx_advance(struct rpm_s4_state *s, uint32_t n)
++{
++	s->rx_tail += n;
++	while (s->rx_tail >= s->rx_len) {
++		s->rx_tail -= s->rx_len;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	audio_wr(s->va, s->rx_off, s->rx_tail);
++}
++
++static void
++rpm_parse_rsp(struct rpm_s4_state *s, const uint8_t *buf, uint32_t len)
++{
++	uint32_t p = 8;
++
++	if (len < 8 || audio_le32(buf) != RPM_SVC_REQUEST) {
++		printf("SWEET AUDIO: RPM rsp bad hdr len %u\n", len);
++		return;
++	}
++	while (p + 8 <= len) {
++		uint32_t type = audio_le32(buf + p);
++		uint32_t mlen = audio_le32(buf + p + 4);
++
++		if (type == RPM_MSG_ID_TYPE) {
++			s->ack_id = (mlen >= 4) ? audio_le32(buf + p + 8) : 0;
++			s->ack_seen++;
++			printf("SWEET AUDIO: RPM ACK msg %u\n", s->ack_id);
++		} else if (type == RPM_MSG_ERR_TYPE) {
++			char msg[32];
++			uint32_t n = mlen;
++
++			if (n > sizeof(msg) - 1) {
++				n = sizeof(msg) - 1;
++			}
++			for (uint32_t i = 0; i < n; i++) {
++				msg[i] = (char)buf[p + 8 + i];
++			}
++			msg[n] = '\0';
++			s->err_seen++;
++			printf("SWEET AUDIO: RPM ERR '%s'\n", msg);
++		}
++		if (mlen == 0) {
++			break;
++		}
++		p += (8u + mlen + 3u) & ~3u;
++	}
++}
++
++static void
++rpm_rx_poll(struct rpm_s4_state *s)
++{
++	while (rpm_rx_avail(s) >= 8) {
++		struct glink_msg m;
++		uint32_t avail = rpm_rx_avail(s);
++
++		rpm_rx_peek(s, 0, &m, sizeof(m));
++		switch (m.cmd) {
++		case GCMD_VERSION: {
++			struct glink_msg a = { GCMD_VERSION_ACK, 1,
++			    GLINK_FEATURES };
++
++			(void)rpm_tx_frame(s, &a, sizeof(a), NULL, 0);
++			rpm_rx_advance(s, 8);
++			break;
++		}
++		case GCMD_VERSION_ACK:
++			printf("SWEET AUDIO: RPM glink VERSION_ACK %u features %x\n",
++			    m.p1, m.p2);
++			s->ver_ack = 1;
++			rpm_rx_advance(s, 8);
++			break;
++		case GCMD_OPEN_ACK:
++			printf("SWEET AUDIO: RPM glink OPEN_ACK rcid %u\n", m.p1);
++			s->open_ack = 1;
++			s->rcid = m.p1;
++			rpm_rx_advance(s, 8);
++			break;
++		case GCMD_OPEN: {
++			struct glink_msg a = { GCMD_OPEN_ACK, m.p1, 0 };
++
++			(void)rpm_tx_frame(s, &a, sizeof(a), NULL, 0);
++			rpm_rx_advance(s, 8);
++			break;
++		}
++		case GCMD_INTENT: {
++			uint32_t len = (8u + 8u * m.p2 + 7u) & ~7u;
++
++			if (avail < len) {
++				return;
++			}
++			for (uint32_t i = 0; i < m.p2 &&
++			    s->ri_count < RPM_RI_MAX; i++) {
++				uint32_t pair[2];
++
++				rpm_rx_peek(s, 8 + 8 * i, pair,
++				    sizeof(pair));
++				s->ri_size[s->ri_count] = pair[0];
++				s->ri_id[s->ri_count] = pair[1];
++				s->ri_used[s->ri_count] = 0;
++				s->ri_count++;
++			}
++			rpm_rx_advance(s, len);
++			break;
++		}
++		case GCMD_RX_DONE:
++		case GCMD_RX_DONE_W_REUSE:
++			for (uint32_t i = 0; i < s->ri_count; i++) {
++				if (s->ri_id[i] == m.p2) {
++					s->ri_used[i] = 0;
++				}
++			}
++			rpm_rx_advance(s, 8);
++			break;
++		case GCMD_TX_DATA:
++		case GCMD_TX_DATA_CONT: {
++			struct glink_data_hdr h;
++			uint8_t buf[256];
++
++			if (avail < sizeof(h)) {
++				return;
++			}
++			rpm_rx_peek(s, 0, &h, sizeof(h));
++			if (avail < sizeof(h) + h.chunk) {
++				return;
++			}
++			uint32_t n = h.chunk;
++
++			if (n > sizeof(buf)) {
++				n = sizeof(buf);
++			}
++			rpm_rx_peek(s, sizeof(h), buf, n);
++			s->rx_msgs++;
++			rpm_parse_rsp(s, buf, n);
++			{
++				struct glink_msg a = { GCMD_RX_DONE,
++				    (uint16_t)RPM_LCID, m.p2 };
++
++				(void)rpm_tx_frame(s, &a, sizeof(a), NULL, 0);
++			}
++			rpm_rx_advance(s, (sizeof(h) + h.chunk + 7u) & ~7u);
++			break;
++		}
++		case GCMD_CLOSE:
++		case GCMD_CLOSE_ACK:
++		case GCMD_SIGNALS:
++		case GCMD_READ_NOTIF:
++		default:
++			rpm_rx_advance(s, 8);
++			break;
++		}
++	}
++}
++
++static int
++rpm_glink_open(struct rpm_s4_state *s)
++{
++	uint32_t toc = RPM_MSG_RAM_SIZE - 256u;
++	uint32_t magic, count, tx_off = 0, tx_len = 0, rx_off = 0, rx_len = 0;
++	uint32_t t;
++	struct glink_msg m;
++
++	memset(s, 0, sizeof(*s));
++	printf("SWEET AUDIO: RPM map start\n");
++	s->va = ml_io_map(RPM_MSG_RAM_PA, RPM_MSG_RAM_SIZE);
++	printf("SWEET AUDIO: RPM map done %lx\n", (unsigned long)s->va);
++	if (s->va == 0) {
++		printf("SWEET AUDIO: RPM GLINK map failed\n");
++		return 0;
++	}
++	s->apcs_posted = ml_io_map_unmappable(APCS_IPC_PA, APCS_IPC_SIZE,
++	    VM_WIMG_POSTED);
++	printf("SWEET AUDIO: RPM APCS posted map %lx\n",
++	    (unsigned long)s->apcs_posted);
++	printf("SWEET AUDIO: RPM TOC read start\n");
++	magic = audio_rd(s->va, toc);
++	count = audio_rd(s->va, toc + 4);
++	printf("SWEET AUDIO: RPM TOC read done %08x/%u\n", magic, count);
++	if (magic != RPM_TOC_MAGIC || count > 20) {
++		printf("SWEET AUDIO: RPM GLINK TOC invalid %08x/%u\n", magic,
++		    count);
++		return 0;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t e = toc + 8 + i * 12;
++		uint32_t id = audio_rd(s->va, e);
++		uint32_t off = audio_rd(s->va, e + 4);
++		uint32_t size = audio_rd(s->va, e + 8);
++
++		if (id == RPM_TX_FIFO_ID) {
++			tx_off = off;
++			tx_len = size;
++		}
++		if (id == RPM_RX_FIFO_ID) {
++			rx_off = off;
++			rx_len = size;
++		}
++	}
++	if (tx_len == 0 || rx_len == 0) {
++		printf("SWEET AUDIO: RPM GLINK TOC has no ap2r/r2ap\n");
++		return 0;
++	}
++	s->tx_off = tx_off;
++	s->tx_len = tx_len;
++	s->rx_off = rx_off;
++	s->rx_len = rx_len;
++	s->tx_head = 0;
++	s->rx_tail = 0;
++	printf("SWEET AUDIO: RPM GLINK fifos tx %x/%x rx %x/%x tx_wi %08x rx_ri %08x\n",
++	    tx_off, tx_len, rx_off, rx_len, audio_rd(s->va, tx_off + 4),
++	    audio_rd(s->va, rx_off));
++	/* FIFOs are already zero (the TOC probe showed head/tail 0); skip the
++	 * redundant zero writes and go straight to the VERSION frame. */
++
++	memset(&m, 0, sizeof(m));
++	m.cmd = GCMD_VERSION;
++	m.p1 = 1;
++	m.p2 = GLINK_FEATURES;
++	(void)rpm_tx_frame(s, &m, sizeof(m), NULL, 0);
++	for (t = 0; t < 2000 && !s->ver_ack; t += 10) {
++		rpm_rx_poll(s);
++		audio_wait(10);
++	}
++	printf("SWEET AUDIO: RPM GLINK VERSION %s after %u ms\n",
++	    s->ver_ack ? "acked" : "NOT acked", t);
++	if (!s->ver_ack) {
++		return 0;
++	}
++
++	{
++		struct {
++			struct glink_msg m;
++			char name[16];
++		} __attribute__((packed)) o;
++
++		memset(&o, 0, sizeof(o));
++		o.m.cmd = GCMD_OPEN;
++		o.m.p1 = RPM_LCID;
++		o.m.p2 = sizeof("rpm_requests");
++		memcpy(o.name, "rpm_requests", sizeof("rpm_requests"));
++		(void)rpm_tx_frame(s, &o, sizeof(o.m) + sizeof("rpm_requests"),
++		    NULL, 0);
++	}
++	for (t = 0; t < 2000 && !s->open_ack; t += 10) {
++		rpm_rx_poll(s);
++		audio_wait(10);
++	}
++	printf("SWEET AUDIO: RPM GLINK OPEN rpm_requests %s after %u ms (rcid %u)\n",
++	    s->open_ack ? "acked" : "NOT acked", t, s->rcid);
++	if (!s->open_ack) {
++		return 0;
++	}
++
++	/* The stock glink_rpm_native transport sets einfo->intentless = true:
++	 * no INTENT exchange and no RX_INTENT_REQ; TX_DATA uses p2 = 0. */
++	printf("SWEET AUDIO: RPM GLINK is intentless (stock intentless=true); skipping intents\n");
++	return 1;
++}
++
++static int
++rpm_reg_write(struct rpm_s4_state *s, uint32_t key, uint32_t value)
++{
++	uint8_t frame[64];
++	struct glink_data_hdr *h = (struct glink_data_hdr *)frame;
++	uint32_t *w = (uint32_t *)(frame + sizeof(*h));
++	uint32_t id = ++s->msg_id;
++	uint32_t prev_ack = s->ack_seen, prev_err = s->err_seen;
++	uint32_t t;
++
++	memset(frame, 0, sizeof(frame));
++	h->m.cmd = GCMD_TX_DATA;
++	h->m.p1 = RPM_LCID;
++	h->m.p2 = 0;      /* intentless RPM GLINK: no remote RX intent */
++	h->chunk = 40;
++	h->left = 0;
++	w[0] = RPM_SVC_REQUEST;     /* qcom_rpm_header.service_type */
++	w[1] = 32;                  /* qcom_rpm_header.length */
++	w[2] = id;                  /* qcom_rpm_request.msg_id */
++	w[3] = 0;                   /* flags: ACTIVE */
++	w[4] = RPM_TYPE_SMPA;       /* type "smpa" */
++	w[5] = 4;                   /* id 4 = S4 */
++	w[6] = 12;                  /* data_len */
++	w[7] = key;
++	w[8] = 4;
++	w[9] = value;
++	(void)rpm_tx_frame(s, frame, sizeof(*h) + 40, NULL, 0);
++	printf("SWEET AUDIO: RPM -> S4 key %08x val %u msg %u (intentless)\n",
++	    key, value, id);
++	for (t = 0; t < 1500; t += 10) {
++		rpm_rx_poll(s);
++		if (s->ack_seen > prev_ack || s->err_seen > prev_err) {
++			break;
++		}
++		audio_wait(10);
++	}
++	printf("SWEET AUDIO: RPM S4 key %08x %s after %u ms\n", key,
++	    (s->ack_seen > prev_ack) ? "ACK" :
++	    (s->err_seen > prev_err) ? "ERR" : "no ack", t);
++	return s->ack_seen > prev_ack;
++}
++
++static void
++audio_rpm_s4(void)
++{
++	struct rpm_s4_state st;
++
++	if (audio_step < 1) {
++		return;
++	}
++	audio_announce("RPM GLINK handshake and PM660 S4 vote (single request, paced)");
++	if (!rpm_glink_open(&st)) {
++		printf("SWEET AUDIO: RPM GLINK open failed\n");
++		return;
++	}
++	printf("SWEET AUDIO: RPM GLINK intentless open OK; pausing 1 s before swen\n");
++	audio_wait(1000);
++	(void)rpm_reg_write(&st, RPM_KEY_SWEN, 1);
++	printf("SWEET AUDIO: RPM S4 swen-only step done (acks %u errs %u tx %u rx %u)\n",
++	    st.ack_seen, st.err_seen, st.tx_msgs, st.rx_msgs);
++}
++
++/*
++ * Read-only SPMI probe of the PM660 S4 SMPS (mainline qcom_spmi-regulator:
++ * PM660 SID 0, S4 base 0x1d00; common regs type 0x04, subtype 0x05,
++ * voltage range 0x40, voltage set 0x41, mode 0x45, enable 0x46).
++ */
++static void
++audio_pm660_s4_probe(void)
++{
++	static const uint16_t regs[] = {
++		0x01, 0x04, 0x05, 0x40, 0x41, 0x45, 0x46, 0x48, 0x4c, 0x61,
++	};
++
++	if (audio_step < 1) {
++		return;
++	}
++	audio_announce("read PM660 S4 SMPS registers over SPMI (SID 0/1, base 0x1d00)");
++	for (uint32_t sid = 0; sid <= 1; sid++) {
++		for (uint32_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
++			uint8_t v = 0;
++			int err = sweet_spmi_lavender_read(sid,
++			    0x1d00u + regs[i], &v);
++
++			printf("SWEET AUDIO: PM660 S4 sid %u reg 1d%02x = %02x (%d)\n",
++			    sid, regs[i], v, err);
++			audio_wait(10);
++		}
++	}
++}
++
+ static void
+ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -3343,6 +5165,12 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 		return;
+ 	}
+ 	audio_gcc();
++	/*
++	 * 0584: the RPM and PM660 S4 probes are not called any more. They were
++	 * diagnostics of the internal codec path; the RPM message RAM belongs to
++	 * the BIMC vote (0372) and the SPMI arbiter to the keys and the WLED.
++	 * audio_rpm_s4() stays disabled: its GLINK handshake wedged the system.
++	 */
+ 
+ 	if (audio_step >= 2) {
+ 		(void)audio_power_up();
+@@ -3365,6 +5193,12 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 
+ 	codec = ml_io_map(LPASS_CODEC_PA, LPASS_CODEC_SIZE);
+ 	pinctrl = ml_io_map(LPASS_PINCTRL_PA, LPASS_PINCTRL_SIZE);
++	printf("SWEET AUDIO: about to map TLMM i2c/mi2s/spk windows\n");
++	tlmm_i2c = ml_io_map(TLMM_I2C_PA, TLMM_I2C_SIZE);
++	tlmm_mi2s = ml_io_map(TLMM_MI2S_PA, TLMM_MI2S_SIZE);
++	tlmm_spk = ml_io_map(TLMM_SPK_PA, TLMM_SPK_SIZE);
++	printf("SWEET AUDIO: TLMM maps i2c=%d mi2s=%d spk=%d\n",
++	    tlmm_i2c != 0, tlmm_mi2s != 0, tlmm_spk != 0);
+ 	mclk = ml_io_map(LPASS_MCLK_PA, LPASS_MCLK_SIZE);
+ 	avtimer = ml_io_map(LPASS_AVTIMER_PA, LPASS_AVTIMER_SIZE);
+ 	if (codec != 0 && pinctrl != 0 && mclk != 0 && avtimer != 0) {
+@@ -3410,13 +5244,11 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 		audio_wait(3000);
+ 		audio_glink_apr();
+ 	}
+-	if (audio_step >= 8) {
+-		audio_pm660l();
+-	}
+-	if (audio_step >= 9) {
+-		audio_pm660l_write();
+-	}
++	/* 0583: PM660L/LPI internal-codec path removed (lavender uses external
++	 * MAX98937 on I2C6 0x3a + Primary MI2S RX 0x1000). */
+ 	if (audio_step >= 10) {
++		audio_smartpa_probe();
++		audio_pri_mi2s_pins();
+ 		audio_afe_port();
+ 	}
+ 	if (audio_step >= 11) {
+@@ -3425,15 +5257,11 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (audio_step >= 12) {
+ 		audio_asm_route();
+ 	}
+-	if (audio_step >= 14) {
+-		audio_pm660l_speaker();
+-	}
+ 	if (audio_step >= 13) {
++		audio_max98927_enable();
+ 		audio_asm_tone();
+-	}
+-	if (audio_step >= 15) {
+-		audio_pm660l_state();
+-		audio_swr_state();
++		lavender_audio_dev_register();
++		audio_max98937_dump("post-tone");
+ 	}
+ 
+ 	printf("SWEET AUDIO: probe done (lavaud=%u)\n", audio_step);
+@@ -3443,7 +5271,7 @@ int
+ lavender_audio_probe(void)
+ {
+ 	static int started;
+-	uint32_t step = 0, force = 0, copy = 1, probe = 0;
++	uint32_t step = 0, force = 0, copy = 1, probe = 0, chime = 0;
+ 	thread_t thread;
+ 
+ 	if (started ||
+@@ -3458,8 +5286,14 @@ lavender_audio_probe(void)
+ 	audio_copy = copy != 0;
+ 	(void)PE_parse_boot_argn("lavaudprobe", &probe, sizeof(probe));
+ 	audio_probe = probe != 0;
+-	if (kernel_thread_start(lavender_audio_thread, NULL, &thread) ==
+-	    KERN_SUCCESS) {
++	(void)PE_parse_boot_argn("lavaudchime", &chime, sizeof(chime));
++	audio_chime = chime != 0;
++	/*
++	 * 0584: below the user interface. The firmware copy keeps a core busy for
++	 * ~20 s while backboardd and SpringBoard start.
++	 */
++	if (kernel_thread_start_priority(lavender_audio_thread, NULL,
++	    AUDIO_THREAD_PRI, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+ 	return 0;
