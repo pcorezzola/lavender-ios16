@@ -3367,6 +3367,66 @@ rpm_request(uint32_t rsc_id, uint32_t set, const uint32_t *keys,
 	return rpm_request_ex(RPM_RSC_LDOA, rsc_id, set, keys, vals, n);
 }
 
+/* --- 0782: direct SPMI (same recipe as the camera/audio drivers) --- */
+#define WLAN_SPMI_CORE_PA   0x0800f000u
+#define WLAN_SPMI_CFG_PA    0x0800a000u
+#define WLAN_SPMI_OBS_PA    0x09400000u
+#define WLAN_SPMI_STRIDE    0x8000u
+#define WLAN_SPMI_APID_MAP  0x800u
+#define WLAN_SPMI_NO_APID   0xffffu
+
+static inline void
+wlan_wr(vm_offset_t base, uint32_t off, uint32_t v)
+{
+	*(volatile uint32_t *)(base + off) = v;
+	__asm__ volatile("dsb st" ::: "memory");
+}
+
+/* PPID = (sid << 8) | peripheral, found in the 512-entry APID map. */
+static uint16_t
+wlan_spmi_apid(vm_offset_t core, unsigned sid, unsigned periph)
+{
+	uint32_t apid;
+
+	for (apid = 0; apid < 512u; apid++) {
+		uint32_t map = wlan_rd(core, WLAN_SPMI_APID_MAP + 4u * apid);
+
+		if (map != 0 && ((map >> 8) & 0xfffu) ==
+		    ((sid << 8) | periph)) {
+			return (uint16_t)apid;
+		}
+	}
+	return WLAN_SPMI_NO_APID;
+}
+
+static int
+wlan_spmi_read(vm_offset_t core, uint16_t apid, uint16_t addr, uint8_t *out)
+{
+	vm_offset_t chan;
+	uint32_t cmd, status;
+	unsigned i;
+
+	(void)core;
+	chan = ml_io_map(WLAN_SPMI_OBS_PA + WLAN_SPMI_STRIDE * apid, 0x1000);
+	if (chan == 0) {
+		return 5;
+	}
+	cmd = (1u << 27) | ((addr & 0xffu) << 4);       /* EXT_READL */
+	wlan_wr(chan, 0x00, cmd);
+	for (i = 0; i < 1000; i++) {
+		status = wlan_rd(chan, 0x08);
+		if (status & 1u) {
+			if (status & 0x0eu) {
+				return 5;
+			}
+			*out = (uint8_t)wlan_rd(chan, 0x18);
+			return 0;
+		}
+		wlan_wait(1);
+	}
+	return 110;   /* ETIMEDOUT */
+}
+
 static void
 wlan_rails_on(void)
 {
@@ -3488,24 +3548,63 @@ wlan_rails_on(void)
 	 * requests are dropped harmlessly.
 	 */
 	/*
-	 * 0781: 0780 proved a forced SPI 168 pending is harmless (0x100
-	 * latched, board lived, rmtfs/QRTR kept running). Now separate the
-	 * RPM reply from the vote effect: send a request that makes the RPM
-	 * reply but only touches the SLEEP set (unused while the AP is
-	 * awake). If the board lives, replies are fine and the earlier
-	 * deaths were the active vote effect; if it dies, the reply kills.
+	 * 0782: SPMI probe of the PM660 LDOs (SID 1). 0781 showed that even a
+	 * sleep-set-only request kills the SoC, so the RPM path is out. The
+	 * audio/camera drivers access the PMIC directly over SPMI; read the
+	 * WCN3990 rails the same way. Bases from mainline
+	 * qcom_spmi-regulator: pm660 l5 0x4400 (CX, do not touch), l6 0x4500
+	 * (1.3 V RFA), l9 0x4800 (1.8 V XO), l19 0x5200 (3.3 V CH0).
 	 */
-	printf("SWEET RPM: sleep only clka4\n");
 	{
-		uint32_t kc[1] = { RPM_KEY_PCCB };
-		uint32_t vc[1] = { 1 };
+		vm_offset_t core = ml_io_map(WLAN_SPMI_CORE_PA, 0x1000);
+		vm_offset_t cfg = ml_io_map(WLAN_SPMI_CFG_PA, 0x1000);
+		static const uint16_t bases[4] = { 0x4400, 0x4500, 0x4800,
+		    0x5200 };
+		static const char *names[4] = { "l5", "l6", "l9", "l19" };
 
-		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_SLEEP,
-		    kc, vc, 1);
+		if (core == 0) {
+			printf("SWEET RPM: SPMI core map failed\n");
+		} else {
+			printf("SWEET RPM: spmi version %x\n", wlan_rd(core, 0));
+			for (unsigned k = 0; k < 4; k++) {
+				uint16_t base = bases[k];
+				uint16_t apid = wlan_spmi_apid(core, 1,
+				    base >> 8);
+				uint32_t owner = 0xffffffffu;
+				uint8_t rev = 0, typ = 0, sub = 0, rng = 0;
+				uint8_t set = 0, mode = 0, en = 0, pd = 0;
+				int ok = 0;
+
+				if (apid != WLAN_SPMI_NO_APID) {
+					if (cfg != 0) {
+						owner = wlan_rd(cfg,
+						    0x700u + 4u * apid);
+					}
+					ok = wlan_spmi_read(core, apid,
+					    base + 0x01, &rev) == 0 &&
+					    wlan_spmi_read(core, apid,
+					    base + 0x04, &typ) == 0 &&
+					    wlan_spmi_read(core, apid,
+					    base + 0x05, &sub) == 0 &&
+					    wlan_spmi_read(core, apid,
+					    base + 0x40, &rng) == 0 &&
+					    wlan_spmi_read(core, apid,
+					    base + 0x41, &set) == 0 &&
+					    wlan_spmi_read(core, apid,
+					    base + 0x45, &mode) == 0 &&
+					    wlan_spmi_read(core, apid,
+					    base + 0x46, &en) == 0 &&
+					    wlan_spmi_read(core, apid,
+					    base + 0x48, &pd) == 0;
+				}
+				printf("SWEET RPM: spmi %s apid %u own %x ok %d "
+				    "rev %x typ %x sub %x rng %x set %x mode %x "
+				    "en %x pd %x\n", names[k], apid, owner, ok,
+				    rev, typ, sub, rng, set, mode, en, pd);
+			}
+			printf("SWEET RPM: spmi done\n");
+		}
 	}
-	wlan_wait(300);
-	printf("SWEET RPM: after sleep vote tx %x %x\n",
-	    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4));
 	printf("SWEET RPM: end\n");
 }
 
