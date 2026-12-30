@@ -73,6 +73,24 @@ lck_grp_t *lck_grp_alloc_init(const char *name, void *attr);
 lck_mtx_t *lck_mtx_alloc_init(lck_grp_t *grp, void *attr);
 void lck_mtx_lock(lck_mtx_t *m);
 void lck_mtx_unlock(lck_mtx_t *m);
+/* 0801: the statically declared SPMI spin lock; the test is single-threaded, so it only checks the pairing */
+typedef struct { int held; } lck_spin_t;
+#define LCK_GRP_DECLARE(var, name)      __attribute__((unused)) lck_grp_t var
+#define LCK_SPIN_DECLARE(var, grp)      lck_spin_t var
+static inline void
+lck_spin_lock(lck_spin_t *l)
+{
+	if (l->held++) {
+		__builtin_trap();       /* taken twice: a deadlock on the phone */
+	}
+}
+static inline void
+lck_spin_unlock(lck_spin_t *l)
+{
+	if (--l->held) {
+		__builtin_trap();
+	}
+}
 
 /* ---- networking KPI (only what sweet_usb.c names) ---- */
 typedef struct mock_mbuf *mbuf_t;
