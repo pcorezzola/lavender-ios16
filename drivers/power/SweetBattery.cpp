@@ -15,6 +15,9 @@
 /* bsd/dev/sweet_spmi.c */
 extern "C" int sweet_spmi_init(void);
 extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+extern "C" int sweet_spmi_lavender_read(unsigned sid, unsigned addr, uint8_t *out);
+#endif
 /* bsd/dev/sweet_i2c1.c: topaz battery bus (QUP0 SE1) */
 extern "C" int sweet_i2c1_init(void);
 extern "C" int sweet_cpufreq_max(void);    /* bsd/dev/sweet_cpufreq.c */
@@ -38,9 +41,12 @@ private:
 	    bool capable, bool charging, bool full, bool measured, bool currentValid);
 	void poll(void);
 	bool pollTopaz(void);
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	bool pollLavender(void);
+#endif
 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
-	static bool readWord(unsigned address, uint16_t *value);
+	static bool readWord(unsigned address, uint16_t *value, unsigned sid = 0);
 	static unsigned estimatePercent(unsigned mv);
 };
 OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
@@ -106,11 +112,16 @@ void
 SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
     bool capable, bool charging, bool full, bool measured, bool currentValid)
 {
-	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
-	const unsigned capacity = (5020u * percent + 50u) / 100u;
+	/* Use consistent mAh units (lavender DT=4000, topaz DT=5020). powerd computes C*100/M. */
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	const unsigned designCapacity = 4000u;
+#else
+	const unsigned designCapacity = 5020u;
+#endif
+	const unsigned capacity = (designCapacity * percent + 50u) / 100u;
 	setBatteryInstalled(true);
 	setCurrentCapacity(capacity);
-	setMaxCapacity(5020);
+	setMaxCapacity(designCapacity);
 	setExternalConnected(external);
 	setExternalChargeCapable(capable);
 	setIsCharging(charging);
@@ -124,14 +135,18 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
 	putBool("FullyCharged", full);
 	putBool("AppleRawExternalConnected", external);
 	putNumber("AppleRawCurrentCapacity", capacity);
-	putNumber("AppleRawMaxCapacity", 5020);
-	putNumber("DesignCapacity", 5020);
+	putNumber("AppleRawMaxCapacity", designCapacity);
+	putNumber("DesignCapacity", designCapacity);
 	putNumber("InstantAmperage", (UInt32)ma);
 	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
 	putNumber("Temperature", 2500);
 	putBool("SweetBatteryHardwareSampleValid", measured);
 	putBool("SweetBatteryCurrentValid", currentValid);
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	putBool("SweetBatterySOCEstimated", false);
+#else
 	putBool("SweetBatterySOCEstimated", measured);
+#endif
 	putBool("SweetBatteryTemperatureEstimated", true);
 	putBool("SweetBatteryFallback", !measured);
 	putNumber("SweetBatteryPercent", percent);
@@ -142,7 +157,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
 		    kIOBatteryFlagsKey};
-		UInt32 values[] = {capacity, 5020, mv, (UInt32)ma, 0,
+		UInt32 values[] = {capacity, designCapacity, mv, (UInt32)ma, 0,
 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
 		    (charging ? kIOBatteryCharge : 0))};
 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
@@ -159,7 +174,11 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
 	int mode = measured ? 1 : 0;
 	if (mode != fLastMode) {
 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+		    measured ? "PM660 FG SOC" : "static fallback",
+#else
 		    measured ? "PM6150 / estimated SOC" : "static fallback",
+#endif
 		    percent, mv, external, charging);
 		fLastMode = mode;
 	}
@@ -169,13 +188,19 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
  * words to reject most torn ADC samples without writing the QG HOLD bit.
  * This is a bounded consistency check, not a hardware snapshot guarantee. */
 bool
-SweetBattery::readWord(unsigned address, uint16_t *value)
+SweetBattery::readWord(unsigned address, uint16_t *value, unsigned sid)
 {
 	uint16_t previous = 0;
 	for (unsigned attempt = 0; attempt < 4; ++attempt) {
 		uint8_t lo, hi;
-		if (sweet_spmi_read(0, address, &lo) ||
-		    sweet_spmi_read(0, address + 1, &hi)) {
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+		int rlo = sweet_spmi_lavender_read(sid, address, &lo);
+		int rhi = rlo ? rlo : sweet_spmi_lavender_read(sid, address + 1, &hi);
+#else
+		int rlo = sweet_spmi_read(sid, address, &lo);
+		int rhi = rlo ? rlo : sweet_spmi_read(sid, address + 1, &hi);
+#endif
+		if (rlo || rhi) {
 			return false;
 		}
 		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
@@ -257,9 +282,102 @@ SweetBattery::pollTopaz(void)
 	return true;
 }
 
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+/*
+ * lavender (SDM660): PM660 (SID 0) FG Gen3 + SMB2 charger, read-only over
+ * the existing SPMI arbiter v3 observer path (sweet_spmi_lavender_read).
+ * Register map matches Linux qpnp-fg-gen3.c / smb-reg.h and lavender_dtb.bin:
+ *   0x4009: BATT_SOC_FG_MONOTONIC_SOC (0..255)
+ *   0x41a0: BATT_INFO_VBATT_LSB/MSB (122.070 uV/bit)
+ *   0x41a2: BATT_INFO_IBATT_LSB/MSB (488.281 uA/bit, signed; + = discharging)
+ *   0x1310: USBIN_INT_RT_STS_REG (bit 4 = USBIN_PLUGIN_RT_STS)
+ *   0x1006: BATTERY_CHARGER_STATUS_1_REG (bits 2:0: 1..4 charging, 5 full)
+ */
+bool
+SweetBattery::pollLavender(void)
+{
+	const unsigned sid = 0;
+	uint8_t msoc = 0, msoc2 = 1, usb = 0, charger = 0;
+	uint16_t rawVoltage = 0, rawCurrent = 0;
+	static unsigned logs, lastPct = 999;
+	static int lastExt = -1, lastChg = -1, lastFull = -1;
+	int rMsoc = -1, rVolt = -1, rUsb = -1, rChgr = -1;
+
+	/* Two matching reads of monotonic SOC, as fg_get_msoc_raw(). */
+	for (unsigned i = 0; i < 5; ++i) {
+		rMsoc = sweet_spmi_lavender_read(sid, 0x4009, &msoc);
+		if (rMsoc) {
+			break;
+		}
+		rMsoc = sweet_spmi_lavender_read(sid, 0x4009, &msoc2);
+		if (rMsoc || msoc == msoc2) {
+			break;
+		}
+	}
+	bool ok = (rMsoc == 0 && msoc == msoc2);
+	if (ok) {
+		rVolt = readWord(0x41a0, &rawVoltage, sid) ? 0 : -1;
+		ok = (rVolt == 0);
+	}
+	if (ok) {
+		rUsb = sweet_spmi_lavender_read(sid, 0x1310, &usb);
+		ok = (rUsb == 0);
+	}
+	if (ok) {
+		rChgr = sweet_spmi_lavender_read(sid, 0x1006, &charger);
+		ok = (rChgr == 0);
+	}
+	unsigned mv = ok ? (unsigned)(((uint64_t)rawVoltage * 122070u) / 1000000u) : 0;
+	if (!ok || mv < 2800 || mv > 4600) {
+		if (logs++ % 6 == 0) {
+			IOLog("SWEET BATTERY: lavender read fail rMsoc=%d rVolt=%d rUsb=%d rChgr=%d "
+			    "msoc=%u/%u rawV=0x%04x(%umV) usb=0x%02x chgr=0x%02x\n",
+			    rMsoc, rVolt, rUsb, rChgr, msoc, msoc2, rawVoltage, mv, usb, charger);
+		}
+		return false;
+	}
+	unsigned percent = msoc == 255 ? 100 : msoc == 0 ? 0 :
+	    ((unsigned)(msoc - 1) * 98u + 252u) / 253u + 1u;
+	bool external = (usb & 0x10u) != 0;
+	unsigned state = charger & 7u;
+	bool charging = external && state >= 1 && state <= 4;
+	bool full = external && state == 5;
+	int ma = 0;
+	bool currentValid = readWord(0x41a2, &rawCurrent, sid);
+	if (currentValid) {
+		int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
+		/* FG: positive = discharging; IOPMPowerSource: positive = charging, mA. */
+		ma = (int)(-((int64_t)signedRaw * 488281) / 1000000);
+	}
+	unsigned pubPct = full ? 100 : percent;
+	publish(pubPct, mv, ma, external, external, charging, full, true, currentValid);
+	if (logs++ % 6 == 0 || pubPct != lastPct ||
+	    (int)external != lastExt || (int)charging != lastChg || (int)full != lastFull) {
+		IOLog("SWEET BATTERY: lavender %u%% %umV %dmA ext=%d chg=%d full=%d "
+		    "(msoc=%u rawV=0x%04x rawI=0x%04x usb=0x%02x chgr=0x%02x)\n",
+		    pubPct, mv, ma, external, charging, full,
+		    msoc, rawVoltage, rawCurrent, usb, charger);
+		lastPct = pubPct;
+		lastExt = (int)external;
+		lastChg = (int)charging;
+		lastFull = (int)full;
+	}
+	return true;
+}
+#endif
+
 void
 SweetBattery::poll(void)
 {
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	if (fReal && pollLavender()) {
+		return;
+	}
+	if (fReal) {
+		publish(100, 4200, 0, true, true, false, true, false, false);
+		return;
+	}
+#endif
 	if (fReal && pollTopaz()) {
 		return;
 	}
@@ -332,9 +450,13 @@ SweetBattery::start(IOService *provider)
 	 * until a real MSM8937 fuel-gauge driver exists.
 	 */
 	(void)sweet_cpufreq_max();
-	int real = 1;   /* topaz: real gauge by default; sweetbattery=0 for the static fallback */
+	int real = 1;   /* real gauge by default; sweetbattery=0 for the static fallback */
 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	fReal = (real == 1);
+#else
 	fReal = real == 1 && sweet_i2c1_init() == 0;
+#endif
 	/* Publish a complete source BEFORE registerService wakes powerd. */
 	poll();
 	if (fReal) {
