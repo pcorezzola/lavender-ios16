@@ -1,0 +1,436 @@
+From: port_ios lavender
+Subject: [PATCH 0601] lavender: Bluetooth UART bring-up and first HCI commands (lavbt=2)
+
+Turns on BLSP2 UART1 (GCC, TLMM GPIO16-19), drives UARTDM polled, sends the
+WCN3990 power pulses, then HCI Reset, Read Local Version and the QCA patch
+version request. No RPM request, no interrupts, no firmware download.
+
+diff --git a/bsd/dev/lavender_bt.c b/bsd/dev/lavender_bt.c
+index f859367..f2c7ad6 100644
+--- a/bsd/dev/lavender_bt.c
++++ b/bsd/dev/lavender_bt.c
+@@ -1,7 +1,9 @@
+ /*
+- * lavender: Bluetooth platform probe, B0. Boot-arg gated, read only.
++ * lavender: Bluetooth bring-up. Boot-arg gated.
+  *
+- *   lavbt=1        run the probe
++ *   lavbt=1        B0: the read-only platform probe
++ *   lavbt=2        B0, then B1: turn on the UART1 clocks and pins, send the
++ *                  WCN3990 power pulses and ask the controller to answer HCI
+  *   lavbtdelay=S   seconds to wait after boot before it (default 30), so the
+  *                  console ring flusher and the USB live log are up
+  *
+@@ -17,14 +19,16 @@
+  *   - how are GPIO16-19 muxed?
+  *   - only if both clocks are on: what do the UARTDM status registers say?
+  *
+- * It writes no hardware register. The one write is the SPMI read command to
+- * the arbiter's observer channel, under the arbiter lock of patch 0801. Each
+- * group is announced first, with a pause, so the log leaves the machine even
+- * if the access kills it.
++ * B0 writes no hardware register apart from the SPMI read command to the
++ * arbiter's observer channel, under the arbiter lock of patch 0801. B1 writes
++ * GCC (the BLSP2 AHB vote bit, the UART1 RCG and branch), TLMM GPIO16-19 and
++ * the UARTDM block. It never talks to the RPM. The UART is polled with its
++ * interrupts masked. Each group is announced first, with a pause, so the log
++ * leaves the machine even if the access kills it.
+  *
+  * Register meanings from Linux gcc-sdm660.c, pinctrl-sdm660.c,
+- * qcom_spmi-regulator.c and msm_serial.c, read as references (values only,
+- * no code copied).
++ * qcom_spmi-regulator.c, msm_serial.c, msm_serial_hs_hwreg.h, hci_qca.c and
++ * btqca.c, read as references (values only, no code copied).
+  */
+ #if defined(ARM64_BOARD_CONFIG_LAVENDER)
+ 
+@@ -234,17 +238,378 @@ bt_uart(void)
+ 	    bt_rd(uart, 0xb4), bt_rd(uart, 0x3c));
+ }
+ 
++/*
++ * B1. UARTDM v1.4 registers (the layout of msm_serial_hs_hwreg.h).
++ */
++#define U_MR1               0x000u      /* bit 6 CTS gates TX, bit 7 auto RFR */
++#define U_MR2               0x004u
++#define U_IPR               0x018u
++#define U_TFWR              0x01cu
++#define U_RFWR              0x020u
++#define U_DMRX              0x034u
++#define U_DMEN              0x03cu
++#define U_NCF_TX            0x040u
++#define U_CSR               0x0a0u      /* write */
++#define U_SR                0x0a4u      /* read */
++#define U_CR                0x0a8u
++#define U_IMR               0x0b0u      /* write */
++#define U_ISR               0x0b4u      /* read */
++#define U_SNAP              0x0bcu
++#define U_TF                0x100u
++#define U_RF                0x140u
++
++#define SR_RX_READY         (1u << 0)
++#define SR_TX_READY         (1u << 2)
++#define SR_TX_EMPTY         (1u << 3)
++#define SR_OVERRUN          (1u << 4)
++#define SR_FRAME_ERR        (1u << 5)
++#define ISR_RXSTALE         (1u << 3)
++
++#define CR_RX_ENABLE        0x001u
++#define CR_TX_ENABLE        0x004u
++#define CR_RESET_RX         0x010u
++#define CR_RESET_TX         0x020u
++#define CR_RESET_ERR        0x030u
++#define CR_RESET_BREAK      0x040u
++#define CR_RESET_CTS        0x070u
++#define CR_RESET_STALE      0x080u
++#define CR_PROTECTION_EN    0x100u
++#define CR_RESET_TX_READY   0x300u
++#define CR_STALE_ENABLE     0x500u
++#define CR_RESET_RFR        0x0e0u
++
++#define MR1_CTS_CTL         (1u << 6)
++#define MR1_RX_RDY_CTL      (1u << 7)
++#define MR1_RFR_LEVEL       48u         /* words left when RFR drops */
++#define MR2_8N1             0x34u
++
++/* 3.6864 MHz = GPLL0 600 MHz * 96 / 15625: 2400 and 115200 both divide it. */
++#define BT_RCG_CFG          ((2u << 12) | (1u << 8) | 1u) /* dual edge, GPLL0 */
++#define BT_RCG_M            96u
++#define BT_RCG_N            15625u
++#define CSR_2400            0x44u       /* / (16 * 96) */
++#define CSR_115200          0xeeu       /* / (16 * 2) */
++
++#define QCA_POWER_ON_PULSE  0xfcu
++#define QCA_POWER_OFF_PULSE 0xc0u
++
++static struct {
++	vm_offset_t gcc;
++	vm_offset_t uart;
++	vm_offset_t pin[4];         /* gpio16..19 */
++	uint32_t taken;             /* RX bytes read of the running transfer */
++	uint8_t rx[512];
++	unsigned rxn;
++	uint32_t errors;
++} bt;
++
++static void
++bt_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++/* Wait up to about 2 ms for a GCC bit to clear. */
++static bool
++bt_gcc_wait_clear(uint32_t off, uint32_t mask)
++{
++	for (unsigned i = 0; i < 2000; i++) {
++		if ((bt_rd(bt.gcc, off) & mask) == 0) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool
++bt_clocks_on(void)
++{
++	bt_announce("turn on the BLSP2 AHB and UART1 clocks");
++	bt_wr(bt.gcc, BT_GCC_VOTE, bt_rd(bt.gcc, BT_GCC_VOTE) | (1u << 15));
++	if (!bt_gcc_wait_clear(BT_GCC_AHB_CBCR, BT_CLK_OFF)) {
++		printf("SWEET BT: blsp2 ahb stayed off, cbcr %08x\n",
++		    bt_rd(bt.gcc, BT_GCC_AHB_CBCR));
++		return false;
++	}
++	bt_wr(bt.gcc, BT_GCC_RCG_CMD + 0x4u, BT_RCG_CFG);
++	bt_wr(bt.gcc, BT_GCC_RCG_CMD + 0x8u, BT_RCG_M);
++	bt_wr(bt.gcc, BT_GCC_RCG_CMD + 0xcu, ~(BT_RCG_N - BT_RCG_M) & 0xffffu);
++	bt_wr(bt.gcc, BT_GCC_RCG_CMD + 0x10u, ~BT_RCG_N & 0xffffu);
++	bt_wr(bt.gcc, BT_GCC_RCG_CMD, bt_rd(bt.gcc, BT_GCC_RCG_CMD) | 1u);
++	if (!bt_gcc_wait_clear(BT_GCC_RCG_CMD, 1u)) {
++		printf("SWEET BT: RCG update did not finish, cmd %08x\n",
++		    bt_rd(bt.gcc, BT_GCC_RCG_CMD));
++		return false;
++	}
++	bt_wr(bt.gcc, BT_GCC_APPS_CBCR, bt_rd(bt.gcc, BT_GCC_APPS_CBCR) | 1u);
++	if (!bt_gcc_wait_clear(BT_GCC_APPS_CBCR, BT_CLK_OFF)) {
++		printf("SWEET BT: uart1 clock stayed off, cbcr %08x\n",
++		    bt_rd(bt.gcc, BT_GCC_APPS_CBCR));
++		return false;
++	}
++	printf("SWEET BT: clocks on: ahb %08x uart1 %08x rcg cmd %08x cfg %08x\n",
++	    bt_rd(bt.gcc, BT_GCC_AHB_CBCR), bt_rd(bt.gcc, BT_GCC_APPS_CBCR),
++	    bt_rd(bt.gcc, BT_GCC_RCG_CMD), bt_rd(bt.gcc, BT_GCC_RCG_CMD + 4u));
++	return true;
++}
++
++/* Pad levels, readable whatever the mux: RX, CTS (from the chip), RFR. */
++static void
++bt_levels(const char *when)
++{
++	printf("SWEET BT: %s: rx(17) %u cts(18) %u rfr(19) %u\n", when,
++	    bt_rd(bt.pin[1], 0x4) & 1u, bt_rd(bt.pin[2], 0x4) & 1u,
++	    bt_rd(bt.pin[3], 0x4) & 1u);
++}
++
++static bool
++bt_pins_uart(void)
++{
++	/* function 1 = blsp_uart5; RX pulled up, CTS pulled down, 2 mA */
++	static const uint32_t ctl[4] = { 0x4u, 0x7u, 0x5u, 0x4u };
++
++	bt_announce("mux GPIO16-19 to the UART");
++	for (unsigned i = 0; i < 4; i++) {
++		bt.pin[i] = ml_io_map(BT_TLMM_CENTER_PA + 0x1000u * (16u + i),
++		    0x1000);
++		if (bt.pin[i] == 0) {
++			printf("SWEET BT: pin map failed\n");
++			return false;
++		}
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		bt_wr(bt.pin[i], 0x0, ctl[i]);
++	}
++	bt_levels("after the mux");
++	return true;
++}
++
++static void
++bt_rx_arm(void)
++{
++	bt_wr(bt.uart, U_CR, CR_RESET_STALE);
++	bt_wr(bt.uart, U_DMRX, 0xffffffu);
++	bt_wr(bt.uart, U_CR, CR_STALE_ENABLE);
++	bt.taken = 0;
++}
++
++/* Reset the port and set its baud rate. Flow control is left off. */
++static void
++bt_uart_setup(uint32_t csr, uint32_t rxstale)
++{
++	bt_wr(bt.uart, U_CR, CR_RESET_RX);
++	bt_wr(bt.uart, U_CR, CR_RESET_TX);
++	bt_wr(bt.uart, U_CR, CR_RESET_ERR);
++	bt_wr(bt.uart, U_CR, CR_RESET_BREAK);
++	bt_wr(bt.uart, U_CR, CR_RESET_CTS);
++	bt_wr(bt.uart, U_CR, CR_RESET_RFR);
++	bt_wr(bt.uart, U_IMR, 0);
++	bt_wr(bt.uart, U_DMEN, 0);
++	bt_wr(bt.uart, U_MR1, 0);
++	bt_wr(bt.uart, U_MR2, MR2_8N1);
++	bt_wr(bt.uart, U_CSR, csr);
++	bt_wr(bt.uart, U_IPR, (rxstale & 0x1fu) | ((rxstale << 2) & 0xffffff80u));
++	bt_wr(bt.uart, U_RFWR, 48);
++	bt_wr(bt.uart, U_TFWR, 10);
++	bt_wr(bt.uart, U_CR, CR_PROTECTION_EN);
++	bt_wr(bt.uart, U_CR, CR_TX_ENABLE | CR_RX_ENABLE);
++	bt_rx_arm();
++}
++
++static void
++bt_rx_word(unsigned bytes)
++{
++	uint32_t w = bt_rd(bt.uart, U_RF);
++
++	for (unsigned i = 0; i < bytes; i++) {
++		if (bt.rxn < sizeof(bt.rx)) {
++			bt.rx[bt.rxn++] = (uint8_t)(w >> (8u * i));
++		}
++	}
++}
++
++/* Move whatever arrived into bt.rx. A short tail shows up on the stale event. */
++static void
++bt_rx_poll(void)
++{
++	uint32_t sr = bt_rd(bt.uart, U_SR);
++
++	if (sr & (SR_OVERRUN | SR_FRAME_ERR)) {
++		bt.errors |= sr & (SR_OVERRUN | SR_FRAME_ERR);
++		bt_wr(bt.uart, U_CR, CR_RESET_ERR);
++	}
++	if (bt_rd(bt.uart, U_ISR) & ISR_RXSTALE) {
++		uint32_t total = bt_rd(bt.uart, U_SNAP) & 0xffffffu;
++
++		while (bt.taken < total &&
++		    (bt_rd(bt.uart, U_SR) & SR_RX_READY)) {
++			unsigned n = total - bt.taken >= 4 ? 4 : total - bt.taken;
++
++			bt_rx_word(n);
++			bt.taken += n;
++		}
++		bt_rx_arm();
++		return;
++	}
++	for (unsigned i = 0; i < 64 &&
++	    (bt_rd(bt.uart, U_SR) & SR_RX_READY); i++) {
++		bt_rx_word(4);
++		bt.taken += 4;
++	}
++}
++
++static bool
++bt_tx_wait(uint32_t mask)
++{
++	for (unsigned i = 0; i < 100000; i++) {
++		if (bt_rd(bt.uart, U_SR) & mask) {
++			return true;
++		}
++		delay(2);
++	}
++	return false;
++}
++
++static bool
++bt_tx(const uint8_t *p, unsigned len)
++{
++	if (!bt_tx_wait(SR_TX_EMPTY)) {
++		printf("SWEET BT: tx not empty before send, sr %08x\n",
++		    bt_rd(bt.uart, U_SR));
++		return false;
++	}
++	bt_wr(bt.uart, U_CR, CR_RESET_TX_READY);
++	bt_wr(bt.uart, U_NCF_TX, len);
++	(void)bt_rd(bt.uart, U_NCF_TX);
++	for (unsigned done = 0; done < len; done += 4) {
++		uint32_t w = 0;
++
++		for (unsigned i = 0; i < 4 && done + i < len; i++) {
++			w |= (uint32_t)p[done + i] << (8u * i);
++		}
++		if (!bt_tx_wait(SR_TX_READY)) {
++			printf("SWEET BT: tx fifo not ready, sr %08x\n",
++			    bt_rd(bt.uart, U_SR));
++			return false;
++		}
++		bt_wr(bt.uart, U_TF, w);
++	}
++	if (!bt_tx_wait(SR_TX_EMPTY)) {
++		printf("SWEET BT: tx did not drain, sr %08x (CTS holding?)\n",
++		    bt_rd(bt.uart, U_SR));
++		return false;
++	}
++	return true;
++}
++
++/* Poll the receiver for about ms milliseconds. */
++static void
++bt_rx_for(unsigned ms)
++{
++	for (unsigned t = 0; t < ms; t++) {
++		bt_rx_poll();
++		IOSleep(1);
++	}
++}
++
++static void
++bt_print_rx(const char *what)
++{
++	static const char hex[] = "0123456789abcdef";
++	char line[3 * 40 + 1];
++	unsigned n = bt.rxn < 40 ? bt.rxn : 40;
++
++	for (unsigned i = 0; i < n; i++) {
++		line[3 * i] = hex[bt.rx[i] >> 4];
++		line[3 * i + 1] = hex[bt.rx[i] & 0xfu];
++		line[3 * i + 2] = ' ';
++	}
++	line[3 * n] = '\0';
++	printf("SWEET BT: %s: %u byte(s), sr %08x errors %02x: %s\n", what,
++	    bt.rxn, bt_rd(bt.uart, U_SR), bt.errors, line);
++}
++
++static void
++bt_hci(const char *name, const uint8_t *cmd, unsigned len)
++{
++	bt.rxn = 0;
++	bt.errors = 0;
++	printf("SWEET BT: send %s\n", name);
++	if (!bt_tx(cmd, len)) {
++		return;
++	}
++	bt_rx_for(500);
++	bt_print_rx(name);
++}
++
++static void
++bt_bringup(void)
++{
++	static const uint8_t off_pulse[] = { QCA_POWER_OFF_PULSE };
++	static const uint8_t on_pulse[] = { QCA_POWER_ON_PULSE };
++	static const uint8_t hci_reset[] = { 0x01, 0x03, 0x0c, 0x00 };
++	static const uint8_t read_version[] = { 0x01, 0x01, 0x10, 0x00 };
++	static const uint8_t qca_version[] = { 0x01, 0x00, 0xfc, 0x01, 0x19 };
++
++	bt.gcc = ml_io_map(BT_GCC_PA, BT_GCC_SIZE);
++	if (bt.gcc == 0 || !bt_clocks_on() || !bt_pins_uart()) {
++		printf("SWEET BT: B1 stopped before the UART\n");
++		return;
++	}
++	bt_announce("set up the UART at 2400 baud and send the power-off pulse");
++	bt.uart = ml_io_map(BT_UART_PA, 0x1000);
++	if (bt.uart == 0) {
++		printf("SWEET BT: UART map failed\n");
++		return;
++	}
++	bt_uart_setup(CSR_2400, 1);
++	printf("SWEET BT: uart sr %08x isr %08x mr2 %08x\n",
++	    bt_rd(bt.uart, U_SR), bt_rd(bt.uart, U_ISR),
++	    bt_rd(bt.uart, U_MR2));
++	(void)bt_tx(off_pulse, sizeof(off_pulse));
++	bt_rx_for(20);
++	bt_levels("after the power-off pulse");
++
++	bt_announce("send the power-on pulse at 115200 baud");
++	bt_uart_setup(CSR_115200, 16);
++	bt.rxn = 0;
++	bt.errors = 0;
++	(void)bt_tx(on_pulse, sizeof(on_pulse));
++	bt_rx_for(100);
++	bt_levels("after the power-on pulse");
++	bt_print_rx("stray bytes");
++
++	/* Flow control on: RFR always; CTS only if the chip is asserting it. */
++	bt_uart_setup(CSR_115200, 16);
++	bt_wr(bt.uart, U_MR1, MR1_RX_RDY_CTL | MR1_RFR_LEVEL |
++	    ((bt_rd(bt.pin[2], 0x4) & 1u) ? 0u : MR1_CTS_CTL));
++	IOSleep(10);
++	bt_levels("flow control on");
++
++	bt_announce("talk HCI to the controller");
++	bt_hci("HCI Reset", hci_reset, sizeof(hci_reset));
++	bt_hci("Read Local Version", read_version, sizeof(read_version));
++	bt_hci("QCA patch version", qca_version, sizeof(qca_version));
++	bt_levels("end of B1");
++	printf("SWEET BT: B1 done; the port and the controller stay on\n");
++}
++
+ static void
+ lavender_bt_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	uint32_t delay_s = 30;
++	uint32_t stage = 0;
+ 	bool clocked;
+ 
++	(void)PE_parse_boot_argn("lavbt", &stage, sizeof(stage));
+ 	(void)PE_parse_boot_argn("lavbtdelay", &delay_s, sizeof(delay_s));
+ 	if (delay_s > 300) {
+ 		delay_s = 300;
+ 	}
+-	printf("SWEET BT: B0 platform probe in %u s\n", delay_s);
++	printf("SWEET BT: lavbt=%u, probe in %u s\n", stage, delay_s);
+ 	IOSleep(delay_s * 1000);
+ 
+ 	bt_rails();
+@@ -256,6 +621,9 @@ lavender_bt_thread(__unused void *arg, __unused wait_result_t wr)
+ 		printf("SWEET BT: UART clocks off, registers not read\n");
+ 	}
+ 	printf("SWEET BT: B0 probe done\n");
++	if (stage >= 2) {
++		bt_bringup();
++	}
+ }
+ 
+ int lavender_bt_probe(void);
