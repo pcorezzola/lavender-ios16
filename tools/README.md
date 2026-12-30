@@ -7,6 +7,8 @@
 | `fix-datamigration.sh` | macOS/root: add `com.apple.DataMigration.plist` (`LastSystemVersion=20H392`) to the raw HFSX image and regenerate the sparse image |
 | `usbnet-windows.ps1` | Windows host side of the USB network (patch `0213`): find the NCM adapter, set 192.168.7.1/24, open UDP 5140 on it, ping the phone, print/save the live kernel log (elevated PowerShell) |
 | `build-shim.sh` | Build a lavender shim from a base checkout + kernel with the known-good boot args |
+| `bt-phone-setup.sh` | Bluetooth: add (or undo) the `bluetoothd` environment on the phone over SSH, see [`docs/BLUETOOTH.md`](../docs/BLUETOOTH.md) |
+| `bt_fw_patch.py` | Bluetooth: turn the firmware from your own stock ROM into a local XNU patch (never committed) |
 
 ## Log pull
 
