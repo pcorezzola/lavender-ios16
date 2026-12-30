@@ -1,0 +1,120 @@
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index 7b4f51d..6303ea7 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3553,90 +3553,41 @@ wlan_rails_on(void)
+ 		    *(volatile uint32_t *)(gicd + 0xc30));
+ 	}
+ 	/*
+-	 * 0788: replicate Linux's glink-rpm bring-up (TWRP shows the working
+-	 * system: rpm_requests lcid 1 rcid 2 on xprt smem OPENED/OPENED;
+-	 * smem|rpm version 1 features 4). glink_smem_native probe zeroes tx
+-	 * write_index and rx read_index before link_up, and
+-	 * glink_core_link_up sends VERSION with versions[0] = version 1,
+-	 * features 4 (TRACER_PKT_FEATURE). Our 0765-0767 VERSION carried
+-	 * features 0 and never reset the indices. Wait for the reply through
+-	 * the GIC edge (SPI 168 -> INTID 200, ICFGR12 edge), accept
+-	 * VERSION_ACK / OPEN_ACK, and only with the channel OPENED send the
+-	 * l5 vote (ldoa5 swen=1 uv=800000, the Xiaomi icnss value).
++	 * 0789: localize the 0788 SError. Drop the no-op index reset writes
++	 * (both were already 0), print the distributor state (ISENABLER6 bit
++	 * 0x100 = SPI 168 enabled?), send VERSION(1, 4) and pause 1.5 s
++	 * before reading the pending bit; pause again before rpm_poll()
++	 * reads the RX FIFO. Every mark is followed by a 1.5 s wait so the
++	 * sweetlog flusher persists it before the next risky step.
+ 	 */
+-	rpm_wr32(rpm_tx_off + 4, 0);
+-	rpm_wr32(rpm_rx_off, 0);
+-	printf("SWEET RPM: 0788 reset tx %x %x rx %x %x\n",
+-	    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4),
+-	    rpm_rd32(rpm_rx_off), rpm_rd32(rpm_rx_off + 4));
++	{
++		uint32_t isen = *(volatile uint32_t *)(gicd + 0x118);
++
++		printf("SWEET RPM: 0789 isen6 %x\n", isen);
++	}
+ 	wlan_wait(1500);
+-	printf("SWEET RPM: 0788 send version 1:4\n");
++	printf("SWEET RPM: 0789 send version 1:4\n");
+ 	rpm_cmd(0, 1, 4);
++	wlan_wait(1500);
+ 	{
+-		unsigned w;
+-		uint32_t pend = 0;
++		uint32_t pend = *(volatile uint32_t *)(gicd + 0x218);
+ 
+-		for (w = 0; w < 300; w++) {
+-			pend = *(volatile uint32_t *)(gicd + 0x218);
+-			if ((pend & RPM_GIC_BIT) != 0) {
+-				break;
+-			}
+-			wlan_wait(1);
+-		}
+-		printf("SWEET RPM: 0788 ver wait %u pend %x\n", w, pend);
++		printf("SWEET RPM: 0789 post ver pend %x tx %x %x\n", pend,
++		    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4));
++		wlan_wait(1500);
+ 		if ((pend & RPM_GIC_BIT) != 0) {
+-			*(volatile uint32_t *)(gicd + 0x298) =
+-			    RPM_GIC_BIT;
++			*(volatile uint32_t *)(gicd + 0x298) = RPM_GIC_BIT;
+ 			wlan_mb();
++			printf("SWEET RPM: 0789 poll now\n");
++			wlan_wait(1500);
+ 			rpm_poll();
+-			printf("SWEET RPM: 0788 poll ver %u\n", rpm_ver);
+-		}
+-	}
+-	if (rpm_ver) {
+-		uint8_t open[32];
+-		uint32_t name_len = sizeof(RPM_CHAN);
+-		uint32_t olen = (8 + name_len + 7) & ~7u;
+-		unsigned w;
+-		uint32_t pend;
+-
+-		memset(open, 0, sizeof(open));
+-		open[0] = 2;           /* CMD_OPEN */
+-		open[2] = (uint8_t)RPM_LCID;
+-		open[4] = (uint8_t)name_len;
+-		memcpy(open + 8, RPM_CHAN, name_len);
+-		printf("SWEET RPM: 0788 open %s (%u bytes)\n", RPM_CHAN,
+-		    olen);
+-		wlan_wait(1500);
+-		(void)rpm_tx(open, olen, NULL, 0);
+-		for (w = 0; w < 300 && !rpm_open; w++) {
+-			pend = *(volatile uint32_t *)(gicd + 0x218);
+-			if ((pend & RPM_GIC_BIT) != 0) {
+-				*(volatile uint32_t *)(gicd + 0x298) =
+-				    RPM_GIC_BIT;
+-				wlan_mb();
+-				printf("SWEET RPM: 0788 open irq %u\n", w);
+-				rpm_poll();
+-			}
+-			if (!rpm_open) {
+-				wlan_wait(1);
+-			}
++			printf("SWEET RPM: 0789 post poll ver %u\n",
++			    rpm_ver);
++			wlan_wait(1500);
+ 		}
+-		printf("SWEET RPM: 0788 open state %u\n", rpm_open);
+-	}
+-	if (rpm_open) {
+-		uint32_t k1[2] = { RPM_KEY_SWEN, RPM_KEY_UV };
+-		uint32_t v1[2] = { 1, 800000 };
+-
+-		wlan_wait(1500);
+-		printf("SWEET RPM: 0788 voting l5\n");
+-		(void)rpm_request(5, RPM_SET_ACTIVE, k1, v1, 2);
+-		printf("SWEET RPM: 0788 l5 vote sent tx %x %x\n",
+-		    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4));
+-		wlan_wait(1500);
+-		printf("SWEET RPM: 0788 alive after vote\n");
+-		wlan_wait(1500);
+-		printf("SWEET RPM: 0788 alive 2\n");
+ 	}
++	printf("SWEET RPM: 0789 done\n");
++	wlan_wait(1500);
+ 	printf("SWEET RPM: end\n");
+ }
+ 
