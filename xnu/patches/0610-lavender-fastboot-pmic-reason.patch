@@ -1,0 +1,74 @@
+From: port_ios lavender
+Subject: [PATCH 0610] lavender: leave the restart reason in the PMIC too
+
+The bootloader reads it from PM660 0x88F.
+
+---
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -301,7 +301,10 @@
+ 	uint32_t cmd, status;
+ 	int ret;
+ 
+-	if (lsp_init() != 0 || sid != 3 || (addr >> 8) != 0xf0) {
++	/* 0610: and SID 0 0x88F, the PM660 restart reason */
++	bool pon_reason = sid == 0 && addr == 0x88fu;
++
++	if (lsp_init() != 0 || (!pon_reason && (sid != 3 || (addr >> 8) != 0xf0))) {
+ 		return -1;
+ 	}
+ 	uint8_t lo = (uint8_t)(addr & 0xffu);
+@@ -310,7 +313,7 @@
+ 	    lo == 0xb2u || lo == 0xb3u || lo == 0xb4u || lo == 0xb5u ||
+ 	    lo == 0xb6u || lo == 0xc0u || lo == 0xc1u || lo == 0xc3u ||
+ 	    addr == 0xf146u;
+-	if (!allowed) {
++	if (!allowed && !pon_reason) {
+ 		return -1;
+ 	}
+ 	IOLockLock(lsp_lock);
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -52,6 +52,31 @@
+ #define LAV_IMEM_REASON         0x365cULL       /* 0x146bf65c */
+ #define LAV_REASON_BOOTLOADER   0x77665500U
+ 
++/*
++ * The bootloader's first stage reads the reason from the PMIC, not from IMEM:
++ * PM660 PON SOFT_RB_SPARE (SID 0, 0x88F), bits 7:1, 2 = bootloader, as in the
++ * downstream qpnp-power-on driver.
++ */
++#define LAV_PON_SPARE           0x88fu
++#define LAV_PON_BOOTLOADER      2u
++
++extern "C" int sweet_spmi_lavender_read(unsigned sid, unsigned addr, uint8_t *out);
++extern "C" int sweet_spmi_lavender_write(unsigned sid, unsigned addr, uint8_t val);
++
++static void
++lav_pon_reason(void)
++{
++	uint8_t old = 0, now = 0;
++	int err = sweet_spmi_lavender_read(0, LAV_PON_SPARE, &old);
++
++	if (err == 0) {
++		err = sweet_spmi_lavender_write(0, LAV_PON_SPARE,
++		    (uint8_t)((old & 1u) | (LAV_PON_BOOTLOADER << 1)));
++	}
++	(void)sweet_spmi_lavender_read(0, LAV_PON_SPARE, &now);
++	printf("LAV: PMIC restart reason %#04x -> %#04x, err %d\n", old, now, err);
++}
++
+ static int lav_fastboot;
+ SYSCTL_INT(_debug, OID_AUTO, lav_fastboot, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &lav_fastboot, 0, "restart into fastboot");
+@@ -64,6 +89,8 @@
+ 		return -1;
+ 	}
+ 	printf("LAV: restarting into fastboot\n");
++	lav_pon_reason();
++	IOSleep(500);           /* let the line above leave the phone */
+ 	*lav_reason = LAV_REASON_BOOTLOADER;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	register uint64_t x0 __asm__("x0") = 0x84000009ULL;     /* PSCI SYSTEM_RESET */
