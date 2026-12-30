@@ -86,7 +86,7 @@ All dates are 2026-11-19 unless noted. This is the lavender-specific delta on to
 ## Battery level (2026-12-30)
 
 - **The real battery is read from the PM660** (patch `0800`, battery shim `0800`): 91 %, 4025 mV, +12 mA with the USB cable in, instead of the fixed 100 %. Reads only, every 10 s.
-- `0801` puts one lock around every SPMI command. The arbiter mixes the answers of commands that overlap: an earlier battery log (shims `0401`/`0402`) made the key thread see volume and power presses that nobody made. The battery was first tested with the keys off; keys and battery together are built with `0801` (shim `0406`) but not tested on the phone yet.
+- `0801` puts one lock around every SPMI command. The arbiter mixes the answers of commands that overlap: an earlier battery log (shims `0401`/`0402`) made the key thread see volume and power presses that nobody made. The battery was first tested with the keys off; with `0801` (shim `0406`) keys and battery run together: no ghost press in about 9 minutes, and a real power press was logged. The battery icon is not visible: UIKit draws its red fallback status bar (`rdar:45025538`), because no iPhone has this mix of screen width and notch.
 
 ## Rejected variants
 

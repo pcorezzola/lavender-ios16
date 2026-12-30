@@ -39,7 +39,7 @@ Es un proyecto de investigación hecho por gusto. **No está listo para usarse c
 | ✅ | **Chip gráfico (GPU)** | iOS ya puede dibujar con él, aunque todavía lento |
 | ✅ | **Sonido** | Los tonos de llamada y los avisos suenan por el altavoz |
 | ✅ | **Brillo de la pantalla** | Con el control de siempre de iOS |
-| ✅ | **Nivel de batería** | iOS recibe la carga real de la batería |
+| ✅ | **Nivel de batería** | iOS recibe la carga real de la batería. El ícono todavía no se ve: una barra roja de depuración tapa la barra de estado |
 | ✅ | **Conexión USB** | Para manejar el teléfono desde una computadora |
 
 ## Qué falta
