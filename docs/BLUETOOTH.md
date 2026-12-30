@@ -10,7 +10,8 @@ source file, so that someone else can repeat them.
 | UART and first HCI commands (`lavbt=2`) | verified |
 | Firmware download (`lavbt=3`) | verified: HCI 5.0, patch version `0x0200` |
 | Kernel control and ADT `bluetooth` node (`lavbt=4`) | control registers; no client connected yet |
-| `bluetoothd` environment on the phone (step 3) | **not yet tested** (a first attempt on the wrong file had no effect) |
+| `bluetoothd` environment on the phone (step 3) | verified: `bluetoothd` no longer crashes |
+| Keychain (AppleKeyStore key wrap) | **missing**: `bluetoothd` quits with `LeSecurityManager hit a keychain problem` |
 
 ## Hardware
 
@@ -82,6 +83,8 @@ In the live log ([SSH.md](SSH.md) for access):
 - `SWEET BT: kernel control com.apple.uart.bluetooth registered: 0`
 - `SWEET BT: client connect`, then `TX`/`RX` lines: iOS is talking to the controller.
 - repeated `CRASH bluetoothd`: go back to a shim without `lavbt`.
+- `bluetoothd` exiting every 10 s without a `CRASH` line: read the `reason` of the newest
+  `/var/mobile/Library/Logs/CrashReporter/stacks-*.ips` on the phone.
 
 ## Not done
 
