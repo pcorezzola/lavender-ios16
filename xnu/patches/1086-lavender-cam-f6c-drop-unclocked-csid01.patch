@@ -1,0 +1,31 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 1c94fc7..200953d 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -5811,7 +5811,7 @@ cam_f6c_ov13855(void)
+ 		static const uint32_t sw_set[] = { 0x1Cu, 0x1Cu, 0x1Cu, 0x1Cu, 0x1Cu, 0x1Cu, 0x1Cu };
+ 		unsigned pass;
+ 		for (pass = 0u; pass < 7u; pass++) {
+-			uint32_t tot, ecc, crc, cst, k, c0t, c1t;
++			uint32_t tot, ecc, crc, cst, k;
+ 			(void)cam_i2c_wr8(0x36u, 0x0100u, 0x00u);
+ 			cam_wait(20);
+ 			cam_wr(camss, 0x128u, sw_mux[pass]);
+@@ -5840,15 +5840,13 @@ cam_f6c_ov13855(void)
+ 			ecc = cam_rd(csid2, 0x9Cu);
+ 			crc = cam_rd(csid2, 0xA0u);
+ 			cst = cam_rd(csid2, 0x6Cu);
+-			c0t = cam_rd(camss + 0x30000u, 0x98u);
+-			c1t = cam_rd(camss + 0x30400u, 0x98u);
+-			printf("SWEET CAM: F6c: p%u mux=%u cc0=%08x cc1=%08x phy2 %02x %02x %02x %02x %02x %02x %02x %02x csid2 tot=%08x ecc=%08x crc=%08x st=%08x c0=%08x c1=%08x\n",
++			printf("SWEET CAM: F6c: p%u mux=%u cc0=%08x cc1=%08x phy2 %02x %02x %02x %02x %02x %02x %02x %02x csid2 tot=%08x ecc=%08x crc=%08x st=%08x irq0=%08x\n",
+ 			    pass, sw_mux[pass], sw_cc0[pass], sw_cc1[pass],
+ 			    cam_rd(phy2, 0x8b0u) & 0xFFu, cam_rd(phy2, 0x8b4u) & 0xFFu,
+ 			    cam_rd(phy2, 0x8b8u) & 0xFFu, cam_rd(phy2, 0x8bcu) & 0xFFu,
+ 			    cam_rd(phy2, 0x8c0u) & 0xFFu, cam_rd(phy2, 0x8c4u) & 0xFFu,
+ 			    cam_rd(phy2, 0x8c8u) & 0xFFu, cam_rd(phy2, 0x8ccu) & 0xFFu,
+-			    tot, ecc, crc, cst, c0t, c1t);
++			    tot, ecc, crc, cst, s0);
+ 			if (tot != 0u || (s0 & 0x100u) != 0u) {
+ 				break;
+ 			}
