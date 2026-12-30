@@ -1,0 +1,23 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 492b1ee..f99b362 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -6248,12 +6248,16 @@ cam_f6d_s5kgm1(void)
+ 	/* 4x line_length_pck (0x09d0 -> 0x2740) to eliminate WM0 UB overflow (bus=0),
+ 	 * and 2x frame_length_lines (0x0330 -> 0x0660) so 0x0202=0x0640 fits cleanly. */
+ 	/* Revert to 1112's winning sensor config (0x0310=0x5B, 0x0342=0x9D00), which gave
+-	 * irq0=0x120, irq1=0x20000000, ispif=0x0000e000, p0=3750016 (exact 15 MB)! */
++	 * irq0=0x120, irq1=0x20000000, ispif=0x0000e000, p0=3750016 (exact 15 MB)!
++	 * Also match 720p's 0x0d00=0x0100, 0x0d02=0x0001 to see if they cause the
++	 * deterministic mid-row RAW10 phase shifts at col=2650/3050. */
++	(void)cam_i2c_wr16(0x10u, 0x0d00u, 0x0100u);
++	(void)cam_i2c_wr16(0x10u, 0x0d02u, 0x0001u);
+ 	(void)cam_i2c_wr16(0x10u, 0x0310u, 0x005Bu);
+ 	(void)cam_i2c_wr16(0x10u, 0x0342u, 0x9D00u);
+ 	(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0180u);
+ 	(void)cam_i2c_wr16(0x10u, 0x0204u, 0x0040u);
+-	printf("SWEET CAM: F6d: S5KGM1 init+4000x3000 (12MP op_pll=0x5b llp=0x9d00 ub=0x6df) written\n");
++	printf("SWEET CAM: F6d: S5KGM1 init+4000x3000 (12MP d00=0100 d02=0001 op_pll=0x5b) written\n");
+ 
+ 	if (cam_domain_power_up() != 0) {
+ 		printf("SWEET CAM: F6d: camss_top failed\n");
