@@ -6164,9 +6164,9 @@ cam_f6d_s5kgm1(void)
 	    sizeof(cam_s5kgm1_res_1280x720[0])));
 	(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0000u);
 	(void)cam_i2c_wr16(0x10u, 0x0114u, 0x0300u); /* 4-lane */
-	/* Modest indoor exposure/gain */
-	(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0300u);
-	(void)cam_i2c_wr16(0x10u, 0x0204u, 0x0080u);
+	/* Clean indoor exposure/gain for S5KGM1 preview */
+	(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0580u);
+	(void)cam_i2c_wr16(0x10u, 0x0204u, 0x0180u);
 	printf("SWEET CAM: F6d: S5KGM1 init+1280x720 written\n");
 
 	if (cam_domain_power_up() != 0) {
@@ -6331,16 +6331,19 @@ cam_f6d_s5kgm1(void)
 	    s0, s1, cam_rd(vfe, 0xC94u), cam_rd(vfe, 0x7Cu),
 	    no0, ns0, no1, ns1, fsz / 4u);
 
-	if (no0 >= 150000u) {
-		cam_f4_dump_bayer_ex("gm1", va, w, h, 0u, 0u, 320u, 240u, 8u, 6u);
-	}
-
+	/* Stop stream + ISPIF + VFE0 BEFORE dumping p0 so next frame cannot tear it! */
 	(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0000u);
 	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFCFFu);
 	v = cam_rd(vfe, 0xCECu);
 	cam_wr(vfe, 0xCECu, v & ~0x2u);
 	cam_wr(phy1, 0x814u, 0x0u);
 	cam_wr(phy1, 0x818u, 0x0u);
+	cam_wait(20);
+	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
+
+	if (no0 >= 150000u) {
+		cam_f4_dump_bayer_ex("gm1", va, w, h, 0u, 0u, 320u, 240u, 8u, 6u);
+	}
 out_clk:
 	cam_branch_off(0x3744u);
 	cam_branch_off(0x3054u);
