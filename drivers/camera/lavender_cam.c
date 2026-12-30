@@ -6341,11 +6341,11 @@ cam_f6d_s5kgm1(int is_3m)
 		(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0000u);
 		(void)cam_i2c_wr16(0x10u, 0x0114u, 0x0300u);
 		(void)cam_i2c_wr16(0x10u, 0x0310u, 0x005Bu);
-		(void)cam_i2c_wr16(0x10u, 0x0342u, 0x2740u);
+		(void)cam_i2c_wr16(0x10u, 0x0342u, 0x4E80u);
 		(void)cam_i2c_wr16(0x10u, 0x0340u, 0x0640u);
-		(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0600u);
-		(void)cam_i2c_wr16(0x10u, 0x0204u, 0x0180u);
-		printf("SWEET CAM: F6d: S5KGM1 init+2000x1500_C (3MP 2x2 op_pll=0x5b llp=0x2740) written\n");
+		(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0300u);
+		(void)cam_i2c_wr16(0x10u, 0x0204u, 0x0100u);
+		printf("SWEET CAM: F6d: S5KGM1 init+2000x1500_C (3MP 2x2 op_pll=0x5b llp=0x4e80 bpl=2504) written\n");
 	} else {
 		cam_s5kgm1_write_table(cam_s5kgm1_res_4000x3000,
 		    (unsigned)(sizeof(cam_s5kgm1_res_4000x3000) /
@@ -6532,7 +6532,29 @@ cam_f6d_s5kgm1(int is_3m)
 	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
 
 	if (is_3m && no0 >= 800000u) {
-		cam_f4_dump_bayer_ex("gm1_3m", va, w, h, 0u, 0u, 320u, 240u, 12u, 12u);
+		/* VFE0 WM0 pads 2000*5/4 = 2500 -> 2504 B/line (8-byte aligned, p0=939008)! */
+		static const char hex[] = "0123456789abcdef";
+		char line[161];
+		unsigned oy, ox, seg, pos, chunk = 0u, bpl = 2504u;
+		printf("SWEET CAM: CAMIMG_BEGIN gm1_3m 320 240\n");
+		for (oy = 0u; oy < 240u; oy++) {
+			unsigned sy = (oy >> 1) * 12u + (oy & 1u);
+			for (seg = 0u; seg < 4u; seg++) {
+				pos = 0u;
+				for (ox = seg * 80u; ox < (seg + 1u) * 80u; ox++) {
+					unsigned sx = (ox >> 1) * 12u + (ox & 1u);
+					unsigned off = sy * bpl + (sx >> 2) * 5u + (sx & 3u);
+					uint8_t b = *(volatile uint8_t *)(va + off);
+					line[pos++] = hex[b >> 4];
+					line[pos++] = hex[b & 0xFu];
+				}
+				line[pos] = '\0';
+				printf("SWEET CAM: CAMIMG gm1_3m %03u %s\n", chunk++, line);
+				if ((chunk & 7u) == 0u) { cam_wait(20); }
+			}
+		}
+		cam_wait(60);
+		printf("SWEET CAM: CAMIMG_END gm1_3m %u\n", chunk);
 	} else if (!is_3m && no0 >= 3000000u) {
 		unsigned base, n, r;
 		static const unsigned win[4] = { 2580u, 5220u, 7980u, 12960u };
