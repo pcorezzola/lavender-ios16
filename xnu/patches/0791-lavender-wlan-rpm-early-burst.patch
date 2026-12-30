@@ -1,0 +1,36 @@
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index d561d40..7cd7fa0 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3472,25 +3472,13 @@ wlan_rails_on(void)
+ 	 */
+ 	wlan_wait(3000);
+ 	/*
+-	 * 0773: heartbeats for the persistent console log. The sweetlog
+-	 * flusher writes about once a second, so wait 30 s after the auth
+-	 * printing every 5 s; if the board dies at the vote the log will
+-	 * end with the last beat and clka4, proving the vote is what
+-	 * kills it.
++	 * 0791: drop the 30 s beat loop before the RPM block. The msgram
++	 * access right after wlan_wait(3000) is the window that always
++	 * worked (0765-0769); after a long idle the AOSS can be asleep
++	 * and the first msgram read SErrors (two 0790 boots died before
++	 * toc magic, and 0788/0789 died on the read after a 1.5 s pause).
++	 * Keep the whole handshake in one tight burst with no sleeps.
+ 	 */
+-	{
+-		uint32_t post = 30;
+-
+-		(void)PE_parse_boot_argn("sweetrpmpostdelay", &post,
+-		    sizeof(post));
+-		if (post > 120) {
+-			post = 120;
+-		}
+-		for (uint32_t s = 0; s < post; s += 5) {
+-			printf("SWEET WLAN: f2 beat %u\n", s);
+-			wlan_wait(5000);
+-		}
+-	}
+ 	rpm_va = ml_io_map_wcomb(RPM_MSGRAM_PA, RPM_MSGRAM_SIZE);
+ 	if (rpm_va == 0) {
+ 		printf("SWEET RPM: msgram map failed\n");
