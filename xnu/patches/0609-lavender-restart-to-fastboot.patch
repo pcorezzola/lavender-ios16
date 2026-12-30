@@ -8,16 +8,17 @@ restart reason in IMEM and reset through PSCI.
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -8,6 +8,8 @@
+@@ -8,6 +8,9 @@
  #if defined(SWEET)
  #include <IOKit/IOCPU.h>
  #include <IOKit/IOLib.h>
 +#include <IOKit/IOPlatformExpert.h>
 +#include <sys/sysctl.h>
++#include <machine/machine_routines.h>
  #include <libkern/c++/OSData.h>
  #include <libkern/c++/OSNumber.h>
  #include <arm64/proc_reg.h>
-@@ -38,6 +40,37 @@
+@@ -38,6 +41,37 @@
  	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
  	    "x14", "x15", "x16", "x17", "cc", "memory");
  	return (int32_t)x0;
@@ -55,7 +56,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
  }
  
  class SweetCPU : public IOCPU {
-@@ -132,6 +165,12 @@
+@@ -132,6 +166,12 @@
  	IOLog("SWEET CPU: requested=%u selected=%u (limit=%u)\n",
  	    requested, topology->num_cpus, SWEET_SMP_MAX_CPUS);
  
