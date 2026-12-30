@@ -1,0 +1,37 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 5fc76c1..317019d 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -6247,15 +6247,15 @@ cam_f6d_s5kgm1(void)
+ 	(void)cam_i2c_wr16(0x10u, 0x0114u, 0x0300u); /* 4-lane */
+ 	/* 4x line_length_pck (0x09d0 -> 0x2740) to eliminate WM0 UB overflow (bus=0),
+ 	 * and 2x frame_length_lines (0x0330 -> 0x0660) so 0x0202=0x0640 fits cleanly. */
+-	/* 8x line_length_pck (0x13a0 -> 0x9D00, ~3.7 fps) for bus=0 at 12MP,
+-	 * lower OP_PLL_MULTIPLIER (0x90 -> 0x5B fixed irq0/ispif/p0; now 0x38 = 448 Mbps/lane
+-	 * to clear the last bus=1 WM0 UB overflow!),
+-	 * and lower exposure/gain to compensate for 8x longer line time. */
+-	(void)cam_i2c_wr16(0x10u, 0x0310u, 0x0038u);
+-	(void)cam_i2c_wr16(0x10u, 0x0342u, 0x9D00u);
+-	(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0180u);
++	/* Raise line_length_pck to 0xF000 (~2.4 fps) for max horizontal blanking,
++	 * lower OP_PLL_MULTIPLIER to 0x4B (600 Mbps/lane, above VCO floor where 0x38 failed
++	 * to lock; 0x5B fixed irq0/ispif/p0 with only bus=1 left),
++	 * and lower exposure/gain to compensate for longer line time. */
++	(void)cam_i2c_wr16(0x10u, 0x0310u, 0x004Bu);
++	(void)cam_i2c_wr16(0x10u, 0x0342u, 0xF000u);
++	(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0120u);
+ 	(void)cam_i2c_wr16(0x10u, 0x0204u, 0x0040u);
+-	printf("SWEET CAM: F6d: S5KGM1 init+4000x3000 (12MP op_pll=0x38 llp=0x9d00) written\n");
++	printf("SWEET CAM: F6d: S5KGM1 init+4000x3000 (12MP op_pll=0x4b llp=0xf000) written\n");
+ 
+ 	if (cam_domain_power_up() != 0) {
+ 		printf("SWEET CAM: F6d: camss_top failed\n");
+@@ -6402,7 +6402,7 @@ cam_f6d_s5kgm1(void)
+ 		if ((s0 & 0x100u) != 0u) { break; }
+ 		cam_wait(1);
+ 	}
+-	cam_wait(1200);
++	cam_wait(1500);
+ 	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
+ 
+ 	for (i = 0; i < slot; i += 4u) {
