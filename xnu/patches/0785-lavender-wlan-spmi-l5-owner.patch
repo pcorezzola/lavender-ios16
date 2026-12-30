@@ -1,0 +1,93 @@
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index b4d2fbc..3183ce6 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3471,40 +3471,68 @@ wlan_rails_on(void)
+ 	 * register.
+ 	 */
+ 	wlan_wait(3000);
+-	printf("SWEET RPM: spmi l5 test start\n");
+ 	/*
+-	 * 0784: separate prints around the l5 enable write. 0783 froze at
+-	 * the F2 line with no l5 print at all, so the SPMI write to an
+-	 * EE4-owned APID is the suspect (0782 reads were fine). Print the
+-	 * pre-read, the write return and the readback as three lines.
++	 * 0785: 0784 ended at the F2 line with no l5 print: the sweetlog
++	 * flusher wakes once a second (tsleep hz), so marks printed right
++	 * before a hard hang never reach SYSTEM. Pause 1.5 s after each
++	 * mark so every step is persisted before the next one. Then try to
++	 * move l5 (APID 98) from its EE4 owner to EE0 (APPS) in the
++	 * arbiter ownership table (cfg+0x700+4*apid, low 3 bits): 0783/
++	 * 0784 showed the AP write to the EE4-owned APID kills the SoC,
++	 * and audio/camera only ever write EE0-owned APIDs. If the table
++	 * does not take the write, skip the l5 write.
+ 	 */
++	printf("SWEET RPM: 0785 start\n");
++	wlan_wait(1500);
+ 	{
+ 		vm_offset_t core = ml_io_map(WLAN_SPMI_CORE_PA, 0x1000);
+ 		vm_offset_t cfg = ml_io_map(WLAN_SPMI_CFG_PA, 0x1000);
+ 		uint16_t apid = WLAN_SPMI_NO_APID;
+ 		uint8_t en0 = 0, en1 = 0;
+-		uint32_t owner = 0;
++		uint32_t own0 = 0, own1 = 0, off = 0;
+ 		int werr = -1;
+ 
+-		if (core != 0) {
++		if (core != 0 && cfg != 0) {
+ 			apid = wlan_spmi_apid(core, 1, 0x44);
+ 			if (apid != WLAN_SPMI_NO_APID) {
+-				if (cfg != 0) {
+-					owner = wlan_rd(cfg,
+-					    0x700u + 4u * apid);
++				off = 0x700u + 4u * apid;
++				own0 = wlan_rd(cfg, off);
++				printf("SWEET RPM: 0785 apid %u own %x\n",
++				    apid, own0);
++				wlan_wait(1500);
++				wlan_wr(cfg, off, own0 & ~7u);
++				own1 = wlan_rd(cfg, off);
++				printf("SWEET RPM: 0785 own wr -> %x\n",
++				    own1);
++				wlan_wait(1500);
++				if ((own1 & 7u) == 0) {
++					(void)wlan_spmi_read(core, apid,
++					    0x4446, &en0);
++					printf("SWEET RPM: 0785 l5 pre en "
++					    "%x\n", en0);
++					wlan_wait(1500);
++					werr = wlan_spmi_write(core, apid,
++					    0x4446, (uint8_t)(en0 | 0x80));
++					printf("SWEET RPM: 0785 l5 wr ret "
++					    "%d\n", werr);
++					wlan_wait(1500);
++					(void)wlan_spmi_read(core, apid,
++					    0x4446, &en1);
++					printf("SWEET RPM: 0785 l5 post en "
++					    "%x\n", en1);
++					wlan_wait(1500);
++				} else {
++					printf("SWEET RPM: 0785 own stuck, "
++					    "skip l5 write\n");
++					wlan_wait(1500);
+ 				}
+-				(void)wlan_spmi_read(core, apid, 0x4446, &en0);
+-				printf("SWEET RPM: l5 pre en %x own %x\n",
+-				    en0, owner);
+-				werr = wlan_spmi_write(core, apid, 0x4446,
+-				    (uint8_t)(en0 | 0x80));
+-				printf("SWEET RPM: l5 wr ret %d\n", werr);
+-				(void)wlan_spmi_read(core, apid, 0x4446, &en1);
+-				printf("SWEET RPM: l5 post en %x\n", en1);
+ 			}
++		} else {
++			printf("SWEET RPM: 0785 map failed\n");
++			wlan_wait(1500);
+ 		}
+-		wlan_wait(3000);
+-		printf("SWEET RPM: alive after l5 en %x\n", en1);
++		printf("SWEET RPM: 0785 done en %x\n", en1);
++		wlan_wait(1500);
+ 	}
+ 	/*
+ 	 * 0773: heartbeats for the persistent console log. The sweetlog
