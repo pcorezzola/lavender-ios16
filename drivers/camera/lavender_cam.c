@@ -6100,13 +6100,18 @@ cam_s5kgm1_write_table(const struct cam_gm1_reg *tbl, unsigned n)
 static void
 cam_f6d_s5kgm1(void)
 {
+	const unsigned w = 1280u, h = 720u;
+	const unsigned fsz = w * h * 10u / 8u; /* 1152000 B (bpl=1600, %8==0) */
+	const unsigned slot = 1572864u;        /* 1.5 MiB (page aligned) */
+	const unsigned buf_sz = 2u * slot;     /* 3 MiB */
 	struct cam_pad pad_c3;
 	int saved_c3 = 0;
 	unsigned orig_sda = cam_cci_sda, orig_scl = cam_cci_scl;
 	uint8_t id0 = 0, id1 = 0;
-	vm_offset_t tlmm_g62, phy1;
-	unsigned k, p;
-	static const uint32_t sw_set[] = { 0x0Eu, 0x14u, 0x1Cu };
+	uint32_t v, i, s0 = 0, s1 = 0, no0 = 0, no1 = 0, ns0 = 0, ns1 = 0;
+	vm_offset_t tlmm_g62, phy1, csid0, ispif, va = 0;
+	uint64_t pa = 0;
+	ppnum_t pn;
 
 	if (mmcc == 0) { mmcc = ml_io_map(CAM_MMCC_PA, CAM_MMCC_SIZE); }
 	if (tlmm == 0) { tlmm = ml_io_map(CAM_TLMM_SOUTH_PA, CAM_TLMM_SOUTH_SIZE); }
@@ -6119,7 +6124,7 @@ cam_f6d_s5kgm1(void)
 		printf("SWEET CAM: F6d: TLMM north gpio62 map failed\n");
 		return;
 	}
-	printf("SWEET CAM: F6d: S5KGM1 rear 48MP (1280x720 4-lane csiphy1 probe)\n");
+	printf("SWEET CAM: F6d: S5KGM1 rear 48MP 1280x720 RAW10 (csiphy1->csid0 phy_sel=1<<17)\n");
 	cam_cci_sda = 38u;
 	cam_cci_scl = 39u;
 
@@ -6159,6 +6164,9 @@ cam_f6d_s5kgm1(void)
 	    sizeof(cam_s5kgm1_res_1280x720[0])));
 	(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0000u);
 	(void)cam_i2c_wr16(0x10u, 0x0114u, 0x0300u); /* 4-lane */
+	/* Modest indoor exposure/gain */
+	(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0300u);
+	(void)cam_i2c_wr16(0x10u, 0x0204u, 0x0080u);
 	printf("SWEET CAM: F6d: S5KGM1 init+1280x720 written\n");
 
 	if (cam_domain_power_up() != 0) {
@@ -6166,91 +6174,193 @@ cam_f6d_s5kgm1(void)
 		goto out_i2c;
 	}
 	cam_ahb_power_up();
+	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
+	if ((v & CAM_GDSC_SW_COLLAPSE) != 0 || (v & CAM_GDSC_PWR_ON) == 0) {
+		cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR, v & ~CAM_GDSC_SW_COLLAPSE);
+		(void)cam_poll(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR,
+		    CAM_GDSC_PWR_ON, CAM_GDSC_PWR_ON, 20);
+	}
+	cam_vfe_clk_576();
+	cam_rcg_on(CAM_MMCC_VFE0_CLK_SRC, CAM_CFG_VFE0_576MHZ);
+	cam_rcg_on(CAM_MMCC_CSI0_CLK_SRC, CAM_CFG_CSI0_200MHZ);
 	cam_rcg_on(CAM_MMCC_CSIPHY_SRC, CAM_CFG_CSI0_200MHZ);
 	cam_rcg_on(0x3030u, CAM_CFG_CSI0_200MHZ); /* csi1phytimer_clk_src */
+	(void)cam_branch_on(0x3668u);
+	(void)cam_branch_on(0x36a8u);
+	(void)cam_branch_on(0x3720u);
+	(void)cam_branch_on(0x3704u);
+	(void)cam_branch_on(0x30BCu); /* csi0_ahb */
+	(void)cam_branch_on(0x30B4u); /* csi0 */
+	(void)cam_branch_on(0x30E4u); /* csi0_pix */
+	(void)cam_branch_on(0x30D4u); /* csi0_rdi */
+	(void)cam_branch_on(0x3730u); /* cphy_csid0 */
 	(void)cam_branch_on(0x3054u); /* csi1phytimer */
 	(void)cam_branch_on(0x3744u); /* csiphy1 */
+	(void)cam_branch_on(0x36b8u);
+	(void)cam_branch_on(0x36bcu);
+	(void)cam_branch_on(0x3c3cu);
+	(void)cam_branch_on(0x5024u);
+	(void)cam_branch_on(0xe004u);
+	(void)cam_branch_on(0xe008u);
+
 	if (camss == 0) { camss = ml_io_map(CAM_CAMSS_PA, CAM_CAMSS_SIZE); }
+	if (vfe == 0) { vfe = ml_io_map(CAM_VFE0_PA, CAM_VFE0_SIZE); }
+	if (vbif == 0) { vbif = ml_io_map(CAM_VFE_VBIF_PA, CAM_VFE_VBIF_SIZE); }
+	if (smmu_mmss == 0) { smmu_mmss = ml_io_map(CAM_SMMU_PA, CAM_SMMU_SIZE); }
 	if (csiphy == 0) { csiphy = ml_io_map(CAM_CSIPHY_PA, CAM_CSIPHY_SIZE); }
-	if (camss == 0 || csiphy == 0) {
+	if (camss == 0 || vfe == 0 || vbif == 0 || smmu_mmss == 0 || csiphy == 0) {
 		printf("SWEET CAM: F6d: map failed\n");
 		goto out_clk;
 	}
-	phy1 = csiphy + 0x1000u;
-	cam_csiphy0_start_4lane(phy1, 0x14u);
-	cam_wait(50);
-	printf("SWEET CAM: F6d: OFF phy1 8b0..8e8:");
-	for (k = 0x8B0u; k <= 0x8E8u; k += 4u) {
-		printf(" %02x", cam_rd(phy1, k) & 0xFFu);
+	if (cam_smmu_cb == 0) {
+		cam_smmu_vfe_translate();
 	}
-	printf("\n");
+	if (kmem_alloc_contig(kernel_map, &va, buf_sz, PAGE_MASK, 0, 0,
+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
+	    KERN_SUCCESS) {
+		printf("SWEET CAM: F6d: 3 MiB alloc failed\n");
+		goto out_clk;
+	}
+	pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
+	if (pn == 0) { goto out_clk; }
+	pa = ptoa_64(pn);
+	for (i = 0; i < buf_sz; i += 4u) {
+		*(volatile uint32_t *)(va + i) = 0xA5A5A5A5u;
+	}
+	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
 
-	/* Route CSIPHY1 -> CSID0 (verified csi0 clocks, ZERO guessed CBCRs!).
-	 * Test both 4-lane (ctrl5=0xD5, 0x32103) and 2-lane (ctrl5=0x85, 0x32101),
-	 * and also check mux124 = 0 vs 1, phy_sel = 1 (0x0010000F) vs 0 (0x0000000F). */
-	{
-		vm_offset_t csid0 = camss + 0x30000u;
-		uint32_t v_m124 = cam_rd(camss, 0x124u);
-		static const uint32_t sw_cc0[] = { 0x00032103u, 0x00032103u, 0x00032103u, 0x00032101u, 0x00032101u };
-		static const uint32_t sw_cc1[] = { 0x0010000Fu, 0x0000000Fu, 0x0010000Fu, 0x0010000Fu, 0x0010000Fu };
-		static const uint32_t sw_m[]   = { 0x00u, 0x00u, 0x01u, 0x00u, 0x00u };
-		static const uint8_t  sw_2l[]  = { 0u, 0u, 0u, 1u, 1u };
-		static const uint32_t sw_s[]   = { 0x14u, 0x14u, 0x14u, 0x14u, 0x0Eu };
-		cam_rcg_on(CAM_MMCC_CSI0_CLK_SRC, CAM_CFG_CSI0_200MHZ);
-		(void)cam_branch_on(0x30BCu); /* csi0_ahb */
-		(void)cam_branch_on(0x30B4u); /* csi0 */
-		(void)cam_branch_on(0x30E4u); /* csi0_pix */
-		(void)cam_branch_on(0x30D4u); /* csi0_rdi */
-		(void)cam_branch_on(0x3730u); /* cphy_csid0 */
-		printf("SWEET CAM: F6d: mux124 def=%08x\n", v_m124);
-		/* Exhaustive single-bit sweep of CSID0 cc1 (0x08, mask 0x003fffff) for phy1! */
-		(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0000u);
-		(void)cam_i2c_wr16(0x10u, 0x0114u, 0x0100u); /* 2-lane */
-		cam_wait(15);
-		cam_wr(camss, 0x124u, 0x00u);
-		cam_csiphy0_start_2lane(phy1, 0x14u);
-		(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0100u);
-		for (p = 4u; p < 22u; p++) {
-			uint32_t cc1 = (1u << p) | 0x0Fu;
-			uint32_t tot, ecc, crc, cst;
-			cam_wr(csid0, 0x10u, 0x7FFFu);
-			for (k = 0; k < 50u; k++) {
-				if (cam_rd(csid0, 0x6Cu) & (1u << 11)) { break; }
-				cam_wait(1);
-			}
-			cam_wr(csid0, 0x64u, cam_rd(csid0, 0x6Cu));
-			cam_wr(csid0, 0x04u, 0x00032101u);
-			cam_wr(csid0, 0x08u, cc1);
-			cam_wr(csid0, 0x14u, 0x2Bu);
-			cam_wr(csid0, 0x24u, 0x23u);
-			cam_wait(100);
-			tot = cam_rd(csid0, 0x98u);
-			ecc = cam_rd(csid0, 0x9Cu);
-			crc = cam_rd(csid0, 0xA0u);
-			cst = cam_rd(csid0, 0x6Cu);
-			if (tot != 0u || ecc != 0u || crc != 0u || (cst & ~0x800u) != 0u) {
-				printf("SWEET CAM: F6d: HIT b%u cc1=%08x tot=%08x ecc=%08x crc=%08x st=%08x\n",
-				    p, cc1, tot, ecc, crc, cst);
-				break;
-			}
-			if (p == 21u) {
-				printf("SWEET CAM: F6d: cc1 bits 4..21 all 0\n");
-			}
-		}
-		(void)sw_cc0; (void)sw_cc1; (void)sw_m; (void)sw_2l; (void)sw_s;
-		cam_branch_off(0x3730u);
-		cam_branch_off(0x30D4u);
-		cam_branch_off(0x30E4u);
-		cam_branch_off(0x30B4u);
-		cam_branch_off(0x30BCu);
-		(void)sw_set;
+	phy1 = csiphy + 0x1000u;     /* 0xc825000 */
+	csid0 = camss + 0x30000u;    /* 0xca30000 */
+	ispif = camss + CAM_ISPIF_OFF;
+
+	cam_wr(camss, 0x124u, 0u);   /* csiphy1_clk_mux -> csid0 */
+	cam_csiphy0_start_4lane(phy1, 0x14u);
+
+	cam_wr(csid0, 0x10u, 0x7FFFu);
+	for (i = 0; i < 200u; i++) {
+		if (cam_rd(csid0, 0x6Cu) & (1u << 11)) { break; }
+		cam_wait(1);
 	}
+	cam_wr(csid0, 0x64u, cam_rd(csid0, 0x6Cu));
+	cam_wr(csid0, 0x04u, 0x00032103u); /* 4-lane */
+	cam_wr(csid0, 0x08u, 0x0002000Fu); /* phy_sel = 1 (<< 17) */
+	cam_wr(csid0, 0x14u, 0x2Bu);       /* RAW10 */
+	cam_wr(csid0, 0x24u, 0x23u);
+
+	/* ISPIF RDI0 <- CSID0 */
+	cam_wr(ispif, CAM_ISPIF_RST_CMD, CAM_ISPIF_RST_MASK);
+	for (i = 0; i < 200u; i++) {
+		if (cam_rd(ispif, CAM_ISPIF_VFE0_STAT0) & (1u << 27)) { break; }
+		cam_wait(1);
+	}
+	cam_wr(ispif, CAM_ISPIF_VFE0_CTRL0, 1u << 6);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK0, 0u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK1, 0u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK2, 0u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CLR0, 0xFFFFFFFFu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CLR0 + 4u, 0xFFFFFFFFu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CLR0 + 8u, 0xFFFFFFFFu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_INSEL, 0u); /* RDI0 = CSID0 */
+	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xAAAAAAAAu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CMD1, 0xAAAAAAAAu);
+	cam_wr(ispif, CAM_ISPIF_VFE0_RDICID0, 1u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK0, 0x0A493249u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK1, 0x02493249u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_MASK2, 0x00001249u);
+	cam_wr(ispif, CAM_ISPIF_IRQ_GCLR, 0x1u);
+	v = cam_rd(camss, 0x28u);
+	cam_wr(camss, 0x28u, v & ~0xFu); /* rdi_clk_mux = CSID0 */
+
+	/* VFE0 RDI0 -> WM0 (UB=0x2AA) */
+	cam_wr(vfe, 0x18u, 0x3F7u);
+	cam_wait(10);
+	cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
+	cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
+	cam_wr(vfe, 0x58u, 1u);
+	cam_wr(vfe, 0x84u, 0x101u);
+	cam_wr(vfe, 0x400u, 0x0u);
+	cam_wr(vbif, 0x124u, 0x3u);
+	cam_wr(vbif, 0xacu, 0x40u);
+	cam_wr(vbif, 0xd0u, 0x1010u);
+	for (i = 0; i < 8u; i++) { cam_wr(vfe, 0x404u + 4u * i, cam_vfe_qos[i]); }
+	for (i = 0; i < 17u; i++) { cam_wr(vfe, 0x424u + 4u * i, cam_vfe_ds[i]); }
+	cam_wr(vfe, 0x3Cu, 0x1u);
+	cam_wr(vfe, 0xA0u + 0x04u, (uint32_t)pa);
+	cam_wr(vfe, 0xA0u + 0x08u, (uint32_t)(pa + slot));
+	cam_wr(vfe, 0xA0u + 0x0Cu, (uint32_t)(pa + slot));
+	cam_wr(vfe, 0xA0u + 0x10u, (uint32_t)(pa + 2u * slot));
+	cam_wr(vfe, 0xA0u + 0x14u, 0x2u);
+	cam_wr(vfe, 0xA0u + 0x1Cu, 0x0u);
+	cam_wr(vfe, 0xA0u + 0x20u, 0x2u);
+	cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
+	cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
+	cam_wr(vfe, 0xA0u + 0x18u, 0x2AAu);
+	for (i = 1u; i < 7u; i++) { cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u); }
+	cam_wr(vfe, 0x90u, 0xC00u);
+	cam_wr(vfe, 0x46Cu, 0x7u);
+	cam_wr(vfe, 0x5Cu, 0x80000120u);
+	cam_wr(vfe, 0x60u, 0x20000380u);
+	cam_wr(vfe, 0x58u, 1u);
+	v = cam_rd(vfe, 0xCECu);
+	cam_wr(vfe, 0xCECu, v | 0x2u);
+	cam_wr(vfe, 0x80u, 0x1u);
+	cam_wr(vfe, 0x4ACu, 0x2u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFDFFu);
+
+	(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0100u); /* start S5KGM1 stream! */
+	for (i = 0; i < 300u; i++) {
+		s0 = cam_rd(vfe, 0x6Cu);
+		s1 = cam_rd(vfe, 0x70u);
+		if ((s0 & 0x100u) != 0u) { break; }
+		cam_wait(1);
+	}
+	cam_wait(250);
+	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
+
+	for (i = 0; i < slot; i += 4u) {
+		v = *(volatile uint32_t *)(va + i);
+		if (v == 0xA5A5A5A5u) { ns0++; } else { no0++; }
+		v = *(volatile uint32_t *)(va + slot + i);
+		if (v == 0xA5A5A5A5u) { ns1++; } else { no1++; }
+	}
+	printf("SWEET CAM: F6d: csid0 tot=%08x ecc=%08x crc=%08x st=%08x ispif=%08x/%08x\n",
+	    cam_rd(csid0, 0x98u), cam_rd(csid0, 0x9Cu), cam_rd(csid0, 0xA0u),
+	    cam_rd(csid0, 0x6Cu), cam_rd(ispif, CAM_ISPIF_VFE0_STAT0),
+	    cam_rd(ispif, CAM_ISPIF_VFE0_RDISTAT0));
+	printf("SWEET CAM: F6d: irq0 %08x irq1 %08x bus %08x viol %08x p0 %u/%u p1 %u/%u (want %u)\n",
+	    s0, s1, cam_rd(vfe, 0xC94u), cam_rd(vfe, 0x7Cu),
+	    no0, ns0, no1, ns1, fsz / 4u);
+
+	if (no0 >= 150000u) {
+		cam_f4_dump_bayer_ex("gm1", va, w, h, 0u, 0u, 320u, 240u, 8u, 6u);
+	}
+
 	(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0000u);
+	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFCFFu);
+	v = cam_rd(vfe, 0xCECu);
+	cam_wr(vfe, 0xCECu, v & ~0x2u);
 	cam_wr(phy1, 0x814u, 0x0u);
 	cam_wr(phy1, 0x818u, 0x0u);
 out_clk:
 	cam_branch_off(0x3744u);
 	cam_branch_off(0x3054u);
+	cam_branch_off(0x3730u);
+	cam_branch_off(0x30D4u);
+	cam_branch_off(0x30E4u);
+	cam_branch_off(0x30B4u);
+	cam_branch_off(0x30BCu);
+	cam_branch_off(0xe008u);
+	cam_branch_off(0xe004u);
+	cam_branch_off(0x5024u);
+	cam_branch_off(0x3c3cu);
+	cam_branch_off(0x36bcu);
+	cam_branch_off(0x36b8u);
+	cam_branch_off(0x3704u);
+	cam_branch_off(0x3720u);
+	cam_branch_off(0x36a8u);
+	cam_branch_off(0x3668u);
+	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
+	cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR, v | CAM_GDSC_SW_COLLAPSE);
 	cam_ahb_power_down();
 	cam_domain_power_down();
 out_i2c:
