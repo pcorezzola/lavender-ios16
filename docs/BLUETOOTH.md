@@ -1,7 +1,7 @@
 # Bluetooth
 
-Status 2026-12-30: **work in progress, Bluetooth does not work in iOS yet.** The controller is up and runs its
-firmware; iOS does not talk to it yet. This page records every step, including the ones that are not in any
+Status 2026-12-30: **work in progress.** iOS drives the controller and scans; the Settings screen, pairing and
+any connection are not verified. This page records every step, including the ones that are not in any
 source file, so that someone else can repeat them.
 
 | Step | State on the phone |
@@ -14,7 +14,7 @@ source file, so that someone else can repeat them.
 | Keychain (AppleKeyStore key wrap, patch `0605`) | verified: `bluetoothd` stays up |
 | BlueTool stand-in (step 5) | verified: `boot` and `init` answered, `bluetoothd` opens the port |
 | HCI through the port | standard init commands answered; `bluetoothd` closes the port after `0x0c31` |
-| HCI compatibility (patch `0606`) | built, **not yet tested** |
+| HCI compatibility (patch `0606`) | verified: the stack stays up and receives LE advertising reports (it hears nearby devices) |
 
 ## Hardware
 
