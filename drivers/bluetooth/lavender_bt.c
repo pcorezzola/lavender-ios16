@@ -88,11 +88,15 @@ bt_rd(vm_offset_t base, uint32_t off)
 	return v;
 }
 
+static bool bt_quick;           /* lavbt=4: no pause after each breadcrumb */
+
 static void
 bt_announce(const char *what)
 {
 	printf("SWEET BT: about to %s\n", what);
-	IOSleep(1500);
+	if (!bt_quick) {
+		IOSleep(1500);
+	}
 }
 
 /* One byte, EXT_READL on the observer channel. Returns 0 on success. */
@@ -828,10 +832,11 @@ bt_firmware(void)
 /*
  * B3. iOS talks to its controller through a PF_SYSTEM kernel control named
  * com.apple.uart.bluetooth: a plain H4 byte stream plus termios through socket
- * options (research/bergamota/docs/BT_IOS_TRANSPORT.md). Bytes pass through
- * untouched: the controller's sleep modes are off, so nothing has to be framed
- * or filtered. The line stays at 115200 with RFR/CTS flow control whatever
- * userland asks for. bt_lock covers the UART and the fields below.
+ * options (research/bergamota/docs/BT_IOS_TRANSPORT.md). The stream is cut into
+ * H4 packets so that HCI replies can be corrected (see below); the controller's
+ * sleep modes are off, so there is nothing else to filter. The line stays at
+ * 115200 with RFR/CTS flow control whatever userland asks for. bt_lock covers
+ * the UART, the packet buffers and the queue towards userland.
  */
 #define BT_CTL_NAME         "com.apple.uart.bluetooth"
 #define BT_TIOCGETA         0x40487413u
@@ -859,7 +864,18 @@ static struct {
 	unsigned traced, enq_full, tx_failed;
 } ctl;
 
-static uint8_t bt_out[sizeof(bt.rx)];   /* only the service thread uses it */
+static uint8_t bt_out[1024];            /* only the service thread uses it */
+
+#define BT_PKT_MAX          2048u
+#define BT_Q_SIZE           8192u
+
+struct bt_asm {                         /* one H4 packet being put together */
+	uint8_t b[BT_PKT_MAX];
+	unsigned n;
+};
+static struct bt_asm bt_from_host, bt_from_chip;
+static uint8_t bt_q[BT_Q_SIZE];         /* towards userland */
+static unsigned bt_qn;
 
 static void
 bt_trace(const char *dir, const uint8_t *p, unsigned n)
@@ -868,7 +884,7 @@ bt_trace(const char *dir, const uint8_t *p, unsigned n)
 	char line[3 * 20 + 1];
 	unsigned m = n < 20 ? n : 20;
 
-	if (ctl.traced >= 200) {
+	if (ctl.traced >= 400) {
 		return;
 	}
 	ctl.traced++;
@@ -881,6 +897,222 @@ bt_trace(const char *dir, const uint8_t *p, unsigned n)
 	printf("SWEET BT: %s %u: %s\n", dir, n, line);
 }
 
+static void
+bt_q_push(const uint8_t *p, unsigned n)
+{
+	if (n > sizeof(bt_q) - bt_qn) {
+		printf("SWEET BT: queue to userland full, %u bytes dropped\n", n);
+		return;
+	}
+	memcpy(bt_q + bt_qn, p, n);
+	bt_qn += n;
+}
+
+/*
+ * HCI compatibility, from the bergamota port (0239-beryllium-bt-hci-compat,
+ * found on the same controller). bluetoothd's stack treats any failed command as
+ * fatal and expects Apple's Broadcom controllers. lavbtcompat=1 turns "Unknown
+ * HCI Command" into success for standard commands, =2 (default) for Broadcom
+ * vendor commands too, =0 turns everything here off.
+ */
+#define BT_COMPAT_PAD       16u         /* parameter bytes of a made-up reply */
+
+static uint32_t bt_compat = 2;
+static unsigned bt_compat_count, bt_err_budget = 64;
+
+/*
+ * First parameter byte of the last commands sent, one slot per opcode: it is the
+ * sub-opcode of Broadcom vendor commands, and bluetoothd matches the reply to
+ * the pending command by it.
+ */
+static struct { uint16_t op; uint8_t p0; } bt_last_cmd[8];
+static unsigned bt_last_next;
+
+static void
+bt_cmd_note(unsigned op, uint8_t p0)
+{
+	const unsigned n = sizeof(bt_last_cmd) / sizeof(bt_last_cmd[0]);
+	unsigned i;
+
+	for (i = 0; i < n && bt_last_cmd[i].op != op; i++) {
+	}
+	if (i == n) {
+		i = bt_last_next++ % n;
+	}
+	bt_last_cmd[i].op = (uint16_t)op;
+	bt_last_cmd[i].p0 = p0;
+}
+
+static uint8_t
+bt_cmd_p0(unsigned op)
+{
+	for (unsigned i = 0;
+	    i < sizeof(bt_last_cmd) / sizeof(bt_last_cmd[0]); i++) {
+		if (bt_last_cmd[i].op == op) {
+			return bt_last_cmd[i].p0;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Commands bluetoothd's init needs listed in Read Local Supported Commands, or
+ * it gives up without sending them. They are listed and answered here.
+ */
+static const struct { uint16_t op; uint8_t octet, bit; } bt_local_cmds[] = {
+	{ 0x0c5b, 18, 3 },      /* Write Default Erroneous Data Reporting */
+};
+#define BT_LOCAL_CMDS  (sizeof(bt_local_cmds) / sizeof(bt_local_cmds[0]))
+
+/* A complete packet from userland. */
+static void
+bt_host_packet(const uint8_t *p, unsigned n)
+{
+	bt_trace("TX", p, n);
+	if (n >= 4 && p[0] == 0x01) {
+		unsigned op = p[1] | ((unsigned)p[2] << 8);
+
+		bt_cmd_note(op, p[3] != 0 && n >= 5 ? p[4] : 0);
+		for (unsigned i = 0; bt_compat && i < BT_LOCAL_CMDS; i++) {
+			if (bt_local_cmds[i].op != op) {
+				continue;
+			}
+			const uint8_t done[7] = { 0x04, 0x0e, 0x04, 0x01,
+				                  p[1], p[2], 0x00 };
+
+			printf("SWEET BT: compat: opcode %#06x answered by "
+			    "the kernel\n", op);
+			bt_q_push(done, sizeof(done));
+			return;
+		}
+	}
+	if (bt_tx(p, n)) {
+		ctl.tx_bytes += n;
+	} else {
+		ctl.tx_failed++;
+	}
+}
+
+/* Correct a Command Complete / Command Status in ev; returns its new length. */
+static unsigned
+bt_compat_event(uint8_t *ev, unsigned n)
+{
+	unsigned op, st;
+
+	if (n >= 7 && ev[1] == 0x0e) {          /* 04 0e len ncmd op op status */
+		op = ev[4] | ((unsigned)ev[5] << 8);
+		st = ev[6];
+	} else if (n >= 7 && ev[1] == 0x0f) {   /* 04 0f len status ncmd op op */
+		op = ev[5] | ((unsigned)ev[6] << 8);
+		st = ev[3];
+	} else {
+		return n;
+	}
+	if (!bt_compat) {
+		return n;
+	}
+	if (st == 0) {
+		/* Read Local Supported Commands */
+		if (ev[1] == 0x0e && op == 0x1002 && n >= 7 + 64) {
+			for (unsigned i = 0; i < BT_LOCAL_CMDS; i++) {
+				uint8_t *b = &ev[7 + bt_local_cmds[i].octet];
+				uint8_t was = *b;
+
+				*b |= (uint8_t)(1u << bt_local_cmds[i].bit);
+				printf("SWEET BT: compat: supported commands "
+				    "octet %u %#04x -> %#04x\n",
+				    bt_local_cmds[i].octet, was, *b);
+			}
+		}
+		return n;
+	}
+	/*
+	 * Command Disallowed for LE advertising and scan commands while busy:
+	 * Apple's controllers accept them, this one follows the specification.
+	 */
+	if (ev[1] == 0x0e && st == 0x0c &&
+	    (op == 0x2006 || op == 0x2007 || op == 0x200a || op == 0x200b ||
+	    op == 0x200c)) {
+		ev[6] = 0;
+		printf("SWEET BT: compat: LE opcode %#06x disallowed, "
+		    "answered as success (%u)\n", op, ++bt_compat_count);
+		return n;
+	}
+	/*
+	 * Unknown HCI Command: success, with the command's first parameter byte
+	 * and zeros, which satisfies bluetoothd's parsers of vendor replies.
+	 */
+	if (ev[1] == 0x0e && n == 7 && op != 0 && st == 0x01 &&
+	    ((op >> 10) != 0x3f || bt_compat >= 2)) {
+		ev[2] = 4 + BT_COMPAT_PAD;
+		ev[6] = 0;
+		ev[7] = bt_cmd_p0(op);
+		memset(&ev[8], 0, BT_COMPAT_PAD - 1);
+		printf("SWEET BT: compat: unknown opcode %#06x (first byte "
+		    "%#04x) answered as success (%u)\n", op, ev[7],
+		    ++bt_compat_count);
+		return 7 + BT_COMPAT_PAD;
+	}
+	if (bt_err_budget != 0) {
+		bt_err_budget--;
+		printf("SWEET BT: opcode %#06x: status %#04x\n", op, st);
+	}
+	return n;
+}
+
+/* A complete packet from the controller. */
+static void
+bt_chip_packet(const uint8_t *p, unsigned n)
+{
+	static uint8_t ev[3 + 255 + BT_COMPAT_PAD];
+
+	if (p[0] == 0x04 && n <= 3 + 255) {
+		memcpy(ev, p, n);
+		n = bt_compat_event(ev, n);
+		p = ev;
+	}
+	bt_trace("RX", p, n);
+	bt_q_push(p, n);
+}
+
+/*
+ * Total length of the H4 packet that starts at p: 0 if the header is not all
+ * there yet, ~0 if it is not a packet type.
+ */
+static unsigned
+bt_h4_len(const uint8_t *p, unsigned n)
+{
+	switch (p[0]) {
+	case 0x01:                      /* command: opcode, length */
+	case 0x03:                      /* SCO: handle, length */
+		return n < 4 ? 0 : 4u + p[3];
+	case 0x02:                      /* ACL: handle, 16 bit length */
+		return n < 5 ? 0 : 5u + (p[3] | ((unsigned)p[4] << 8));
+	case 0x04:                      /* event: code, length */
+		return n < 3 ? 0 : 3u + p[2];
+	default:
+		return ~0u;
+	}
+}
+
+/* Add one byte; hand over the packet when it is whole. */
+static void
+bt_feed(struct bt_asm *a, uint8_t c, void (*done)(const uint8_t *, unsigned))
+{
+	unsigned len;
+
+	a->b[a->n++] = c;
+	len = bt_h4_len(a->b, a->n);
+	if (len == ~0u || (len != 0 && len > sizeof(a->b))) {
+		/* not a packet: pass it on as it came */
+		done(a->b, a->n);
+		a->n = 0;
+	} else if (len != 0 && a->n >= len) {
+		done(a->b, a->n);
+		a->n = 0;
+	}
+}
+
 static errno_t
 bt_ctl_send(__unused kern_ctl_ref ref, __unused u_int32_t unit,
     __unused void *unitinfo, mbuf_t m, __unused int flags)
@@ -889,20 +1121,11 @@ bt_ctl_send(__unused kern_ctl_ref ref, __unused u_int32_t unit,
 		const uint8_t *p = (const uint8_t *)mbuf_data(seg);
 		size_t len = mbuf_len(seg);
 
-		while (len != 0) {
-			unsigned n = len < 256 ? (unsigned)len : 256u;
-
-			lck_mtx_lock(&bt_lock);
-			bt_trace("TX", p, n);
-			if (bt_tx(p, n)) {
-				ctl.tx_bytes += n;
-			} else {
-				ctl.tx_failed++;
-			}
-			lck_mtx_unlock(&bt_lock);
-			p += n;
-			len -= n;
+		lck_mtx_lock(&bt_lock);
+		for (size_t i = 0; i < len; i++) {
+			bt_feed(&bt_from_host, p[i], bt_host_packet);
 		}
+		lck_mtx_unlock(&bt_lock);
 	}
 	mbuf_freem(m);
 	return 0;
@@ -921,6 +1144,8 @@ bt_ctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac,
 		ctl.connected = true;
 		ctl.unit = sac->sc_unit;
 		bt.rxn = 0;
+		bt_qn = 0;
+		bt_from_host.n = bt_from_chip.n = 0;
 		*unitinfo = &ctl;
 	}
 	lck_mtx_unlock(&bt_lock);
@@ -1010,6 +1235,7 @@ bt_serve(void)
 	reg.ctl_send = bt_ctl_send;
 	reg.ctl_setopt = bt_ctl_setopt;
 	reg.ctl_getopt = bt_ctl_getopt;
+	(void)PE_parse_boot_argn("lavbtcompat", &bt_compat, sizeof(bt_compat));
 	ctl.tio.c_cflag = 0x38b00ul;
 	ctl.tio.c_ispeed = ctl.tio.c_ospeed = BT_LINE_BAUD;
 	bt.rxn = 0;
@@ -1026,16 +1252,20 @@ bt_serve(void)
 		lck_mtx_lock(&bt_lock);
 		connected = ctl.connected;
 		unit = ctl.unit;
-		if (pending == 0) {
+		/* a half full queue leaves the UART alone: RFR holds the chip */
+		if (bt_qn < sizeof(bt_q) / 2) {
 			bt_rx_poll();
-			if (bt.rxn != 0) {
-				if (connected) {
-					pending = bt.rxn;
-					memcpy(bt_out, bt.rx, pending);
-					bt_trace("RX", bt_out, pending);
-				}
-				bt.rxn = 0;
+			for (unsigned i = 0; connected && i < bt.rxn; i++) {
+				bt_feed(&bt_from_chip, bt.rx[i], bt_chip_packet);
 			}
+			bt.rxn = 0;
+		}
+		if (pending == 0 && bt_qn != 0) {
+			pending = bt_qn < sizeof(bt_out) ? bt_qn :
+			    (unsigned)sizeof(bt_out);
+			memcpy(bt_out, bt_q, pending);
+			bt_qn -= pending;
+			memmove(bt_q, bt_q + pending, bt_qn);
 		}
 		lck_mtx_unlock(&bt_lock);
 		if (pending != 0) {
@@ -1061,8 +1291,9 @@ lavender_bt_thread(__unused void *arg, __unused wait_result_t wr)
 	bool clocked;
 
 	(void)PE_parse_boot_argn("lavbt", &stage, sizeof(stage));
-	/* The control must exist before launchd's bluetoothd (about 55 s). */
-	delay_s = stage >= 4 ? 8 : 30;
+	/* The control must exist before launchd's bluetoothd (about 32 s). */
+	bt_quick = stage >= 4;
+	delay_s = bt_quick ? 2 : 30;
 	(void)PE_parse_boot_argn("lavbtdelay", &delay_s, sizeof(delay_s));
 	if (delay_s > 300) {
 		delay_s = 300;
