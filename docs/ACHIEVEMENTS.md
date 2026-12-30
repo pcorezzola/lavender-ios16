@@ -86,7 +86,11 @@ All dates are 2026-11-19 unless noted. This is the lavender-specific delta on to
 ## Battery level (2026-12-30)
 
 - **The real battery is read from the PM660** (patch `0800`, battery shim `0800`): 91 %, 4025 mV, +12 mA with the USB cable in, instead of the fixed 100 %. Reads only, every 10 s.
-- `0801` puts one lock around every SPMI command. The arbiter mixes the answers of commands that overlap: an earlier battery log (shims `0401`/`0402`) made the key thread see volume and power presses that nobody made. The battery was first tested with the keys off; with `0801` (shim `0406`) keys and battery run together: no ghost press in about 9 minutes, and a real power press was logged. The battery icon is not visible: UIKit draws its red fallback status bar (`rdar:45025538`), because no iPhone has this mix of screen width and notch.
+- `0801` puts one lock around every SPMI command. The arbiter mixes the answers of commands that overlap: an earlier battery log (shims `0401`/`0402`) made the key thread see volume and power presses that nobody made. The battery was first tested with the keys off; with `0801` (shim `0406`) keys and battery run together: no ghost press in about 9 minutes, and a real power press was logged. The battery icon was hidden by the red bar described below.
+
+## Status bar (2026-12-30)
+
+- **The red bar at the top is gone** (confirmed on the phone, shim `0406`). It was UIKit's fallback status bar (`rdar:45025538`), drawn because no iPhone has this mix of screen width and notch; it was not a colour or framebuffer problem. `userland/statusbar/lavstatusbar on` sets the preference `UIStatusBarVisualProviderClassName` to the iPhone X's status bar. No kernel change and no code injection.
 
 ## Rejected variants
 

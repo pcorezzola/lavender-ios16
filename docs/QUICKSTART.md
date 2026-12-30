@@ -38,6 +38,16 @@ Flash/boot as in `docs/BOOT.md` (`fastboot boot`).
 Nothing to install: `sweetbl=1` is in the profile. Move the slider in Settings > Display & Brightness. `lavbl N` (N = nits 0..500) sets it by hand.
 Details: `docs/BRIGHTNESS.md`.
 
+## 5. Status bar
+
+Without this step iOS draws a red bar instead of the clock and the battery. Build `userland/statusbar` on a Mac (`build.sh`), then, once per root image:
+
+```bash
+ssh root@192.168.7.2 'cat > /var/root/lavstatusbar && chmod 755 /var/root/lavstatusbar && /var/root/lavstatusbar on' < userland/statusbar/out/lavstatusbar
+```
+
+Restart SpringBoard to see it. `lavstatusbar off` undoes it.
+
 ## Keeping this current
 
 Every improvement that is confirmed on a phone goes to `main` with: its patch, its boot-arg in `tools/profiles/lavender-full.env` (or a note

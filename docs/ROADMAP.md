@@ -22,7 +22,7 @@ The port boots to the iOS 16.7.16 lock screen and home screen; touch, buttons an
    - This gives `adb`/live logs and makes recovery much easier.
 
 4. **Screen colours** (to verify)
-   - The lock screen and the home screen are upright (an earlier "rotated 90°" note was wrong), but the date, clock and status bar render red/orange in both.
+   - The lock screen and the home screen are upright (an earlier "rotated 90°" note was wrong), but the date and clock render red/orange in both. The red status bar was UIKit's fallback bar, not a colour problem: solved by `userland/statusbar`.
    - Check whether that is the iOS 16 wallpaper tint or a framebuffer pixel-format (channel order/alpha) issue before changing anything.
    - Touch coordinates map to the panel as it is: native portrait 1080×2340.
 

@@ -38,7 +38,7 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | ✅ | **Graphics chip (GPU)** | iOS can already draw with it, but still slowly |
 | ✅ | **Sound** | Ringtones and alerts play on the speaker |
 | ✅ | **Screen brightness** | With the usual iOS slider |
-| ✅ | **Battery level** | iOS gets the real charge of the battery. The icon is not visible yet: a red debug bar covers the status bar |
+| ✅ | **Battery level** | iOS gets the real charge of the battery |
 | ✅ | **USB connection** | To control the phone from a computer |
 
 ## What is missing
