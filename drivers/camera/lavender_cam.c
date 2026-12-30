@@ -5893,6 +5893,7 @@ cam_f6c_ov13855(void)
 			cam_wr(csid2, 0x24u, 0x23u);
 			cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
 			cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
+			cam_wr(vfe, 0x58u, 1u);
 			(void)cam_i2c_wr8(0x36u, 0x0100u, 0x01u);
 			for (i = 0; i < 150u; i++) {
 				s0 = cam_rd(vfe, 0x6Cu);
@@ -5913,7 +5914,7 @@ cam_f6c_ov13855(void)
 			    cam_rd(phy2, 0x8c0u) & 0xFFu, cam_rd(phy2, 0x8c4u) & 0xFFu,
 			    cam_rd(phy2, 0x8c8u) & 0xFFu, cam_rd(phy2, 0x8ccu) & 0xFFu,
 			    tot, ecc, crc, cst, s0);
-			if (tot != 0u || (s0 & 0x100u) != 0u) {
+			if (tot != 0u) {
 				break;
 			}
 		}
