@@ -5916,11 +5916,11 @@ cam_f6c_ov13855(void)
 				vm_offset_t csid0 = camss + 0x30000u;
 				static const uint32_t sw_m[] = { 0x00u, 0x02u, 0x22u, 0x00u };
 				static const uint32_t sw_c7[] = { 0x02u, 0x02u, 0x02u, 0x00u };
-				cam_rcg_on(0x30F0u, CAM_CFG_CSI0_200MHZ); /* csi0_clk_src */
-				(void)cam_branch_on(0x3108u); /* csi0_ahb */
-				(void)cam_branch_on(0x3104u); /* csi0 */
-				(void)cam_branch_on(0x3134u); /* csi0_pix */
-				(void)cam_branch_on(0x3124u); /* csi0_rdi */
+				cam_rcg_on(CAM_MMCC_CSI0_CLK_SRC, CAM_CFG_CSI0_200MHZ);
+				(void)cam_branch_on(0x30BCu); /* csi0_ahb */
+				(void)cam_branch_on(0x30B4u); /* csi0 */
+				(void)cam_branch_on(0x30E4u); /* csi0_pix */
+				(void)cam_branch_on(0x30D4u); /* csi0_rdi */
 				(void)cam_branch_on(0x3730u); /* cphy_csid0 */
 				for (p = 0u; p < 4u; p++) {
 					uint32_t c0t, c0e, c0c, c2t, c2e, c2c;
@@ -5954,10 +5954,10 @@ cam_f6c_ov13855(void)
 					}
 				}
 				cam_branch_off(0x3730u);
-				cam_branch_off(0x3124u);
-				cam_branch_off(0x3134u);
-				cam_branch_off(0x3104u);
-				cam_branch_off(0x3108u);
+				cam_branch_off(0x30D4u);
+				cam_branch_off(0x30E4u);
+				cam_branch_off(0x30B4u);
+				cam_branch_off(0x30BCu);
 			}
 			(void)sw_set;
 		}
