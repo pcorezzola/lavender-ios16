@@ -5853,25 +5853,71 @@ cam_f6c_ov13855(void)
 		printf("SWEET CAM: F6c: ov 3016=%02x 3018=%02x 301b=%02x 301f=%02x 481f=%02x 4833=%02x\n",
 		    r3016, r3018, r301b, r301f, r481f, r4833);
 	}
-	/* Re-arm CSID2 for sensor and wait 200 ms */
-	cam_wr(csid2, 0x10u, 0x7FFFu);
-	for (i = 0; i < 100u; i++) {
-		if (cam_rd(csid2, 0x6Cu) & (1u << 11)) { break; }
-		cam_wait(1);
+	/* Sweep remaining CSID2 phy_sel bitfields + CSIPHY2 ctrl7/ctrl5 */
+	{
+		static const uint32_t sw_cc0[] = {
+			0x00032103u, 0x00032103u, 0x00032103u, 0x00032103u,
+			0x00032103u, 0x02032103u, 0x00032103u, 0x00032103u,
+		};
+		static const uint32_t sw_cc1[] = {
+			0x0020000Fu, 0x0000002Fu, 0x0000000Eu, 0x0000000Fu,
+			0x0020000Fu, 0x0000000Fu, 0x0020000Fu, 0x0020000Fu,
+		};
+		static const uint32_t sw_c5[] = {
+			0xD5u, 0xD5u, 0xD5u, 0xD5u, 0xD5u, 0xD5u, 0xFFu, 0xD5u,
+		};
+		static const uint32_t sw_c7[] = {
+			0x06u, 0x02u, 0x02u, 0x02u, 0x02u, 0x02u, 0x02u, 0x02u,
+		};
+		static const uint32_t sw_set[] = {
+			0x1Cu, 0x1Cu, 0x1Cu, 0x1Cu, 0x04u, 0x1Cu, 0x1Cu, 0x38u,
+		};
+		unsigned pass;
+		for (pass = 0u; pass < 8u; pass++) {
+			uint32_t tot, ecc, crc, cst, k;
+			(void)cam_i2c_wr8(0x36u, 0x0100u, 0x00u);
+			cam_wait(15);
+			cam_wr(camss, 0x128u, 2u);
+			cam_csiphy0_start_4lane(phy2, sw_set[pass]);
+			cam_wr(phy2, 0x81Cu, sw_c7[pass]);
+			cam_wr(phy2, 0x814u, sw_c5[pass]);
+			cam_wr(csid2, 0x10u, 0x7FFFu);
+			for (k = 0; k < 100u; k++) {
+				if (cam_rd(csid2, 0x6Cu) & (1u << 11)) { break; }
+				cam_wait(1);
+			}
+			cam_wr(csid2, 0x64u, cam_rd(csid2, 0x6Cu));
+			cam_wr(csid2, 0x04u, sw_cc0[pass]);
+			cam_wr(csid2, 0x08u, sw_cc1[pass]);
+			cam_wr(csid2, 0x14u, 0x2Bu);
+			cam_wr(csid2, 0x24u, 0x23u);
+			cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
+			cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
+			(void)cam_i2c_wr8(0x36u, 0x0100u, 0x01u);
+			for (i = 0; i < 150u; i++) {
+				s0 = cam_rd(vfe, 0x6Cu);
+				s1 = cam_rd(vfe, 0x70u);
+				if ((s0 & 0x100u) != 0u) { break; }
+				cam_wait(1);
+			}
+			cam_wait(80);
+			tot = cam_rd(csid2, 0x98u);
+			ecc = cam_rd(csid2, 0x9Cu);
+			crc = cam_rd(csid2, 0xA0u);
+			cst = cam_rd(csid2, 0x6Cu);
+			printf("SWEET CAM: F6c: s%u c5=%02x c7=%02x set=%02x cc0=%08x cc1=%08x phy2 %02x %02x %02x %02x %02x %02x %02x %02x csid2 tot=%08x ecc=%08x crc=%08x st=%08x irq0=%08x\n",
+			    pass, sw_c5[pass], sw_c7[pass], sw_set[pass],
+			    sw_cc0[pass], sw_cc1[pass],
+			    cam_rd(phy2, 0x8b0u) & 0xFFu, cam_rd(phy2, 0x8b4u) & 0xFFu,
+			    cam_rd(phy2, 0x8b8u) & 0xFFu, cam_rd(phy2, 0x8bcu) & 0xFFu,
+			    cam_rd(phy2, 0x8c0u) & 0xFFu, cam_rd(phy2, 0x8c4u) & 0xFFu,
+			    cam_rd(phy2, 0x8c8u) & 0xFFu, cam_rd(phy2, 0x8ccu) & 0xFFu,
+			    tot, ecc, crc, cst, s0);
+			if (tot != 0u || (s0 & 0x100u) != 0u) {
+				break;
+			}
+		}
 	}
-	cam_wr(csid2, 0x64u, cam_rd(csid2, 0x6Cu));
-	cam_wr(csid2, 0x04u, 0x32103u);
-	cam_wr(csid2, 0x08u, 0x0020000Fu);
-	cam_wr(csid2, 0x14u, 0x2Bu);
-	cam_wr(csid2, 0x24u, 0x23u);
-	cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
-	cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
-	cam_wait(200);
-	s0 = cam_rd(vfe, 0x6Cu);
-	s1 = cam_rd(vfe, 0x70u);
-	printf("SWEET CAM: F6c: SENS csid2 tot=%08x ecc=%08x crc=%08x st=%08x\n",
-	    cam_rd(csid2, 0x98u), cam_rd(csid2, 0x9Cu), cam_rd(csid2, 0xA0u),
-	    cam_rd(csid2, 0x6Cu));
 	cam_wait(150);
 	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
 
