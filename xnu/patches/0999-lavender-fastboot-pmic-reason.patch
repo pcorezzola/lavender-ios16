@@ -1,5 +1,5 @@
 From: port_ios lavender
-Subject: [PATCH 0610] lavender: leave the restart reason in the PMIC too
+Subject: [PATCH 0999] lavender: leave the restart reason in the PMIC too
 
 The bootloader reads it from PM660 0x88F.
 
@@ -12,7 +12,7 @@ diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
  	int ret;
  
 -	if (lsp_init() != 0 || sid != 3 || (addr >> 8) != 0xf0) {
-+	/* 0610: and SID 0 0x88F, the PM660 restart reason */
++	/* 0999: and SID 0 0x88F, the PM660 restart reason */
 +	bool pon_reason = sid == 0 && addr == 0x88fu;
 +
 +	if (lsp_init() != 0 || (!pon_reason && (sid != 3 || (addr >> 8) != 0xf0))) {
