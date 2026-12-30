@@ -1,0 +1,76 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 700d22e..c97e19a 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -4138,6 +4138,8 @@ cam_f4c_5mp(void)
+ 	cam_wr(csid, 0x14u, 0x2Bu);
+ 	cam_wr(csid, 0x24u, 0x23u);
+ 
++	v = cam_rd(camss, 0x28u);
++	cam_wr(camss, 0x28u, v & ~0xFu); /* rdi_clk_mux -> CSID0 BEFORE ISPIF reset! */
+ 	cam_wr(ispif, CAM_ISPIF_RST_CMD, CAM_ISPIF_RST_MASK);
+ 	for (i = 0; i < 200u; i++) {
+ 		if (cam_rd(ispif, CAM_ISPIF_VFE0_STAT0) & (1u << 27)) { break; }
+@@ -4158,8 +4160,6 @@ cam_f4c_5mp(void)
+ 	cam_wr(ispif, CAM_ISPIF_VFE0_MASK1, 0x02493249u);
+ 	cam_wr(ispif, CAM_ISPIF_VFE0_MASK2, 0x00001249u);
+ 	cam_wr(ispif, CAM_ISPIF_IRQ_GCLR, 0x1u);
+-	v = cam_rd(camss, 0x28u);
+-	cam_wr(camss, 0x28u, v & ~0xFu);
+ 
+ 	cam_wr(vfe, 0x18u, 0x3F7u);
+ 	cam_wait(10);
+@@ -5072,6 +5072,8 @@ lvcam_dev_capture(const struct lvcam_capture_req *req)
+ 	cam_wr(csid, 0x14u, 0x2Bu);
+ 	cam_wr(csid, 0x24u, 0x23u);
+ 
++	v = cam_rd(camss, 0x28u);
++	cam_wr(camss, 0x28u, v & ~0xFu); /* rdi_clk_mux -> CSID0 BEFORE ISPIF reset! */
+ 	cam_wr(ispif, CAM_ISPIF_RST_CMD, CAM_ISPIF_RST_MASK);
+ 	for (i = 0; i < 200u; i++) {
+ 		if (cam_rd(ispif, CAM_ISPIF_VFE0_STAT0) & (1u << 27)) { break; }
+@@ -5092,8 +5094,6 @@ lvcam_dev_capture(const struct lvcam_capture_req *req)
+ 	cam_wr(ispif, CAM_ISPIF_VFE0_MASK1, 0x02493249u);
+ 	cam_wr(ispif, CAM_ISPIF_VFE0_MASK2, 0x00001249u);
+ 	cam_wr(ispif, CAM_ISPIF_IRQ_GCLR, 0x1u);
+-	v = cam_rd(camss, 0x28u);
+-	cam_wr(camss, 0x28u, v & ~0xFu);
+ 
+ 	cam_wr(vfe, 0x18u, 0x3F7u);
+ 	cam_wait(10);
+@@ -6631,6 +6631,8 @@ lvcam_dev_capture_s5kgm1(const struct lvcam_capture_req *req)
+ 	cam_wr(csid0, 0x14u, 0x2Bu);
+ 	cam_wr(csid0, 0x24u, 0x23u);
+ 
++	v = cam_rd(camss, 0x28u);
++	cam_wr(camss, 0x28u, v & ~0xFu); /* rdi_clk_mux -> CSID0 BEFORE ISPIF reset! */
+ 	cam_wr(ispif, CAM_ISPIF_RST_CMD, CAM_ISPIF_RST_MASK);
+ 	for (i = 0; i < 200u; i++) {
+ 		if (cam_rd(ispif, CAM_ISPIF_VFE0_STAT0) & (1u << 27)) { break; }
+@@ -6651,8 +6653,6 @@ lvcam_dev_capture_s5kgm1(const struct lvcam_capture_req *req)
+ 	cam_wr(ispif, CAM_ISPIF_VFE0_MASK1, 0x02493249u);
+ 	cam_wr(ispif, CAM_ISPIF_VFE0_MASK2, 0x00001249u);
+ 	cam_wr(ispif, CAM_ISPIF_IRQ_GCLR, 0x1u);
+-	v = cam_rd(camss, 0x28u);
+-	cam_wr(camss, 0x28u, v & ~0xFu);
+ 
+ 	cam_wr(vfe, 0x18u, 0x3F7u);
+ 	cam_wait(10);
+@@ -6924,6 +6924,8 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
+ 	cam_wr(csid2, 0x14u, 0x2Bu);
+ 	cam_wr(csid2, 0x24u, 0x23u);
+ 
++	v = cam_rd(camss, 0x28u);
++	cam_wr(camss, 0x28u, (v & ~0xFu) | 2u); /* rdi_clk_mux -> CSID2 BEFORE ISPIF reset! */
+ 	cam_wr(ispif, CAM_ISPIF_RST_CMD, CAM_ISPIF_RST_MASK);
+ 	for (i = 0; i < 200u; i++) {
+ 		if (cam_rd(ispif, CAM_ISPIF_VFE0_STAT0) & (1u << 27)) { break; }
+@@ -6944,8 +6946,6 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
+ 	cam_wr(ispif, CAM_ISPIF_VFE0_MASK1, 0x02493249u);
+ 	cam_wr(ispif, CAM_ISPIF_VFE0_MASK2, 0x00001249u);
+ 	cam_wr(ispif, CAM_ISPIF_IRQ_GCLR, 0x1u);
+-	v = cam_rd(camss, 0x28u);
+-	cam_wr(camss, 0x28u, (v & ~0xFu) | 2u);
+ 
+ 	cam_wr(vfe, 0x18u, 0x3F7u);
+ 	cam_wait(10);
