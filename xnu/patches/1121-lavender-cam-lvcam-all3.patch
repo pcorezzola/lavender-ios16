@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
-index c7004b3..69c2317 100644
+index c7004b3..2b10049 100644
 --- a/bsd/dev/lavender_cam.c
 +++ b/bsd/dev/lavender_cam.c
 @@ -4805,9 +4805,14 @@ cam_f3b(void)
@@ -43,8 +43,8 @@ index c7004b3..69c2317 100644
  	g_lvcam_busy = 1;
  
  	switch (req->mode) {
-@@ -5210,6 +5224,568 @@ lvcam_dev_capture(const struct lvcam_capture_req *req)
- 	return 0;
+@@ -6477,6 +6491,568 @@ out_rails:
+ 	printf("SWEET CAM: F6d done\n");
  }
  
 +static int
@@ -609,9 +609,9 @@ index c7004b3..69c2317 100644
 +	return err;
 +}
 +
- static int
- lvcam_open(__unused dev_t dev, __unused int flags, __unused int devtype,
-     __unused struct proc *p)
+ static void
+ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
+ {
 @@ -6568,6 +7144,22 @@ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
  		int err = lvcam_dev_capture(&req);
  		printf("SWEET CAM: lvcam=13 self-test err=%d seq=%u bytes=%u luma=%u\n",
