@@ -10,7 +10,7 @@ source file, so that someone else can repeat them.
 | UART and first HCI commands (`lavbt=2`) | verified |
 | Firmware download (`lavbt=3`) | verified: HCI 5.0, patch version `0x0200` |
 | Kernel control and ADT `bluetooth` node (`lavbt=4`) | control registers; no client connected yet |
-| `bluetoothd` environment on the phone (step 3) | applied, **not yet tested** |
+| `bluetoothd` environment on the phone (step 3) | **not yet tested** (a first attempt on the wrong file had no effect) |
 
 ## Hardware
 
@@ -51,7 +51,9 @@ Build XNU as usual ([BUILD.md](BUILD.md)). Build the shim with the usual command
 
 ### 3. Phone: the environment of `bluetoothd`
 
-This edits `/System/Library/LaunchDaemons/com.apple.bluetoothd.plist` on the phone. It is a change to the
+This edits the `bluetoothd` job inside `/System/Library/xpc/launchd.plist` on the phone. launchd reads that cache,
+**not** `/System/Library/LaunchDaemons/com.apple.bluetoothd.plist`: editing the latter changes nothing. The cache
+holds every daemon, SSH included, so a damaged file leaves the phone without services (flash the root image again). It is a change to the
 root filesystem: **flashing the root image again removes it.** With SSH working ([SSH.md](SSH.md)):
 
 ```bash
@@ -69,7 +71,7 @@ It adds to `EnvironmentVariables`:
 Do step 3 while running a shim **without** `lavbt`: without the node `bluetoothd` does not crash and SSH is
 not disturbed.
 
-On the unit used for the port this was first done by hand; its backup is
+On the unit used for the port, the first attempt edited the LaunchDaemons file by hand (no effect); its backup is
 `/var/root/com.apple.bluetoothd.plist.before-bt-2026-12-30`.
 
 ## Checking

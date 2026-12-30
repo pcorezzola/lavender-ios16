@@ -15,17 +15,19 @@ PHONE=${SWEET_PHONE:-root@192.168.7.2}
 KEY=${SWEET_SSH_KEY:-$HOME/.ssh/id_ed25519_lavender}
 PY=${PYTHON:-python3}
 "$PY" -c '' 2>/dev/null || PY=python
-PLIST=/System/Library/LaunchDaemons/com.apple.bluetoothd.plist
-# Not in LaunchDaemons: launchd must not load the copy.
-BACKUP=/var/root/com.apple.bluetoothd.plist.before-bt
+# launchd reads its jobs from this cache, not from LaunchDaemons/*.plist. It
+# holds every daemon (ssh too): a damaged file leaves the phone without services.
+PLIST=/System/Library/xpc/launchd.plist
+BACKUP=/var/root/launchd.plist.before-bt
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 phone() { ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=15 "$PHONE" "$@"; }
 
-# Replace the plist from stdin: write beside it, then rename.
+# Replace the cache with a local file: write beside it, check it, then rename.
 install_plist() {
-	phone "set -e; cat > $PLIST.tmp; chown root:wheel $PLIST.tmp; chmod 644 $PLIST.tmp; mv $PLIST.tmp $PLIST; sync"
+	sum=$(sha256sum < "$1" | cut -d' ' -f1)
+	phone "set -e; cat > $PLIST.tmp; [ \$(sha256sum < $PLIST.tmp | cut -d' ' -f1) = $sum ]; chown root:wheel $PLIST.tmp; chmod 644 $PLIST.tmp; mv $PLIST.tmp $PLIST; sync" < "$1"
 }
 
 # edit_plist show|add FILE [OUT]
@@ -35,13 +37,16 @@ import plistlib, sys
 mode, src = sys.argv[1], sys.argv[2]
 with open(src, "rb") as f:
     d = plistlib.load(f)
-env = d.setdefault("EnvironmentVariables", {})
+job = d["LaunchDaemons"]["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"]
+env = job.setdefault("EnvironmentVariables", {})
 if mode == "add":
     # Without BT_CHIP bluetoothd crashes on this board (no chipset object).
     env["BT_CHIP"] = "ACI BT"
     env["BT_HCI_TRANSPORT"] = "H4BC:POSIX:com.apple.uart.bluetooth,115200"
     with open(sys.argv[3], "wb") as f:
-        plistlib.dump(d, f, fmt=plistlib.FMT_BINARY, sort_keys=False)
+        with open(src, "rb") as g:
+            binary = g.read(8) == b"bplist00"
+        plistlib.dump(d, f, fmt=plistlib.FMT_BINARY if binary else plistlib.FMT_XML, sort_keys=False)
 for k in sorted(env):
     print("  %s=%s" % (k, env[k]))
 EOF
@@ -63,12 +68,13 @@ apply)
 	fi
 	phone "[ -e $BACKUP ] || cp -p $PLIST $BACKUP"
 	edit_plist add "$TMP/current.plist" "$TMP/new.plist"
-	install_plist < "$TMP/new.plist"
+	install_plist "$TMP/new.plist"
 	echo "applied; reboot the phone"
 	;;
 restore)
 	phone "[ -s $BACKUP ]" || { echo "no backup at $BACKUP on the phone" >&2; exit 1; }
-	phone "cat $BACKUP" | install_plist
+	phone "cat $BACKUP" > "$TMP/backup.plist"
+	install_plist "$TMP/backup.plist"
 	echo "restored; reboot the phone"
 	;;
 *)
