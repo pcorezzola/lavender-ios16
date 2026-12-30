@@ -5613,7 +5613,10 @@ cam_f6c_ov13855(void)
 	    (unsigned)(sizeof(cam_ov13855_res1_2112x1568) /
 	    sizeof(cam_ov13855_res1_2112x1568[0])));
 	(void)cam_i2c_wr8(0x36u, 0x0100u, 0x00u); /* standby until link ready */
-	/* Higher exposure/gain for clean indoor preview */
+	/* Double HTS (0x380c/0x380d: 0x0462 -> 0x08C4, ~15 fps) to eliminate
+	 * WM0 UB overflow (same fix as S5K5E8 5MP in 1071!), plus indoor AE. */
+	(void)cam_i2c_wr8(0x36u, 0x380Cu, 0x08u);
+	(void)cam_i2c_wr8(0x36u, 0x380Du, 0xC4u);
 	(void)cam_i2c_wr8(0x36u, 0x3501u, 0xC0u);
 	(void)cam_i2c_wr8(0x36u, 0x3508u, 0x04u);
 	(void)cam_i2c_wr8(0x36u, 0x3509u, 0x00u);
@@ -5823,7 +5826,7 @@ cam_f6c_ov13855(void)
 		if ((s0 & 0x100u) != 0u) { break; }
 		cam_wait(1);
 	}
-	cam_wait(200);
+	cam_wait(350);
 	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
 
 	for (i = 0; i < slot; i += 4u) {
