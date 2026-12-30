@@ -5822,9 +5822,9 @@ cam_f6c_ov13855(void)
 		cam_wr(csid2, 0xB4u, ((bpl & 0x1FFFu) << 16) | (lines & 0x1FFFu));
 		cam_wr(csid2, 0xB8u, 0x2Bu);
 		cam_wr(csid2, 0xBCu, 0x0u);
-		cam_wr(csid2, 0xB0u, 0x1u);
+		cam_wr(csid2, 0xA8u, 0x00A06437u);
 		cam_wait(100);
-		cam_wr(csid2, 0xB0u, 0x0u);
+		cam_wr(csid2, 0xA8u, 0x0u);
 		s0 = cam_rd(vfe, 0x6Cu);
 		s1 = cam_rd(vfe, 0x70u);
 		flush_dcache64((addr64_t)va, 32768u, 0);
