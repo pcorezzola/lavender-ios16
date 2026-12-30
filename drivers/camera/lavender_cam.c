@@ -4345,8 +4345,8 @@ cam_f4c_5mp(void)
 	cam_branch_off(0x3720u);
 	cam_branch_off(0x36a8u);
 	cam_branch_off(0x3668u);
-	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
-	cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR, v | CAM_GDSC_SW_COLLAPSE);
+	/* Keep VFE0 GDSCR powered on between /dev/lvcam captures: collapsing it
+	 * leaves VFE0/VBIF/TBU dead for subsequent sensor switches. */
 	cam_ahb_power_down();
 	cam_domain_power_down();
 	cam_i2c_give();
@@ -4793,8 +4793,8 @@ cam_f3b(void)
 	cam_branch_off(0x3720u);
 	cam_branch_off(0x36a8u);
 	cam_branch_off(0x3668u);
-	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
-	cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR, v | CAM_GDSC_SW_COLLAPSE);
+	/* Keep VFE0 GDSCR powered on between /dev/lvcam captures: collapsing it
+	 * leaves VFE0/VBIF/TBU dead for subsequent sensor switches. */
 	cam_ahb_power_down();
 	cam_domain_power_down();
 	cam_i2c_give();
@@ -5194,8 +5194,8 @@ lvcam_dev_capture(const struct lvcam_capture_req *req)
 	cam_branch_off(0x3720u);
 	cam_branch_off(0x36a8u);
 	cam_branch_off(0x3668u);
-	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
-	cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR, v | CAM_GDSC_SW_COLLAPSE);
+	/* Keep VFE0 GDSCR powered on between /dev/lvcam captures: collapsing it
+	 * leaves VFE0/VBIF/TBU dead for subsequent sensor switches. */
 	cam_ahb_power_down();
 	cam_domain_power_down();
 	cam_i2c_give();
@@ -5885,8 +5885,7 @@ out_clk:
 	cam_branch_off(0x3720u);
 	cam_branch_off(0x36a8u);
 	cam_branch_off(0x3668u);
-	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
-	cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR, v | CAM_GDSC_SW_COLLAPSE);
+	/* Keep VFE0 GDSCR powered on between /dev/lvcam captures. */
 	cam_ahb_power_down();
 	cam_domain_power_down();
 out_i2c:
@@ -6471,8 +6470,7 @@ out_clk:
 	cam_branch_off(0x3720u);
 	cam_branch_off(0x36a8u);
 	cam_branch_off(0x3668u);
-	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
-	cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR, v | CAM_GDSC_SW_COLLAPSE);
+	/* Keep VFE0 GDSCR powered on between /dev/lvcam captures. */
 	cam_ahb_power_down();
 	cam_domain_power_down();
 out_i2c:
@@ -6765,8 +6763,7 @@ out_clk:
 	cam_branch_off(0x3720u);
 	cam_branch_off(0x36a8u);
 	cam_branch_off(0x3668u);
-	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
-	cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR, v | CAM_GDSC_SW_COLLAPSE);
+	/* Keep VFE0 GDSCR powered on between /dev/lvcam captures. */
 	cam_ahb_power_down();
 	cam_domain_power_down();
 out_i2c:
@@ -7072,8 +7069,7 @@ out_clk:
 	cam_branch_off(0x3720u);
 	cam_branch_off(0x36a8u);
 	cam_branch_off(0x3668u);
-	v = cam_rd(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR);
-	cam_wr(mmcc, CAM_MMCC_CAMSS_VFE0_GDSCR, v | CAM_GDSC_SW_COLLAPSE);
+	/* Keep VFE0 GDSCR powered on between /dev/lvcam captures. */
 	cam_ahb_power_down();
 	cam_domain_power_down();
 out_i2c:
