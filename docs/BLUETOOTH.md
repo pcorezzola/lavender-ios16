@@ -12,7 +12,8 @@ source file, so that someone else can repeat them.
 | Kernel control and ADT `bluetooth` node (`lavbt=4`) | control registers; no client connected yet |
 | `bluetoothd` environment on the phone (step 3) | verified: `bluetoothd` no longer crashes |
 | Keychain (AppleKeyStore key wrap, patch `0605`) | verified: `bluetoothd` stays up |
-| BlueTool stand-in (step 5) | built, **not yet tested** |
+| BlueTool stand-in (step 5) | verified: `boot` and `init` answered, `bluetoothd` opens the port |
+| HCI through the port | standard init commands answered; `bluetoothd` closes the port after `0x0c31` |
 
 ## Hardware
 
@@ -92,8 +93,7 @@ userland/bluetooth/build.sh out                       # on macOS with Xcode
 tools/bt-phone-setup.sh bluetool out/BlueTool         # keeps Apple's as BlueTool.orig; then reboot
 ```
 
-It logs what it is asked in `/var/tmp/bluetool-stub.log`. `restore` puts Apple's binary back. Not yet tested on
-this phone.
+It logs what it is asked in `/var/tmp/bluetool-stub.log`. `restore` puts Apple's binary back.
 
 ## Checking
 
