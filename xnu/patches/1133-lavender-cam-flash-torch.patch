@@ -1,0 +1,146 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 9ea77e6..ebc62fd 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -7219,6 +7219,128 @@ out_rails:
+ 	return err;
+ }
+ 
++
++/* 1133: PM660L Flash LED v2 (qcom,qpnp-flash-led-v2, SID 3, base 0xD300).
++ * Reads identification and control registers, then runs a conservative
++ * 3 s torch pulse on led_switch_0 (ch0 + ch1, mask 0x03) with ITARGET=0x04
++ * (<= 50 mA at 12.5 mA/step) and cleanly disables afterward. */
++#define CAM_PM660L_FLASH_SID    3u
++#define CAM_PM660L_FLASH_BASE   0xD300u
++#define CAM_PM660L_FLASH_PERIPH 0xD3u
++
++static void
++cam_flash_dump_range(const char *tag, uint16_t start, uint16_t end)
++{
++	uint16_t off;
++	char line[128];
++	int pos = 0;
++
++	for (off = start; off <= end; off++) {
++		uint8_t val = 0;
++		int rc = cam_spmi_read(CAM_PM660L_FLASH_SID,
++		    (uint16_t)(CAM_PM660L_FLASH_BASE | off), &val);
++		if (pos == 0) {
++			pos = snprintf(line, sizeof(line),
++			    "SWEET CAM: flash %s %02x:", tag, off);
++		}
++		if (rc == 0) {
++			pos += snprintf(line + pos, sizeof(line) - pos,
++			    " %02x", val);
++		} else {
++			pos += snprintf(line + pos, sizeof(line) - pos, " --");
++		}
++		if (((off - start) & 7u) == 7u || off == end) {
++			printf("%s\n", line);
++			pos = 0;
++		}
++	}
++}
++
++static void
++cam_flash_torch_test(void)
++{
++	static const uint8_t save_offs[] = {
++		0x40u, 0x41u, 0x43u, 0x44u, 0x46u, 0x47u, 0x49u, 0x4au, 0x4cu
++	};
++	uint8_t saved[9];
++	uint8_t type = 0, subtype = 0, rtsts = 0;
++	uint16_t apid;
++	vm_offset_t cfg;
++	uint32_t owner = 0xffffffffu;
++	unsigned i;
++	int have_saved = 1;
++
++	if (cam_spmi_init() != 0) {
++		printf("SWEET CAM: flash: SPMI init failed\n");
++		return;
++	}
++	apid = cam_spmi_apid(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_PERIPH);
++	printf("SWEET CAM: flash: SID=%u periph=%#x apid=%u\n",
++	    CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_PERIPH, apid);
++	if (apid == CAM_SPMI_NO_APID) {
++		printf("SWEET CAM: flash: no APID for 0x%x%02x\n",
++		    CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_PERIPH);
++		return;
++	}
++	cfg = ml_io_map(CAM_SPMI_CFG_PA, 0x1000);
++	if (cfg != 0) {
++		owner = cam_rd(cfg, 0x700u + 4u * apid) & 0x7u;
++	}
++	printf("SWEET CAM: flash: apid=%u owner_ee=%u no_pmic=%d\n",
++	    apid, owner, cam_no_pmic);
++
++	(void)cam_spmi_read(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x04u, &type);
++	(void)cam_spmi_read(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x05u, &subtype);
++	(void)cam_spmi_read(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x10u, &rtsts);
++	printf("SWEET CAM: flash: type=%02x subtype=%02x rt_sts=%02x\n",
++	    type, subtype, rtsts);
++
++	cam_flash_dump_range("pre", 0x40u, 0x5fu);
++	cam_flash_dump_range("pre", 0x60u, 0x6fu);
++
++	if (cam_no_pmic != 0 || owner != 0u) {
++		printf("SWEET CAM: flash: read-only (no_pmic=%d owner=%u)\n",
++		    cam_no_pmic, owner);
++		return;
++	}
++
++	for (i = 0; i < (unsigned)(sizeof(save_offs) / sizeof(save_offs[0])); i++) {
++		if (cam_spmi_read(CAM_PM660L_FLASH_SID,
++		    (uint16_t)(CAM_PM660L_FLASH_BASE | save_offs[i]),
++		    &saved[i]) != 0) {
++			have_saved = 0;
++		}
++	}
++
++	printf("SWEET CAM: flash: torch ON ch0+ch1 ITARGET=0x04 (<=50mA) for 3000ms\n");
++	(void)cam_spmi_write(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x40u, 0x00u);
++	(void)cam_spmi_write(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x41u, 0x00u);
++	(void)cam_spmi_write(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x43u, 0x04u);
++	(void)cam_spmi_write(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x44u, 0x04u);
++	(void)cam_spmi_write(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x49u, 0x01u);
++	(void)cam_spmi_write(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x4au, 0x01u);
++	(void)cam_spmi_write(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x4cu, 0x03u);
++	(void)cam_spmi_write(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x46u, 0x80u);
++
++	cam_wait(100);
++	(void)cam_spmi_read(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x10u, &rtsts);
++	printf("SWEET CAM: flash: active rt_sts=%02x\n", rtsts);
++	cam_flash_dump_range("on ", 0x40u, 0x4fu);
++
++	cam_wait(2900);
++
++	(void)cam_spmi_write(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x4cu, 0x00u);
++	(void)cam_spmi_write(CAM_PM660L_FLASH_SID, CAM_PM660L_FLASH_BASE | 0x46u, 0x00u);
++	if (have_saved) {
++		for (i = 0; i < (unsigned)(sizeof(save_offs) / sizeof(save_offs[0])); i++) {
++			(void)cam_spmi_write(CAM_PM660L_FLASH_SID,
++			    (uint16_t)(CAM_PM660L_FLASH_BASE | save_offs[i]),
++			    saved[i]);
++		}
++	}
++	printf("SWEET CAM: flash: torch OFF\n");
++}
++
+ static void
+ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -7235,6 +7357,12 @@ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
+ 	printf("SWEET CAM: F0 probe (lvcam=%u) in %u s\n", cam_step, delay_s);
+ 	cam_wait(delay_s * 1000);
+ 
++	if (cam_step == 20) {
++		cam_flash_torch_test();
++		printf("SWEET CAM: probe done (lvcam=%u)\n", cam_step);
++		return;
++	}
++
+ 	cam_dt_facts();
+ 
+ 	mmcc = ml_io_map(CAM_MMCC_PA, CAM_MMCC_SIZE);
