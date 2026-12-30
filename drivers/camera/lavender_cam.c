@@ -7004,6 +7004,10 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
 	cam_wr(ispif, CAM_ISPIF_VFE0_INSEL, (2u << 4));
 	cam_wr(ispif, CAM_ISPIF_VFE0_RDICID0, 1u);
 	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFDFFu);
+	printf("SWEET CAM: /dev/lvcam OV13855 post-wr insel=%08x rdicid0=%08x ctrl0=%08x\n",
+	    cam_rd(ispif, CAM_ISPIF_VFE0_INSEL),
+	    cam_rd(ispif, CAM_ISPIF_VFE0_RDICID0),
+	    cam_rd(ispif, CAM_ISPIF_VFE0_CTRL0));
 	cam_wr(vfe, 0x58u, 1u);
 	for (i = 0; i < 400u; i++) {
 		s0 = cam_rd(vfe, 0x6Cu);
@@ -7192,9 +7196,9 @@ lavender_cam_thread(__unused void *arg, __unused wait_result_t wr)
 		    err, g_lvcam_info.seq, g_lvcam_info.frame_bytes, g_lvcam_info.luma);
 	} else if (cam_step == 18) {
 		static const uint32_t modes[3] = {
-			LVCAM_MODE_2592x1944,
+			LVCAM_MODE_OV13855_2112x1568,
 			LVCAM_MODE_S5KGM1_1280x720,
-			LVCAM_MODE_OV13855_2112x1568
+			LVCAM_MODE_2592x1944
 		};
 		unsigned k;
 		for (k = 0u; k < 3u; k++) {
