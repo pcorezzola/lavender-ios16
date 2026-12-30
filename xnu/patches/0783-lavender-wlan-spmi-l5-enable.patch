@@ -1,0 +1,69 @@
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index fa43023..68d2f47 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3427,6 +3427,31 @@ wlan_spmi_read(vm_offset_t core, uint16_t apid, uint16_t addr, uint8_t *out)
+ 	return 110;   /* ETIMEDOUT */
+ }
+ 
++static int
++wlan_spmi_write(vm_offset_t core, uint16_t apid, uint16_t addr, uint8_t val)
++{
++	vm_offset_t chan;
++	uint32_t cmd, status;
++	unsigned i;
++
++	(void)core;
++	chan = ml_io_map(WLAN_SPMI_CHNLS_PA + WLAN_SPMI_STRIDE * apid, 0x1000);
++	if (chan == 0) {
++		return 5;
++	}
++	wlan_wr(chan, 0x10, val);                       /* WDATA0 */
++	cmd = (0u << 27) | ((addr & 0xffu) << 4);       /* EXT_WRITEL */
++	wlan_wr(chan, 0x00, cmd);
++	for (i = 0; i < 1000; i++) {
++		status = wlan_rd(chan, 0x08);
++		if (status & 1u) {
++			return (status & 0x0eu) ? (int)(status & 0x0eu) : 0;
++		}
++		wlan_wait(1);
++	}
++	return 110;
++}
++
+ static void
+ wlan_rails_on(void)
+ {
+@@ -3445,6 +3470,32 @@ wlan_rails_on(void)
+ 	 * register.
+ 	 */
+ 	wlan_wait(3000);
++	/*
++	 * 0783: l5 (vdd-cx-mx) is the only WCN3990 rail that is OFF
++	 * (0782: en 0, 848 mV set); l6/l9/l19 are already enabled. All
++	 * four are EE4-owned, so try the l5 enable write anyway and
++	 * report the arbiter status and the readback.
++	 */
++	{
++		vm_offset_t core = ml_io_map(WLAN_SPMI_CORE_PA, 0x1000);
++		uint16_t apid = WLAN_SPMI_NO_APID;
++		uint8_t en0 = 0, en1 = 0;
++		int werr = -1;
++
++		if (core != 0) {
++			apid = wlan_spmi_apid(core, 1, 0x44);
++			if (apid != WLAN_SPMI_NO_APID) {
++				(void)wlan_spmi_read(core, apid, 0x4446, &en0);
++				werr = wlan_spmi_write(core, apid, 0x4446,
++				    (uint8_t)(en0 | 0x80));
++				(void)wlan_spmi_read(core, apid, 0x4446, &en1);
++			}
++		}
++		printf("SWEET RPM: l5 en %x -> write %d -> %x\n",
++		    en0, werr, en1);
++		wlan_wait(3000);
++		printf("SWEET RPM: alive after l5 en %x\n", en1);
++	}
+ 	/*
+ 	 * 0773: heartbeats for the persistent console log. The sweetlog
+ 	 * flusher writes about once a second, so wait 30 s after the auth
