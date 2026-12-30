@@ -6,6 +6,8 @@
  *                  WCN3990 power pulses and ask the controller to answer HCI
  *   lavbt=3        B0, B1, then B2: load the rampatch and NVM into the
  *                  controller's RAM and reset it
+ *   lavbt=4        B1, B2 (no B0), then B3: serve the controller to iOS as the
+ *                  kernel control com.apple.uart.bluetooth
  *   lavbtdelay=S   seconds to wait after boot before it (default 30), so the
  *                  console ring flusher and the USB live log are up
  *
@@ -39,6 +41,11 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/errno.h>
+#include <sys/kern_control.h>
+#include <sys/kpi_mbuf.h>
+#include <kern/locks.h>
+#include <libkern/libkern.h>
 #include <kern/thread.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
@@ -310,7 +317,7 @@ static struct {
 	vm_offset_t uart;
 	vm_offset_t pin[4];         /* gpio16..19 */
 	uint32_t taken;             /* RX bytes read of the running transfer */
-	uint8_t rx[512];
+	uint8_t rx[1024];
 	unsigned rxn;
 	uint32_t errors;
 } bt;
@@ -767,7 +774,8 @@ bt_nvm_prepare(void)
 	}
 }
 
-static void
+/* True if the controller answered HCI Reset with the firmware loaded. */
+static bool
 bt_firmware(void)
 {
 	static const uint8_t log_off[] = { 0x01, 0x17, 0xfc, 0x02, 0x14, 0x00 };
@@ -776,19 +784,19 @@ bt_firmware(void)
 	static const uint8_t qca_version[] = { 0x01, 0x00, 0xfc, 0x01, 0x19 };
 	static const uint8_t read_addr[] = { 0x01, 0x09, 0x10, 0x00 };
 	uint8_t ev[32];
-	bool every;
+	bool every, alive;
 
 	bt_announce("download the rampatch and the NVM");
 	/* rampatch header: byte 14 = download_mode */
 	every = lav_bt_rampatch[14] != BT_DNLD_SKIP_ALL;
 	if (!bt_download("rampatch", lav_bt_rampatch,
 	    sizeof(lav_bt_rampatch), every)) {
-		return;
+		return false;
 	}
 	IOSleep(10);
 	bt_nvm_prepare();
 	if (!bt_download("NVM", bt_nvm_copy, sizeof(bt_nvm_copy), true)) {
-		return;
+		return false;
 	}
 	IOSleep(10);
 
@@ -799,29 +807,262 @@ bt_firmware(void)
 		printf("SWEET BT: no answer to the logging-off command\n");
 	}
 	bt_hci("HCI Reset after download", hci_reset, sizeof(hci_reset));
+	alive = bt.rxn >= 7 && bt.rx[0] == 0x04;
 	bt_hci("Read Local Version after download", read_version,
 	    sizeof(read_version));
 	bt_hci("QCA patch version after download", qca_version,
 	    sizeof(qca_version));
 	bt_hci("Read BD_ADDR", read_addr, sizeof(read_addr));
 	printf("SWEET BT: B2 done\n");
+	return alive;
 }
 #else
-static void
+static bool
 bt_firmware(void)
 {
 	printf("SWEET BT: B2: this kernel was built without the firmware\n");
+	return false;
 }
 #endif
+
+/*
+ * B3. iOS talks to its controller through a PF_SYSTEM kernel control named
+ * com.apple.uart.bluetooth: a plain H4 byte stream plus termios through socket
+ * options (research/bergamota/docs/BT_IOS_TRANSPORT.md). Bytes pass through
+ * untouched: the controller's sleep modes are off, so nothing has to be framed
+ * or filtered. The line stays at 115200 with RFR/CTS flow control whatever
+ * userland asks for. bt_lock covers the UART and the fields below.
+ */
+#define BT_CTL_NAME         "com.apple.uart.bluetooth"
+#define BT_TIOCGETA         0x40487413u
+#define BT_TIOCSETA         0x80487414u
+#define BT_TIOCSETAW        0x80487415u
+#define BT_TIOCSETAF        0x80487416u
+#define BT_LINE_BAUD        115200ul
+#define BT_CRTSCTS          0x30000ul
+
+struct bt_termios {                     /* Darwin LP64 struct termios */
+	unsigned long c_iflag, c_oflag, c_cflag, c_lflag;
+	unsigned char c_cc[20];
+	unsigned long c_ispeed, c_ospeed;
+};
+
+static LCK_GRP_DECLARE(bt_grp, "lavender_bt");
+static LCK_MTX_DECLARE(bt_lock, &bt_grp);
+
+static struct {
+	kern_ctl_ref ref;
+	bool connected;
+	uint32_t unit;
+	struct bt_termios tio;
+	uint64_t rx_bytes, tx_bytes;
+	unsigned traced, enq_full, tx_failed;
+} ctl;
+
+static uint8_t bt_out[sizeof(bt.rx)];   /* only the service thread uses it */
+
+static void
+bt_trace(const char *dir, const uint8_t *p, unsigned n)
+{
+	static const char hex[] = "0123456789abcdef";
+	char line[3 * 20 + 1];
+	unsigned m = n < 20 ? n : 20;
+
+	if (ctl.traced >= 200) {
+		return;
+	}
+	ctl.traced++;
+	for (unsigned i = 0; i < m; i++) {
+		line[3 * i] = hex[p[i] >> 4];
+		line[3 * i + 1] = hex[p[i] & 0xfu];
+		line[3 * i + 2] = ' ';
+	}
+	line[3 * m] = '\0';
+	printf("SWEET BT: %s %u: %s\n", dir, n, line);
+}
+
+static errno_t
+bt_ctl_send(__unused kern_ctl_ref ref, __unused u_int32_t unit,
+    __unused void *unitinfo, mbuf_t m, __unused int flags)
+{
+	for (mbuf_t seg = m; seg != NULL; seg = mbuf_next(seg)) {
+		const uint8_t *p = (const uint8_t *)mbuf_data(seg);
+		size_t len = mbuf_len(seg);
+
+		while (len != 0) {
+			unsigned n = len < 256 ? (unsigned)len : 256u;
+
+			lck_mtx_lock(&bt_lock);
+			bt_trace("TX", p, n);
+			if (bt_tx(p, n)) {
+				ctl.tx_bytes += n;
+			} else {
+				ctl.tx_failed++;
+			}
+			lck_mtx_unlock(&bt_lock);
+			p += n;
+			len -= n;
+		}
+	}
+	mbuf_freem(m);
+	return 0;
+}
+
+static errno_t
+bt_ctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac,
+    void **unitinfo)
+{
+	errno_t err = 0;
+
+	lck_mtx_lock(&bt_lock);
+	if (ctl.connected) {
+		err = EBUSY;
+	} else {
+		ctl.connected = true;
+		ctl.unit = sac->sc_unit;
+		bt.rxn = 0;
+		*unitinfo = &ctl;
+	}
+	lck_mtx_unlock(&bt_lock);
+	printf("SWEET BT: client connect unit %u pid %d: %d\n", sac->sc_unit,
+	    proc_selfpid(), (int)err);
+	return err;
+}
+
+static errno_t
+bt_ctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit,
+    __unused void *unitinfo)
+{
+	lck_mtx_lock(&bt_lock);
+	if (ctl.unit == unit) {
+		ctl.connected = false;
+		bt.rxn = 0;
+	}
+	lck_mtx_unlock(&bt_lock);
+	printf("SWEET BT: client disconnect unit %u: tx %llu B, rx %llu B, "
+	    "socket full %u, tx failed %u, uart errors %02x\n", unit,
+	    ctl.tx_bytes, ctl.rx_bytes, ctl.enq_full, ctl.tx_failed, bt.errors);
+	return 0;
+}
+
+static errno_t
+bt_ctl_setopt(__unused kern_ctl_ref ref, __unused u_int32_t unit,
+    __unused void *unitinfo, int opt, void *data, size_t len)
+{
+	struct bt_termios t;
+
+	if ((unsigned)opt != BT_TIOCSETA && (unsigned)opt != BT_TIOCSETAW &&
+	    (unsigned)opt != BT_TIOCSETAF) {
+		printf("SWEET BT: setopt %#x not supported\n", (unsigned)opt);
+		return ENOTSUP;
+	}
+	if (data == NULL || len != sizeof(t)) {
+		return EINVAL;
+	}
+	memcpy(&t, data, sizeof(t));
+	printf("SWEET BT: termios set: cflag %#lx speed %lu (line stays %lu)\n",
+	    t.c_cflag, t.c_ospeed, BT_LINE_BAUD);
+	t.c_ispeed = t.c_ospeed = BT_LINE_BAUD;
+	t.c_cflag |= BT_CRTSCTS;
+	ctl.tio = t;
+	return 0;
+}
+
+static errno_t
+bt_ctl_getopt(__unused kern_ctl_ref ref, __unused u_int32_t unit,
+    __unused void *unitinfo, int opt, void *data, size_t *len)
+{
+	if ((unsigned)opt != BT_TIOCGETA) {
+		printf("SWEET BT: getopt %#x not supported\n", (unsigned)opt);
+		return ENOTSUP;
+	}
+	if (data == NULL) {
+		*len = sizeof(ctl.tio);
+		return 0;
+	}
+	if (*len < sizeof(ctl.tio)) {
+		return EINVAL;
+	}
+	memcpy(data, &ctl.tio, sizeof(ctl.tio));
+	*len = sizeof(ctl.tio);
+	return 0;
+}
+
+/*
+ * Register the control and move RX to the socket, forever. Polled: at 115200
+ * the 256 byte FIFO takes 22 ms to fill, and RFR holds the controller off. If
+ * the socket is full the bytes wait here and the UART is left alone.
+ */
+static void
+bt_serve(void)
+{
+	struct kern_ctl_reg reg;
+	errno_t err;
+	unsigned pending = 0;
+
+	bzero(&reg, sizeof(reg));
+	strlcpy(reg.ctl_name, BT_CTL_NAME, sizeof(reg.ctl_name));
+	reg.ctl_flags = CTL_FLAG_REG_SOCK_STREAM; /* bluetoothd is mobile */
+	reg.ctl_sendsize = 64 * 1024;
+	reg.ctl_recvsize = 128 * 1024;
+	reg.ctl_connect = bt_ctl_connect;
+	reg.ctl_disconnect = bt_ctl_disconnect;
+	reg.ctl_send = bt_ctl_send;
+	reg.ctl_setopt = bt_ctl_setopt;
+	reg.ctl_getopt = bt_ctl_getopt;
+	ctl.tio.c_cflag = 0x38b00ul;
+	ctl.tio.c_ispeed = ctl.tio.c_ospeed = BT_LINE_BAUD;
+	bt.rxn = 0;
+	err = ctl_register(&reg, &ctl.ref);
+	printf("SWEET BT: kernel control %s registered: %d\n", BT_CTL_NAME,
+	    (int)err);
+	if (err != 0) {
+		return;
+	}
+	for (;;) {
+		bool connected;
+		uint32_t unit;
+
+		lck_mtx_lock(&bt_lock);
+		connected = ctl.connected;
+		unit = ctl.unit;
+		if (pending == 0) {
+			bt_rx_poll();
+			if (bt.rxn != 0) {
+				if (connected) {
+					pending = bt.rxn;
+					memcpy(bt_out, bt.rx, pending);
+					bt_trace("RX", bt_out, pending);
+				}
+				bt.rxn = 0;
+			}
+		}
+		lck_mtx_unlock(&bt_lock);
+		if (pending != 0) {
+			if (!connected) {
+				pending = 0;
+			} else if (ctl_enqueuedata(ctl.ref, unit, bt_out,
+			    pending, 0) == 0) {
+				ctl.rx_bytes += pending;
+				pending = 0;
+			} else {
+				ctl.enq_full++;
+			}
+		}
+		IOSleep(connected ? 1 : 20);
+	}
+}
 
 static void
 lavender_bt_thread(__unused void *arg, __unused wait_result_t wr)
 {
-	uint32_t delay_s = 30;
+	uint32_t delay_s;
 	uint32_t stage = 0;
 	bool clocked;
 
 	(void)PE_parse_boot_argn("lavbt", &stage, sizeof(stage));
+	/* The control must exist before launchd's bluetoothd (about 55 s). */
+	delay_s = stage >= 4 ? 8 : 30;
 	(void)PE_parse_boot_argn("lavbtdelay", &delay_s, sizeof(delay_s));
 	if (delay_s > 300) {
 		delay_s = 300;
@@ -829,17 +1070,20 @@ lavender_bt_thread(__unused void *arg, __unused wait_result_t wr)
 	printf("SWEET BT: lavbt=%u, probe in %u s\n", stage, delay_s);
 	IOSleep(delay_s * 1000);
 
-	bt_rails();
-	clocked = bt_clocks();
-	bt_pins();
-	if (clocked) {
-		bt_uart();
-	} else {
-		printf("SWEET BT: UART clocks off, registers not read\n");
+	if (stage < 4) {
+		bt_rails();
+		clocked = bt_clocks();
+		bt_pins();
+		if (clocked) {
+			bt_uart();
+		} else {
+			printf("SWEET BT: UART clocks off, registers not read\n");
+		}
+		printf("SWEET BT: B0 probe done\n");
 	}
-	printf("SWEET BT: B0 probe done\n");
-	if (stage >= 2 && bt_bringup() && stage >= 3) {
-		bt_firmware();
+	if (stage >= 2 && bt_bringup() && stage >= 3 && bt_firmware() &&
+	    stage >= 4) {
+		bt_serve();
 	}
 }
 

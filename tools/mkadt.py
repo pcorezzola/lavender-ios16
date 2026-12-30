@@ -180,6 +180,17 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
             ('device_type', cstr('wlan')),
             ('compatible', cstr('qcom,wcn3990')),
         ]),
+        # bluetoothd looks the controller up by this name (lavbt=4 serves
+        # it as com.apple.uart.bluetooth). The address is the one in the
+        # WCN3990 NVM file, not the phone's own; 3 = H4BC.
+        node('bluetooth', [
+            ph(),
+            ('device_type', cstr('bluetooth')),
+            ('compatible', cstr('qcom,wcn3990-bt')),
+            ('local-mac-address', bytes([0x39, 0x90, 0x21, 0x64, 0x07, 0x00])),
+            ('transport-encoding', u32(3)),
+            ('transport-speed', u32(115200)),
+        ]),
         node('disp0', [
             ph(),
             ('device_type', cstr('display-subsystem')),
