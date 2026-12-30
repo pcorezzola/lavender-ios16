@@ -1,0 +1,49 @@
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index 604b6f8..b4d2fbc 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3471,29 +3471,38 @@ wlan_rails_on(void)
+ 	 * register.
+ 	 */
+ 	wlan_wait(3000);
++	printf("SWEET RPM: spmi l5 test start\n");
+ 	/*
+-	 * 0783: l5 (vdd-cx-mx) is the only WCN3990 rail that is OFF
+-	 * (0782: en 0, 848 mV set); l6/l9/l19 are already enabled. All
+-	 * four are EE4-owned, so try the l5 enable write anyway and
+-	 * report the arbiter status and the readback.
++	 * 0784: separate prints around the l5 enable write. 0783 froze at
++	 * the F2 line with no l5 print at all, so the SPMI write to an
++	 * EE4-owned APID is the suspect (0782 reads were fine). Print the
++	 * pre-read, the write return and the readback as three lines.
+ 	 */
+ 	{
+ 		vm_offset_t core = ml_io_map(WLAN_SPMI_CORE_PA, 0x1000);
++		vm_offset_t cfg = ml_io_map(WLAN_SPMI_CFG_PA, 0x1000);
+ 		uint16_t apid = WLAN_SPMI_NO_APID;
+ 		uint8_t en0 = 0, en1 = 0;
++		uint32_t owner = 0;
+ 		int werr = -1;
+ 
+ 		if (core != 0) {
+ 			apid = wlan_spmi_apid(core, 1, 0x44);
+ 			if (apid != WLAN_SPMI_NO_APID) {
++				if (cfg != 0) {
++					owner = wlan_rd(cfg,
++					    0x700u + 4u * apid);
++				}
+ 				(void)wlan_spmi_read(core, apid, 0x4446, &en0);
++				printf("SWEET RPM: l5 pre en %x own %x\n",
++				    en0, owner);
+ 				werr = wlan_spmi_write(core, apid, 0x4446,
+ 				    (uint8_t)(en0 | 0x80));
++				printf("SWEET RPM: l5 wr ret %d\n", werr);
+ 				(void)wlan_spmi_read(core, apid, 0x4446, &en1);
++				printf("SWEET RPM: l5 post en %x\n", en1);
+ 			}
+ 		}
+-		printf("SWEET RPM: l5 en %x -> write %d -> %x\n",
+-		    en0, werr, en1);
+ 		wlan_wait(3000);
+ 		printf("SWEET RPM: alive after l5 en %x\n", en1);
+ 	}
