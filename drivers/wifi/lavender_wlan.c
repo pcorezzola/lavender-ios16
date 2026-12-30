@@ -3370,6 +3370,7 @@ rpm_request(uint32_t rsc_id, uint32_t set, const uint32_t *keys,
 /* --- 0782: direct SPMI (same recipe as the camera/audio drivers) --- */
 #define WLAN_SPMI_CORE_PA   0x0800f000u
 #define WLAN_SPMI_CFG_PA    0x0800a000u
+#define WLAN_SPMI_CHNLS_PA  0x08400000u
 #define WLAN_SPMI_OBS_PA    0x09400000u
 #define WLAN_SPMI_STRIDE    0x8000u
 #define WLAN_SPMI_APID_MAP  0x800u

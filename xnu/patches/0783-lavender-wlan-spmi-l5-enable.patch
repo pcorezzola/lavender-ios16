@@ -1,8 +1,16 @@
 diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
-index fa43023..68d2f47 100644
+index fa43023..604b6f8 100644
 --- a/bsd/dev/lavender_wlan.c
 +++ b/bsd/dev/lavender_wlan.c
-@@ -3427,6 +3427,31 @@ wlan_spmi_read(vm_offset_t core, uint16_t apid, uint16_t addr, uint8_t *out)
+@@ -3370,6 +3370,7 @@ rpm_request(uint32_t rsc_id, uint32_t set, const uint32_t *keys,
+ /* --- 0782: direct SPMI (same recipe as the camera/audio drivers) --- */
+ #define WLAN_SPMI_CORE_PA   0x0800f000u
+ #define WLAN_SPMI_CFG_PA    0x0800a000u
++#define WLAN_SPMI_CHNLS_PA  0x08400000u
+ #define WLAN_SPMI_OBS_PA    0x09400000u
+ #define WLAN_SPMI_STRIDE    0x8000u
+ #define WLAN_SPMI_APID_MAP  0x800u
+@@ -3427,6 +3428,31 @@ wlan_spmi_read(vm_offset_t core, uint16_t apid, uint16_t addr, uint8_t *out)
  	return 110;   /* ETIMEDOUT */
  }
  
@@ -34,7 +42,7 @@ index fa43023..68d2f47 100644
  static void
  wlan_rails_on(void)
  {
-@@ -3445,6 +3470,32 @@ wlan_rails_on(void)
+@@ -3445,6 +3471,32 @@ wlan_rails_on(void)
  	 * register.
  	 */
  	wlan_wait(3000);
