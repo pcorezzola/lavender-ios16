@@ -7022,6 +7022,10 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
 		}
 		printf("SWEET CAM: /dev/lvcam OV13855 csid2 tot=%08x st=%08x ispif=%08x/%08x p0=%u/%u cb=%u\n",
 		    ctot, cst, is0, ir0, no0, ns0, cam_smmu_cb);
+		printf("SWEET CAM: /dev/lvcam OV13855 mux28=%08x insel=%08x rdicid0=%08x cmd0=%08x cec=%08x r80=%08x\n",
+		    cam_rd(camss, 0x28u), cam_rd(ispif, CAM_ISPIF_VFE0_INSEL),
+		    cam_rd(ispif, CAM_ISPIF_VFE0_RDICID0), cam_rd(ispif, CAM_ISPIF_VFE0_CMD0),
+		    cam_rd(vfe, 0xCECu), cam_rd(vfe, 0x80u));
 	}
 
 	(void)cam_i2c_wr8(0x36u, 0x0100u, 0x00u);
