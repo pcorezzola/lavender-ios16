@@ -1,0 +1,58 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 43b9c4a..492b1ee 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -6428,7 +6428,52 @@ cam_f6d_s5kgm1(void)
+ 	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
+ 
+ 	if (no0 >= 3000000u) {
+-		cam_f4_dump_bayer_ex("gm1_12m", va, w, h, 0u, 0u, 320u, 240u, 2u, 2u);
++		unsigned off, p, k, n;
++		for (k = 0u; k < 8u; k++) {
++			static const unsigned pts[8] = {
++				0u, 1280u, 2560u, 4990u, 5000u, 5120u, 9990u, 10000u
++			};
++			off = pts[k];
++			printf("SWEET CAM: F6d: @%5u:", off);
++			for (n = 0u; n < 15u; n++) {
++				printf(" %02x", *(volatile uint8_t *)(va + off + n));
++			}
++			printf("\n");
++		}
++		/* Find exact byte offsets where RAW10 5-byte LSB phase changes! */
++		{
++			int prev_p = -1;
++			unsigned found = 0u;
++			for (off = 0u; off + 200u < 60000u && found < 16u; off += 50u) {
++				unsigned sum_d[5] = { 0, 0, 0, 0, 0 };
++				unsigned best_p = 0u, best_v = 0u, second_v = 0u;
++				for (n = 0u; n < 40u; n++) {
++					for (p = 0u; p < 5u; p++) {
++						uint8_t b0 = *(volatile uint8_t *)(va + off + n * 5u + p);
++						uint8_t b1 = *(volatile uint8_t *)(va + off + (n + 1u) * 5u + p);
++						unsigned d = (b0 > b1) ? (b0 - b1) : (b1 - b0);
++						sum_d[p] += d;
++					}
++				}
++				for (p = 0u; p < 5u; p++) {
++					if (sum_d[p] > best_v) {
++						second_v = best_v;
++						best_v = sum_d[p];
++						best_p = p;
++					} else if (sum_d[p] > second_v) {
++						second_v = sum_d[p];
++					}
++				}
++				if (best_v > second_v * 3u && best_v > 400u) {
++					if ((int)best_p != prev_p) {
++						printf("SWEET CAM: F6d: LSB phase %d->%u at off=%u (row=%u col=%u)\n",
++						    prev_p, best_p, off, off / 5000u, off % 5000u);
++						prev_p = (int)best_p;
++						found++;
++					}
++				}
++			}
++		}
+ 	}
+ out_clk:
+ 	cam_branch_off(0x3744u);
