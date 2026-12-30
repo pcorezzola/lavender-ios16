@@ -1,0 +1,13 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 858352c..7b4bea6 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -6998,6 +6998,8 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
+ 	cam_wr(csid2, 0x24u, 0x23u);
+ 	cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
+ 	cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
++	cam_wr(vfe, 0x58u, 1u);
++	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFDFFu);
+ 	for (i = 0; i < 400u; i++) {
+ 		s0 = cam_rd(vfe, 0x6Cu);
+ 		s1 = cam_rd(vfe, 0x70u);
