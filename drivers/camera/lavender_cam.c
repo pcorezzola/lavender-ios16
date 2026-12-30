@@ -5853,71 +5853,71 @@ cam_f6c_ov13855(void)
 		printf("SWEET CAM: F6c: ov 3016=%02x 3018=%02x 301b=%02x 301f=%02x 481f=%02x 4833=%02x\n",
 		    r3016, r3018, r301b, r301f, r481f, r4833);
 	}
-	/* Sweep remaining CSID2 phy_sel bitfields + CSIPHY2 ctrl7/ctrl5 */
+	/* Sanity check: is OV13855 actually driving phy2, phy1, or phy0? */
 	{
-		static const uint32_t sw_cc0[] = {
-			0x00032103u, 0x00032103u, 0x00032103u, 0x00032103u,
-			0x00032103u, 0x02032103u, 0x00032103u, 0x00032103u,
-		};
-		static const uint32_t sw_cc1[] = {
-			0x0020000Fu, 0x0000002Fu, 0x0000000Eu, 0x0000000Fu,
-			0x0020000Fu, 0x0000000Fu, 0x0020000Fu, 0x0020000Fu,
-		};
-		static const uint32_t sw_c5[] = {
-			0xD5u, 0xD5u, 0xD5u, 0xD5u, 0xD5u, 0xD5u, 0xFFu, 0xD5u,
-		};
-		static const uint32_t sw_c7[] = {
-			0x06u, 0x02u, 0x02u, 0x02u, 0x02u, 0x02u, 0x02u, 0x02u,
-		};
-		static const uint32_t sw_set[] = {
-			0x1Cu, 0x1Cu, 0x1Cu, 0x1Cu, 0x04u, 0x1Cu, 0x1Cu, 0x38u,
-		};
-		unsigned pass;
-		for (pass = 0u; pass < 8u; pass++) {
-			uint32_t tot, ecc, crc, cst, k;
-			(void)cam_i2c_wr8(0x36u, 0x0100u, 0x00u);
-			cam_wait(15);
-			cam_wr(camss, 0x128u, 2u);
-			cam_csiphy0_start_4lane(phy2, sw_set[pass]);
-			cam_wr(phy2, 0x81Cu, sw_c7[pass]);
-			cam_wr(phy2, 0x814u, sw_c5[pass]);
-			cam_wr(csid2, 0x10u, 0x7FFFu);
-			for (k = 0; k < 100u; k++) {
-				if (cam_rd(csid2, 0x6Cu) & (1u << 11)) { break; }
-				cam_wait(1);
-			}
-			cam_wr(csid2, 0x64u, cam_rd(csid2, 0x6Cu));
-			cam_wr(csid2, 0x04u, sw_cc0[pass]);
-			cam_wr(csid2, 0x08u, sw_cc1[pass]);
-			cam_wr(csid2, 0x14u, 0x2Bu);
-			cam_wr(csid2, 0x24u, 0x23u);
-			cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
-			cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
-			cam_wr(vfe, 0x58u, 1u);
-			(void)cam_i2c_wr8(0x36u, 0x0100u, 0x01u);
-			for (i = 0; i < 150u; i++) {
-				s0 = cam_rd(vfe, 0x6Cu);
-				s1 = cam_rd(vfe, 0x70u);
-				if ((s0 & 0x100u) != 0u) { break; }
-				cam_wait(1);
-			}
-			cam_wait(80);
-			tot = cam_rd(csid2, 0x98u);
-			ecc = cam_rd(csid2, 0x9Cu);
-			crc = cam_rd(csid2, 0xA0u);
-			cst = cam_rd(csid2, 0x6Cu);
-			printf("SWEET CAM: F6c: s%u c5=%02x c7=%02x set=%02x cc0=%08x cc1=%08x phy2 %02x %02x %02x %02x %02x %02x %02x %02x csid2 tot=%08x ecc=%08x crc=%08x st=%08x irq0=%08x\n",
-			    pass, sw_c5[pass], sw_c7[pass], sw_set[pass],
-			    sw_cc0[pass], sw_cc1[pass],
-			    cam_rd(phy2, 0x8b0u) & 0xFFu, cam_rd(phy2, 0x8b4u) & 0xFFu,
-			    cam_rd(phy2, 0x8b8u) & 0xFFu, cam_rd(phy2, 0x8bcu) & 0xFFu,
-			    cam_rd(phy2, 0x8c0u) & 0xFFu, cam_rd(phy2, 0x8c4u) & 0xFFu,
-			    cam_rd(phy2, 0x8c8u) & 0xFFu, cam_rd(phy2, 0x8ccu) & 0xFFu,
-			    tot, ecc, crc, cst, s0);
-			if (tot != 0u) {
-				break;
-			}
+		vm_offset_t phy1 = csiphy + 0x1000u;
+		unsigned k;
+		(void)cam_rcg_on(0x3030u, CAM_CFG_CSI0_200MHZ); /* csi1phytimer */
+		(void)cam_branch_on(0x3054u);
+		(void)cam_branch_on(0x3744u); /* csiphy1 */
+		(void)cam_rcg_on(0x3000u, CAM_CFG_CSI0_200MHZ); /* csi0phytimer */
+		(void)cam_branch_on(0x3024u);
+		(void)cam_branch_on(0x3740u); /* csiphy0 */
+
+		/* 1. Sensor OFF, measure phy2 at set=14 and set=1c */
+		(void)cam_i2c_wr8(0x36u, 0x0100u, 0x00u);
+		cam_wait(30);
+		cam_csiphy0_start_4lane(phy2, 0x14u);
+		cam_wait(120);
+		printf("SWEET CAM: F6c: OFF14 phy2 %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    cam_rd(phy2, 0x8b0u) & 0xFFu, cam_rd(phy2, 0x8b4u) & 0xFFu,
+		    cam_rd(phy2, 0x8b8u) & 0xFFu, cam_rd(phy2, 0x8bcu) & 0xFFu,
+		    cam_rd(phy2, 0x8c0u) & 0xFFu, cam_rd(phy2, 0x8c4u) & 0xFFu,
+		    cam_rd(phy2, 0x8c8u) & 0xFFu, cam_rd(phy2, 0x8ccu) & 0xFFu);
+		cam_csiphy0_start_4lane(phy2, 0x1Cu);
+		cam_wait(120);
+		printf("SWEET CAM: F6c: OFF1c phy2 %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    cam_rd(phy2, 0x8b0u) & 0xFFu, cam_rd(phy2, 0x8b4u) & 0xFFu,
+		    cam_rd(phy2, 0x8b8u) & 0xFFu, cam_rd(phy2, 0x8bcu) & 0xFFu,
+		    cam_rd(phy2, 0x8c0u) & 0xFFu, cam_rd(phy2, 0x8c4u) & 0xFFu,
+		    cam_rd(phy2, 0x8c8u) & 0xFFu, cam_rd(phy2, 0x8ccu) & 0xFFu);
+
+		/* 2. Arm phy0, phy1, phy2 with sensor OFF, clear IRQs */
+		cam_csiphy0_start_4lane(csiphy, 0x14u);
+		cam_csiphy0_start_4lane(phy1, 0x14u);
+		cam_csiphy0_start_4lane(phy2, 0x14u);
+		cam_wait(20);
+		for (k = 0; k < 11u; k++) {
+			cam_wr(csiphy, 0x858u + 4u * k, 0xFFu);
+			cam_wr(phy1, 0x858u + 4u * k, 0xFFu);
+			cam_wr(phy2, 0x858u + 4u * k, 0xFFu);
 		}
+		cam_wr(csiphy, 0x828u, 1u); cam_wr(phy1, 0x828u, 1u); cam_wr(phy2, 0x828u, 1u);
+		cam_wait(1);
+		cam_wr(csiphy, 0x828u, 0u); cam_wr(phy1, 0x828u, 0u); cam_wr(phy2, 0x828u, 0u);
+
+		/* 3. Turn sensor ON and read ALL 3 PHYs! */
+		(void)cam_i2c_wr8(0x36u, 0x0100u, 0x01u);
+		cam_wait(150);
+		printf("SWEET CAM: F6c: ON14 phy0 %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    cam_rd(csiphy, 0x8b0u) & 0xFFu, cam_rd(csiphy, 0x8b4u) & 0xFFu,
+		    cam_rd(csiphy, 0x8b8u) & 0xFFu, cam_rd(csiphy, 0x8bcu) & 0xFFu,
+		    cam_rd(csiphy, 0x8c0u) & 0xFFu, cam_rd(csiphy, 0x8c4u) & 0xFFu,
+		    cam_rd(csiphy, 0x8c8u) & 0xFFu, cam_rd(csiphy, 0x8ccu) & 0xFFu);
+		printf("SWEET CAM: F6c: ON14 phy1 %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    cam_rd(phy1, 0x8b0u) & 0xFFu, cam_rd(phy1, 0x8b4u) & 0xFFu,
+		    cam_rd(phy1, 0x8b8u) & 0xFFu, cam_rd(phy1, 0x8bcu) & 0xFFu,
+		    cam_rd(phy1, 0x8c0u) & 0xFFu, cam_rd(phy1, 0x8c4u) & 0xFFu,
+		    cam_rd(phy1, 0x8c8u) & 0xFFu, cam_rd(phy1, 0x8ccu) & 0xFFu);
+		printf("SWEET CAM: F6c: ON14 phy2 %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    cam_rd(phy2, 0x8b0u) & 0xFFu, cam_rd(phy2, 0x8b4u) & 0xFFu,
+		    cam_rd(phy2, 0x8b8u) & 0xFFu, cam_rd(phy2, 0x8bcu) & 0xFFu,
+		    cam_rd(phy2, 0x8c0u) & 0xFFu, cam_rd(phy2, 0x8c4u) & 0xFFu,
+		    cam_rd(phy2, 0x8c8u) & 0xFFu, cam_rd(phy2, 0x8ccu) & 0xFFu);
+		cam_branch_off(0x3740u);
+		cam_branch_off(0x3024u);
+		cam_branch_off(0x3744u);
+		cam_branch_off(0x3054u);
 	}
 	cam_wait(150);
 	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
