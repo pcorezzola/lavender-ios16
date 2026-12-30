@@ -2316,8 +2316,8 @@ cam_f2a(void)
 		printf("SWEET CAM: F2a: CAMSS map failed\n");
 	}
 
-	cam_branch_off(0xe008u);
-	cam_branch_off(0xe004u);
+	/* Keep BIMC SMMU AHB/AXI clocks (0xe004/0xe008) on between captures so
+	 * subsequent sensor switches keep the SMMU CB1 translation intact. */
 	cam_branch_off(0x5024u);
 	cam_branch_off(0x3c3cu);
 	cam_branch_off(0x36bcu);
@@ -2772,8 +2772,8 @@ cam_f2b(void)
 	cam_wait(20);
 	v = cam_rd(vfe, 0xCECu);
 	cam_wr(vfe, 0xCECu, v & ~0x2u);
-	cam_branch_off(0xe008u);
-	cam_branch_off(0xe004u);
+	/* Keep BIMC SMMU AHB/AXI clocks (0xe004/0xe008) on between captures so
+	 * subsequent sensor switches keep the SMMU CB1 translation intact. */
 	cam_branch_off(0x5024u);
 	cam_branch_off(0x3c3cu);
 	cam_branch_off(0x36bcu);
@@ -3088,8 +3088,8 @@ cam_f2c(void)
 		cam_wr(vfe, 0xCECu, v & ~0x2u);
 	}
 
-	cam_branch_off(0xe008u);
-	cam_branch_off(0xe004u);
+	/* Keep BIMC SMMU AHB/AXI clocks (0xe004/0xe008) on between captures so
+	 * subsequent sensor switches keep the SMMU CB1 translation intact. */
 	cam_branch_off(0x5024u);
 	cam_branch_off(0x3c3cu);
 	cam_branch_off(0x36bcu);
@@ -4330,8 +4330,8 @@ cam_f4c_5mp(void)
 	cam_branch_off(0x3744u);
 	cam_branch_off(0x3024u);
 	cam_branch_off(CAM_MMCC_CSIPHY0_CBCR);
-	cam_branch_off(0xe008u);
-	cam_branch_off(0xe004u);
+	/* Keep BIMC SMMU AHB/AXI clocks (0xe004/0xe008) on between captures so
+	 * subsequent sensor switches keep the SMMU CB1 translation intact. */
 	cam_branch_off(0x5024u);
 	cam_branch_off(0x3c3cu);
 	cam_branch_off(0x36bcu);
@@ -4778,8 +4778,8 @@ cam_f3b(void)
 	cam_branch_off(0x3744u);
 	cam_branch_off(0x3024u);
 	cam_branch_off(CAM_MMCC_CSIPHY0_CBCR);
-	cam_branch_off(0xe008u);
-	cam_branch_off(0xe004u);
+	/* Keep BIMC SMMU AHB/AXI clocks (0xe004/0xe008) on between captures so
+	 * subsequent sensor switches keep the SMMU CB1 translation intact. */
 	cam_branch_off(0x5024u);
 	cam_branch_off(0x3c3cu);
 	cam_branch_off(0x36bcu);
@@ -5179,8 +5179,8 @@ lvcam_dev_capture(const struct lvcam_capture_req *req)
 	cam_branch_off(0x3744u);
 	cam_branch_off(0x3024u);
 	cam_branch_off(CAM_MMCC_CSIPHY0_CBCR);
-	cam_branch_off(0xe008u);
-	cam_branch_off(0xe004u);
+	/* Keep BIMC SMMU AHB/AXI clocks (0xe004/0xe008) on between captures so
+	 * subsequent sensor switches keep the SMMU CB1 translation intact. */
 	cam_branch_off(0x5024u);
 	cam_branch_off(0x3c3cu);
 	cam_branch_off(0x36bcu);
@@ -5875,8 +5875,8 @@ out_clk:
 	cam_branch_off(0x31b4u);
 	cam_branch_off(0x3184u);
 	cam_branch_off(0x3188u);
-	cam_branch_off(0xe008u);
-	cam_branch_off(0xe004u);
+	/* Keep BIMC SMMU AHB/AXI clocks (0xe004/0xe008) on between captures so
+	 * subsequent sensor switches keep the SMMU CB1 translation intact. */
 	cam_branch_off(0x5024u);
 	cam_branch_off(0x3c3cu);
 	cam_branch_off(0x36bcu);
@@ -6461,8 +6461,8 @@ out_clk:
 	cam_branch_off(0x30E4u);
 	cam_branch_off(0x30B4u);
 	cam_branch_off(0x30BCu);
-	cam_branch_off(0xe008u);
-	cam_branch_off(0xe004u);
+	/* Keep BIMC SMMU AHB/AXI clocks (0xe004/0xe008) on between captures so
+	 * subsequent sensor switches keep the SMMU CB1 translation intact. */
 	cam_branch_off(0x5024u);
 	cam_branch_off(0x3c3cu);
 	cam_branch_off(0x36bcu);
@@ -6709,11 +6709,13 @@ lvcam_dev_capture_s5kgm1(const struct lvcam_capture_req *req)
 		uint32_t is0 = cam_rd(ispif, CAM_ISPIF_VFE0_STAT0);
 		uint32_t ir0 = cam_rd(ispif, CAM_ISPIF_VFE0_RDISTAT0);
 		uint32_t no0 = 0, ns0 = 0;
+		vm_offset_t cb = smmu_mmss + CAM_SMMU_CB_BASE + CAM_SMMU_CB_STRIDE * cam_smmu_cb;
 		for (i = 0u; i < slot; i += 4u) {
 			if (*(volatile uint32_t *)(g_lvcam_va + i) == 0xA5A5A5A5u) { ns0++; } else { no0++; }
 		}
-		printf("SWEET CAM: /dev/lvcam S5KGM1 csid0 tot=%08x st=%08x ispif=%08x/%08x p0=%u/%u cb=%u\n",
-		    ctot, cst, is0, ir0, no0, ns0, cam_smmu_cb);
+		printf("SWEET CAM: /dev/lvcam S5KGM1 csid0 tot=%08x st=%08x ispif=%08x/%08x p0=%u/%u cb=%u sctlr=%08x fsr=%08x\n",
+		    ctot, cst, is0, ir0, no0, ns0, cam_smmu_cb,
+		    cam_rd(cb, CAM_SMMU_CB_SCTLR), cam_rd(cb, CAM_SMMU_CB_FSR));
 	}
 
 	(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0000u);
@@ -6753,8 +6755,8 @@ out_clk:
 	cam_branch_off(0x30E4u);
 	cam_branch_off(0x30B4u);
 	cam_branch_off(0x30BCu);
-	cam_branch_off(0xe008u);
-	cam_branch_off(0xe004u);
+	/* Keep BIMC SMMU AHB/AXI clocks (0xe004/0xe008) on between captures so
+	 * subsequent sensor switches keep the SMMU CB1 translation intact. */
 	cam_branch_off(0x5024u);
 	cam_branch_off(0x3c3cu);
 	cam_branch_off(0x36bcu);
@@ -7060,8 +7062,8 @@ out_clk:
 	cam_branch_off(0x31b4u);
 	cam_branch_off(0x3184u);
 	cam_branch_off(0x3188u);
-	cam_branch_off(0xe008u);
-	cam_branch_off(0xe004u);
+	/* Keep BIMC SMMU AHB/AXI clocks (0xe004/0xe008) on between captures so
+	 * subsequent sensor switches keep the SMMU CB1 translation intact. */
 	cam_branch_off(0x5024u);
 	cam_branch_off(0x3c3cu);
 	cam_branch_off(0x36bcu);
