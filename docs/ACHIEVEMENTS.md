@@ -83,6 +83,11 @@ All dates are 2026-11-19 unless noted. This is the lavender-specific delta on to
 - `/dev/lavender-audio` (raw 48 kHz stereo S16LE) was created by `0583`; patch `0584` joins the driver with the GPU series. See `docs/AUDIO.md`.
 - **iOS ringtones play** (shim `0404`, confirmed by ear in Settings > Sounds): the HAL plug-in `userland/audio/LavenderAudio.driver` feeds `/dev/lavender-audio` and `mediaserverd` stays up.
 
+## Battery level (2026-12-30)
+
+- **The real battery is read from the PM660** (patch `0800`, battery shim `0800`): 91 %, 4025 mV, +12 mA with the USB cable in, instead of the fixed 100 %. Reads only, every 10 s.
+- `0801` puts one lock around every SPMI command. The arbiter mixes the answers of commands that overlap: an earlier battery log (shims `0401`/`0402`) made the key thread see volume and power presses that nobody made. The battery was first tested with the keys off; keys and battery together are built with `0801` (shim `0406`) but not tested on the phone yet.
+
 ## Rejected variants
 
 - `0192b` with a 1 s `CMD6_BUSY_TIMEOUT_NS` wait: CI run `44636855966`, kernel `2a6b542159cf5f314d907edddc7f7af96311e89c6cfcd11a24af7dcb56130d8b`. It stopped at `cc_fips_test`, earlier than the 30 s version. The 30 s timeout is the working one.

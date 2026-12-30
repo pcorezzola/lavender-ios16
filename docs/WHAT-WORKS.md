@@ -32,7 +32,6 @@ This is the honest state of the lavender port as of **2026-11-21**. The device b
 | Panel orientation | Works | Portrait and upright, full 1080×2340 panel (`docs/images/lock-screen.jpg`, `docs/images/home-screen.png`) |
 | Persistent log | Works | 4 MiB `SANTONILOG1` ring on SYSTEM; `sweet-log.py` decodes it |
 | DataMigration skip | Partial | `com.apple.DataMigration.plist` with `LastSystemVersion=20H392`; first boot still migrates, later boots should skip |
-| Battery fallback | Partial | Static 100 %, 4200 mV; no gauge |
 | Watchdog stub | Partial | `IOWatchdog` accepts check-ins, never fires; `wdt=-1` |
 
 ## Does not work yet
@@ -46,7 +45,7 @@ This is the honest state of the lavender port as of **2026-11-21**. The device b
 | Wi-Fi | Missing | No WCN3990 firmware/driver |
 | Bluetooth | Missing | `bluetoothd` respawns without hardware |
 | Audio | **Speaker works** | iOS ringtones and alerts play on the speaker (MAX98937 smart amplifier on Primary MI2S): patch `0584` with `lavaud=14` makes `/dev/lavender-audio`, and the HAL plug-in in `userland/audio` connects iOS to it. Ready some minutes after boot. No microphone or headset. See [Audio](AUDIO.md). |
-| Battery gauge | Missing | Static fallback only |
+| Battery gauge | **Works** | Real level, voltage, current and charger state from the PM660, read-only (`0800`, on by default; `sweetbattery=0` goes back to a fixed 100 %). Temperature is not measured, and the charger is not controlled |
 | Home screen widgets | Missing | Both slots stay on `Esperando…`: the WidgetKit extension never delivers a first timeline |
 | Screen colours | To verify | Date, clock and status bar render red/orange on the lock screen and on the home screen: wallpaper tint or framebuffer colour format, not checked |
 | RTC | Partial | Patch `0220` reads the PM660 RTC and removes the 30 s `IORTC` wait. Its raw count is not Unix time: each unit needs `sweetrtcoff=` measured once in TWRP, and the home-screen clock still shows `mié 4 feb 05:28` |

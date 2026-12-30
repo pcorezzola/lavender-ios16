@@ -38,6 +38,7 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | ✅ | **Graphics chip (GPU)** | iOS can already draw with it, but still slowly |
 | ✅ | **Sound** | Ringtones and alerts play on the speaker |
 | ✅ | **Screen brightness** | With the usual iOS slider |
+| ✅ | **Battery level** | iOS gets the real charge of the battery |
 | ✅ | **USB connection** | To control the phone from a computer |
 
 ## What is missing
@@ -50,7 +51,6 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | ❌ | **Bluetooth** | Not started |
 | ❌ | **SIM card** | No calls, messages or mobile data |
 | ❌ | **Microphone and headphones** | Only the speaker works |
-| ⚠️ | **Battery level** | Always shows 100% |
 | ⚠️ | **System glitches** | Some widgets stay empty and some apps or services close by themselves |
 
 ## Where we are now

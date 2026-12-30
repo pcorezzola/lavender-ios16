@@ -77,7 +77,7 @@ The current working command line (inside the payload, not the boot.img header):
 
 ```
 debug=0x14e serial=1 disable_kprintf_output=0
-sweetfb_native=1 sweetcpufreq=0 sweetbattery=0
+sweetfb_native=1 sweetcpufreq=0 sweetbattery=1
 rd=emmcroot0 -v keepsyms=1 lavender
 sweetlog=1 emmcrw=1 rootrw=1
 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1

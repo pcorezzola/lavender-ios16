@@ -70,8 +70,8 @@ The port boots to the iOS 16.7.16 lock screen and home screen; touch, buttons an
       [`docs/AUDIO-BRIEF.md`](AUDIO-BRIEF.md).
     - Next: build/boot `0500` (`lavaud=1`), then `0501` power-up and `0502` firmware read.
 
-12. **Battery gauge**
-    - The current fallback is static (100 %, 4200 mV). Add the PM660 gauge.
+12. **Battery gauge** (level done, `0800`; charging control and temperature remain)
+    - The PM660 gauge is read since `0800`. The charger stays as the bootloader leaves it (500 mA from a computer).
 
 ## P2 — research
 
