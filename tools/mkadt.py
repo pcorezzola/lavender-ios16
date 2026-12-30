@@ -12,7 +12,9 @@ import adt  # noqa: E402
 
 # Kernel-managed RAM: strictly above Qualcomm XPU carve-outs and splash framebuffer (0x9d400000)
 PHYS_BASE = 0xa0000000
-MEM_SIZE = 0x40000000  # 1 GiB safe budget across 3GB/4GB/6GB RAM models
+# 1 GiB safe budget across 3GB/4GB/6GB RAM models; SWEET_MEM_SIZE overrides it (0xde400000 = 3.5 GiB on the 4 GB unit).
+# TWRP /proc/iomem (4 GB unit): System RAM 80000000-855fffff, 88f00000-8abfffff, 95000000-17e4bffff.
+MEM_SIZE = int(os.environ.get('SWEET_MEM_SIZE', '0x40000000'), 0)
 # /arm-io children are relative to this; it must not be 0 (serial_init bails)
 SOC_BASE = 0x01000000
 
