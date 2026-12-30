@@ -5866,6 +5866,13 @@ santoni_sdhci_init(void)
 		(void)lavender_audio_probe();
 	}
 #endif
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	/* 0600: boot-arg lavbt=1, WCN3990 Bluetooth platform probe (read only). */
+	{
+		extern int lavender_bt_probe(void);
+		(void)lavender_bt_probe();
+	}
+#endif
 #if defined(ARM64_BOARD_CONFIG_WHYRED) || defined(ARM64_BOARD_CONFIG_LAVENDER)
 	/* Boot-arg sweetouchi2c=1: does the touch controller answer at all? */
 	santoni_touch_probe();
