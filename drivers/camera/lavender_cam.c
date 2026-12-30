@@ -1330,7 +1330,7 @@ cam_smmu_vfe_translate(void)
 		cam_wr(cb, CAM_SMMU_CB_FSR, 0xffffffffu);
 		*(volatile uint64_t *)(cb + 0x800u) = 0x80000000ull;
 		__asm__ volatile("dsb sy" ::: "memory");
-		for (i = 0; i < 800u; i++) {
+		for (i = 0; i < 300u; i++) {
 			atsr = cam_rd(cb, 0x8f0u);
 			if ((atsr & 1u) == 0) {
 				break;
@@ -6248,11 +6248,13 @@ cam_f6d_s5kgm1(void)
 	/* 4x line_length_pck (0x09d0 -> 0x2740) to eliminate WM0 UB overflow (bus=0),
 	 * and 2x frame_length_lines (0x0330 -> 0x0660) so 0x0202=0x0640 fits cleanly. */
 	/* 8x line_length_pck (0x13a0 -> 0x9D00, ~3.7 fps) for bus=0 at 12MP,
-	 * and lower exposure/gain to compensate for 8x longer line time! */
+	 * lower OP_PLL_MULTIPLIER (0x90 -> 0x5B, same 728 Mbps/lane as spotless 720p!),
+	 * and lower exposure/gain to compensate for 8x longer line time. */
+	(void)cam_i2c_wr16(0x10u, 0x0310u, 0x005Bu);
 	(void)cam_i2c_wr16(0x10u, 0x0342u, 0x9D00u);
 	(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0180u);
 	(void)cam_i2c_wr16(0x10u, 0x0204u, 0x0040u);
-	printf("SWEET CAM: F6d: S5KGM1 init+4000x3000 (12MP) written\n");
+	printf("SWEET CAM: F6d: S5KGM1 init+4000x3000 (12MP op_pll=0x5b llp=0x9d00) written\n");
 
 	if (cam_domain_power_up() != 0) {
 		printf("SWEET CAM: F6d: camss_top failed\n");
