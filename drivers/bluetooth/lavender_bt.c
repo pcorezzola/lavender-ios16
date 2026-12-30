@@ -274,6 +274,8 @@ bt_uart(void)
 #define SR_OVERRUN          (1u << 4)
 #define SR_FRAME_ERR        (1u << 5)
 #define ISR_RXSTALE         (1u << 3)
+#define ISR_RXLEV           (1u << 4)
+#define RX_WATERMARK        48u         /* words */
 
 #define CR_RX_ENABLE        0x001u
 #define CR_TX_ENABLE        0x004u
@@ -422,7 +424,7 @@ bt_uart_setup(uint32_t csr, uint32_t rxstale)
 	bt_wr(bt.uart, U_MR2, MR2_8N1);
 	bt_wr(bt.uart, U_CSR, csr);
 	bt_wr(bt.uart, U_IPR, (rxstale & 0x1fu) | ((rxstale << 2) & 0xffffff80u));
-	bt_wr(bt.uart, U_RFWR, 48);
+	bt_wr(bt.uart, U_RFWR, RX_WATERMARK);
 	bt_wr(bt.uart, U_TFWR, 10);
 	bt_wr(bt.uart, U_CR, CR_PROTECTION_EN);
 	bt_wr(bt.uart, U_CR, CR_TX_ENABLE | CR_RX_ENABLE);
@@ -441,7 +443,11 @@ bt_rx_word(unsigned bytes)
 	}
 }
 
-/* Move whatever arrived into bt.rx. A short tail shows up on the stale event. */
+/*
+ * Move what arrived into bt.rx, as msm_serial.c does: on the stale event, or a
+ * watermark's worth of words when the FIFO reaches it. Reading a lone word
+ * before the stale event lost the tail of a 6 byte event on the phone.
+ */
 static void
 bt_rx_poll(void)
 {
@@ -464,7 +470,10 @@ bt_rx_poll(void)
 		bt_rx_arm();
 		return;
 	}
-	for (unsigned i = 0; i < 64 &&
+	if ((bt_rd(bt.uart, U_ISR) & ISR_RXLEV) == 0) {
+		return;
+	}
+	for (unsigned i = 0; i < RX_WATERMARK &&
 	    (bt_rd(bt.uart, U_SR) & SR_RX_READY); i++) {
 		bt_rx_word(4);
 		bt.taken += 4;
@@ -696,6 +705,9 @@ bt_download(const char *name, const uint8_t *fw, unsigned size, bool every)
 				printf("SWEET BT: %s: no download event at offset %u\n",
 				    name, off);
 				bt_print_rx("pending bytes");
+				printf("SWEET BT: isr %08x snap %u taken %u\n",
+				    bt_rd(bt.uart, U_ISR),
+				    bt_rd(bt.uart, U_SNAP), bt.taken);
 				return false;
 			}
 			if (ev[5] != 0 || last) {
