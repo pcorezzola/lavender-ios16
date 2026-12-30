@@ -1,0 +1,81 @@
+From: port_ios lavender
+Subject: [PATCH 0608] lavender: Bluetooth trace for connections and pairing
+
+Leave advertising, scan setup and vendor traffic out, keep more bytes and more
+lines, cut keys off.
+
+---
+diff --git a/bsd/dev/lavender_bt.c b/bsd/dev/lavender_bt.c
+index ae5feca..51af915 100644
+--- a/bsd/dev/lavender_bt.c
++++ b/bsd/dev/lavender_bt.c
+@@ -877,14 +877,66 @@ static struct bt_asm bt_from_host, bt_from_chip;
+ static uint8_t bt_q[BT_Q_SIZE];         /* towards userland */
+ static unsigned bt_qn;
+ 
++/*
++ * The trace is for connections and pairing: advertising and inquiry reports,
++ * scan setup and Broadcom vendor commands would fill it in the first minute.
++ * Keys are cut off.
++ */
++#define BT_TRACE_LINES      1500
++#define BT_TRACE_BYTES      32u
++
++static bool
++bt_trace_noise(unsigned op)
++{
++	return (op >> 10) == 0x3f || op == 0x200b || op == 0x200c ||
++	       op == 0x2041 || op == 0x2042;
++}
++
++/* Bytes of the packet worth logging; 0 to leave it out. */
++static unsigned
++bt_trace_len(const uint8_t *p, unsigned n)
++{
++	unsigned m = n < BT_TRACE_BYTES ? n : BT_TRACE_BYTES;
++
++	if (n >= 4 && p[0] == 0x01) {
++		unsigned op = p[1] | ((unsigned)p[2] << 8);
++
++		if (bt_trace_noise(op)) {
++			return 0;
++		}
++		/* link key, stored link key, LE encryption, LE long term key */
++		if (op == 0x040b || op == 0x0c11 || op == 0x2019 || op == 0x201a) {
++			return 4;
++		}
++	} else if (n >= 4 && p[0] == 0x04) {
++		if (p[1] == 0x3e && (p[3] == 0x02 || p[3] == 0x0d)) {
++			return 0;
++		}
++		if (p[1] == 0x02 || p[1] == 0x13 || p[1] == 0x22 || p[1] == 0x2f) {
++			return 0;
++		}
++		if (p[1] == 0x0e && n >= 6 &&
++		    bt_trace_noise(p[4] | ((unsigned)p[5] << 8))) {
++			return 0;
++		}
++		if (p[1] == 0x18 || p[1] == 0x15) {     /* link keys */
++			return m < 9 ? m : 9;
++		}
++	} else if (n >= 10 && p[0] == 0x02 && p[7] == 0x06 && p[8] == 0x00 &&
++	    p[9] >= 0x03) {
++		return 10;              /* LE security manager: may carry keys */
++	}
++	return m;
++}
++
+ static void
+ bt_trace(const char *dir, const uint8_t *p, unsigned n)
+ {
+ 	static const char hex[] = "0123456789abcdef";
+-	char line[3 * 20 + 1];
+-	unsigned m = n < 20 ? n : 20;
++	char line[3 * BT_TRACE_BYTES + 1];
++	unsigned m = bt_trace_len(p, n);
+ 
+-	if (ctl.traced >= 400) {
++	if (m == 0 || ctl.traced >= BT_TRACE_LINES) {
+ 		return;
+ 	}
+ 	ctl.traced++;
