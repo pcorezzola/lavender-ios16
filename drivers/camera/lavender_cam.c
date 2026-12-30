@@ -5103,7 +5103,7 @@ lvcam_dev_capture(const struct lvcam_capture_req *req)
 	cam_wr(vfe, 0xA0u + 0x20u, 0x2u);
 	cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
 	cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
-	cam_wr(vfe, 0xA0u + 0x18u, 0x2AAu);
+	cam_wr(vfe, 0xA0u + 0x18u, 0x6DFu); /* 1760-block UB FIFO (2.58x 0x2AA) for 5000 B/line */
 	for (i = 1u; i < 7u; i++) { cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u); }
 	cam_wr(vfe, 0x90u, 0xC00u);
 	cam_wr(vfe, 0x46Cu, 0x7u);
@@ -5761,7 +5761,7 @@ cam_f6c_ov13855(void)
 	cam_wr(vfe, 0xA0u + 0x20u, 0x2u);
 	cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
 	cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
-	cam_wr(vfe, 0xA0u + 0x18u, 0x2AAu);
+	cam_wr(vfe, 0xA0u + 0x18u, 0x6DFu); /* 1760-block UB FIFO (2.58x 0x2AA) for 5000 B/line */
 	for (i = 1u; i < 7u; i++) { cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u); }
 	cam_wr(vfe, 0x90u, 0xC00u);
 	cam_wr(vfe, 0x46Cu, 0x7u);
@@ -6247,15 +6247,13 @@ cam_f6d_s5kgm1(void)
 	(void)cam_i2c_wr16(0x10u, 0x0114u, 0x0300u); /* 4-lane */
 	/* 4x line_length_pck (0x09d0 -> 0x2740) to eliminate WM0 UB overflow (bus=0),
 	 * and 2x frame_length_lines (0x0330 -> 0x0660) so 0x0202=0x0640 fits cleanly. */
-	/* Raise line_length_pck to 0xF000 (~2.4 fps) for max horizontal blanking,
-	 * lower OP_PLL_MULTIPLIER to 0x4B (600 Mbps/lane, above VCO floor where 0x38 failed
-	 * to lock; 0x5B fixed irq0/ispif/p0 with only bus=1 left),
-	 * and lower exposure/gain to compensate for longer line time. */
-	(void)cam_i2c_wr16(0x10u, 0x0310u, 0x004Bu);
-	(void)cam_i2c_wr16(0x10u, 0x0342u, 0xF000u);
-	(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0120u);
+	/* Revert to 1112's winning sensor config (0x0310=0x5B, 0x0342=0x9D00), which gave
+	 * irq0=0x120, irq1=0x20000000, ispif=0x0000e000, p0=3750016 (exact 15 MB)! */
+	(void)cam_i2c_wr16(0x10u, 0x0310u, 0x005Bu);
+	(void)cam_i2c_wr16(0x10u, 0x0342u, 0x9D00u);
+	(void)cam_i2c_wr16(0x10u, 0x0202u, 0x0180u);
 	(void)cam_i2c_wr16(0x10u, 0x0204u, 0x0040u);
-	printf("SWEET CAM: F6d: S5KGM1 init+4000x3000 (12MP op_pll=0x4b llp=0xf000) written\n");
+	printf("SWEET CAM: F6d: S5KGM1 init+4000x3000 (12MP op_pll=0x5b llp=0x9d00 ub=0x6df) written\n");
 
 	if (cam_domain_power_up() != 0) {
 		printf("SWEET CAM: F6d: camss_top failed\n");
@@ -6382,7 +6380,7 @@ cam_f6d_s5kgm1(void)
 	cam_wr(vfe, 0xA0u + 0x20u, 0x2u);
 	cam_wr(vfe, 0xA0u + 0x24u, 0x1u);
 	cam_wr(vfe, 0xA0u + 0x28u, 0xFFFFFFFFu);
-	cam_wr(vfe, 0xA0u + 0x18u, 0x2AAu);
+	cam_wr(vfe, 0xA0u + 0x18u, 0x6DFu); /* 1760-block UB FIFO (2.58x 0x2AA) for 5000 B/line */
 	for (i = 1u; i < 7u; i++) { cam_wr(vfe, 0xA0u + 0x2Cu * i + 0x18u, 0x0u); }
 	cam_wr(vfe, 0x90u, 0xC00u);
 	cam_wr(vfe, 0x46Cu, 0x7u);
@@ -6402,7 +6400,7 @@ cam_f6d_s5kgm1(void)
 		if ((s0 & 0x100u) != 0u) { break; }
 		cam_wait(1);
 	}
-	cam_wait(1500);
+	cam_wait(1200);
 	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
 
 	for (i = 0; i < slot; i += 4u) {
