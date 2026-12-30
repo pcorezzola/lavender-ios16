@@ -1,0 +1,75 @@
+diff --git a/bsd/dev/lavender_cam.c b/bsd/dev/lavender_cam.c
+index 2f71f80..bff0c76 100644
+--- a/bsd/dev/lavender_cam.c
++++ b/bsd/dev/lavender_cam.c
+@@ -5910,42 +5910,50 @@ cam_f6c_ov13855(void)
+ 			    cam_rd(csid2, 0x90u), cam_rd(csid2, 0x94u),
+ 			    cam_rd(csid2, 0x98u), cam_rd(csid2, 0x9Cu),
+ 			    cam_rd(csid2, 0xA0u), cam_rd(csid2, 0xA4u));
+-			/* Full res0 PLL (4224x3136): 0300=06, 0301=02, 0302=2c, 0303=00, 0307=01, 4837=0e */
+-			(void)cam_i2c_wr8(0x36u, 0x0100u, 0x00u);
+-			(void)cam_i2c_wr8(0x36u, 0x0300u, 0x06u);
+-			(void)cam_i2c_wr8(0x36u, 0x0301u, 0x02u);
+-			(void)cam_i2c_wr8(0x36u, 0x0302u, 0x2Cu);
+-			(void)cam_i2c_wr8(0x36u, 0x0303u, 0x00u);
+-			(void)cam_i2c_wr8(0x36u, 0x0307u, 0x01u);
+-			(void)cam_i2c_wr8(0x36u, 0x4837u, 0x0Eu);
++			/* 1. Clear phy2 IRQs while res1 is LIVE and re-read 8b0..8e8 */
++			for (k = 0; k < 11u; k++) { cam_wr(phy2, 0x858u + 4u * k, 0xFFu); }
++			cam_wr(phy2, 0x828u, 1u);
++			cam_wait(1);
++			cam_wr(phy2, 0x828u, 0u);
++			cam_wait(100);
++			printf("SWEET CAM: F6c: LIVE phy2 8b0..8e8:");
++			for (k = 0x8B0u; k <= 0x8E8u; k += 4u) {
++				printf(" %02x", cam_rd(phy2, k) & 0xFFu);
++			}
++			printf("\n");
++			/* 2. Sweep ALL 4 values of csid2 cc1 phy_sel (bits 21:20 = 0,1,2,3) at res1 + set=14 */
+ 			for (p = 0u; p < 4u; p++) {
++				uint32_t cc1 = (p << 20) | 0x0Fu;
+ 				uint32_t tot, ecc, crc, cst;
+-				(void)cam_i2c_wr8(0x36u, 0x0100u, 0x00u);
+-				cam_wait(10);
+-				cam_csiphy0_start_4lane(phy2, sw_set[p]);
+ 				cam_wr(csid2, 0x10u, 0x7FFFu);
+ 				cam_wait(5);
+ 				cam_wr(csid2, 0x64u, cam_rd(csid2, 0x6Cu));
+ 				cam_wr(csid2, 0x04u, 0x00032103u);
+-				cam_wr(csid2, 0x08u, 0x0020000Fu);
++				cam_wr(csid2, 0x08u, cc1);
+ 				cam_wr(csid2, 0x14u, 0x2Bu);
+ 				cam_wr(csid2, 0x24u, 0x23u);
+-				(void)cam_i2c_wr8(0x36u, 0x0100u, 0x01u);
+-				cam_wait(150);
++				cam_wait(120);
+ 				tot = cam_rd(csid2, 0x98u);
+ 				ecc = cam_rd(csid2, 0x9Cu);
+ 				crc = cam_rd(csid2, 0xA0u);
+ 				cst = cam_rd(csid2, 0x6Cu);
+-				printf("SWEET CAM: F6c: res0 set=%02x tot=%08x ecc=%08x crc=%08x st=%08x phy2 %02x %02x %02x %02x %02x %02x %02x %02x\n",
+-				    sw_set[p], tot, ecc, crc, cst,
+-				    cam_rd(phy2, 0x8B0u) & 0xFFu, cam_rd(phy2, 0x8B4u) & 0xFFu,
+-				    cam_rd(phy2, 0x8B8u) & 0xFFu, cam_rd(phy2, 0x8BCu) & 0xFFu,
+-				    cam_rd(phy2, 0x8C0u) & 0xFFu, cam_rd(phy2, 0x8C4u) & 0xFFu,
+-				    cam_rd(phy2, 0x8C8u) & 0xFFu, cam_rd(phy2, 0x8CCu) & 0xFFu);
++				printf("SWEET CAM: F6c: ps%u cc1=%08x tot=%08x ecc=%08x crc=%08x st=%08x\n",
++				    p, cc1, tot, ecc, crc, cst);
+ 				if (tot != 0u || ecc != 0u || crc != 0u) {
+ 					break;
+ 				}
+ 			}
++			/* 3. Also test per-lane 0x40..0x4c status readback on phy2 */
++			for (k = 0; k < 5u; k++) {
++				uint32_t off = (k == 4u) ? 0x700u : (k * 0x200u);
++				printf("SWEET CAM: F6c: ln%u(%03x) 40=%02x 44=%02x 48=%02x 4c=%02x\n",
++				    k, off,
++				    cam_rd(phy2, off + 0x40u) & 0xFFu,
++				    cam_rd(phy2, off + 0x44u) & 0xFFu,
++				    cam_rd(phy2, off + 0x48u) & 0xFFu,
++				    cam_rd(phy2, off + 0x4Cu) & 0xFFu);
++			}
++			(void)sw_set;
+ 		}
+ 	}
+ 	cam_wait(150);
