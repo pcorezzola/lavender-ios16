@@ -1,7 +1,7 @@
-# Quickstart: the full current build (2026-12-20)
+# Quickstart: the full current build (2026-12-29)
 
 What this gives you on a Redmi Note 7 (lavender): iOS 16.7.16 with USB network + ssh, touch, GPU rendering (Metal plug-in), the real
-brightness slider, eMMC at HS200 and the Gold cores at 1.1 GHz. Not working: audio, Wi-Fi, Bluetooth, camera (see `README.md`).
+brightness slider, eMMC at HS200 and the Gold cores at 1.1 GHz. Ringtones and alerts play on the speaker once the plug-in in `userland/audio` is installed. Not working: Wi-Fi, Bluetooth, camera (see `README.md`).
 Everything below is on `main`; nothing else is needed from other branches.
 
 ## 1. Kernel (GitHub Actions)
