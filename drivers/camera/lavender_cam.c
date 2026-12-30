@@ -6428,7 +6428,7 @@ cam_f6d_s5kgm1(void)
 	flush_dcache64((addr64_t)va, (unsigned)buf_sz, 0);
 
 	if (no0 >= 3000000u) {
-		cam_f4_dump_bayer_ex("gm1_12m", va, w, h, 0u, 0u, 320u, 240u, 24u, 24u);
+		cam_f4_dump_bayer_ex("gm1_12m", va, w, h, 0u, 0u, 320u, 240u, 2u, 2u);
 	}
 out_clk:
 	cam_branch_off(0x3744u);
