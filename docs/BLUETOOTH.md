@@ -97,6 +97,13 @@ tools/bt-phone-setup.sh bluetool out/BlueTool         # keeps Apple's as BlueToo
 
 It logs what it is asked in `/var/tmp/bluetool-stub.log`. `restore` puts Apple's binary back.
 
+### Settings has no Bluetooth row
+
+iOS caches what the device can do (`com.apple.MobileGestalt.plist`). A cache written
+before the phone had a Bluetooth node leaves Settings without the Bluetooth row even
+though `bluetoothd` works. `tools/bt-phone-setup.sh apply` renames it to
+`*.before-bt`; iOS writes a new one at the next boot. Verified 2026-12-30.
+
 ## Checking
 
 In the live log ([SSH.md](SSH.md) for access):

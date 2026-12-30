@@ -4,7 +4,8 @@
 # after the root image is flashed again. Takes effect after a reboot.
 #
 #   tools/bt-phone-setup.sh status    show the current environment of bluetoothd
-#   tools/bt-phone-setup.sh apply     back the plist up and add the two variables
+#   tools/bt-phone-setup.sh apply     back the plist up, add the two variables and
+#                                     set the MobileGestalt cache aside
 #   tools/bt-phone-setup.sh bluetool FILE  install the BlueTool stand-in
 #                                     (userland/bluetooth/build.sh builds it)
 #   tools/bt-phone-setup.sh restore   put the plist and BlueTool back
@@ -55,6 +56,9 @@ EOF
 }
 
 TOOL=/usr/sbin/BlueTool
+# MobileGestalt's cached answers. One made before there was a Bluetooth node
+# keeps Settings without a Bluetooth row; iOS writes a new one at boot.
+GESTALT=/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist
 
 fetch() { phone "cat $PLIST" > "$TMP/current.plist"; }
 
@@ -67,13 +71,16 @@ status)
 apply)
 	fetch
 	if edit_plist show "$TMP/current.plist" | grep -q 'BT_CHIP='; then
-		echo "already applied; nothing changed"
-		exit 0
+		echo "bluetoothd environment already applied"
+	else
+		phone "[ -e $BACKUP ] || cp -p $PLIST $BACKUP"
+		edit_plist add "$TMP/current.plist" "$TMP/new.plist"
+		install_plist "$TMP/new.plist"
+		echo "bluetoothd environment applied"
 	fi
-	phone "[ -e $BACKUP ] || cp -p $PLIST $BACKUP"
-	edit_plist add "$TMP/current.plist" "$TMP/new.plist"
-	install_plist "$TMP/new.plist"
-	echo "applied; reboot the phone"
+	# Only once: a cache made after this already knows about Bluetooth.
+	phone "if [ -e $GESTALT ] && [ ! -e $GESTALT.before-bt ]; then mv $GESTALT $GESTALT.before-bt; sync; echo 'gestalt cache set aside'; fi"
+	echo "reboot the phone"
 	;;
 bluetool)
 	[ -s "${2:-}" ] || { echo "usage: $0 bluetool FILE" >&2; exit 2; }
@@ -88,6 +95,7 @@ restore)
 	phone "[ -s $BACKUP ]" || { echo "no backup at $BACKUP on the phone" >&2; exit 1; }
 	phone "cat $BACKUP" > "$TMP/backup.plist"
 	install_plist "$TMP/backup.plist"
+	phone "if [ -s $GESTALT.before-bt ]; then mv $GESTALT.before-bt $GESTALT; sync; fi"
 	echo "restored; reboot the phone"
 	;;
 *)
