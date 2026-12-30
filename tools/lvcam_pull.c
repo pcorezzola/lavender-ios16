@@ -6,12 +6,14 @@
  * receiver (work/cam/lvcam_recv.py) with a 28-byte "LVC1" header.
  *
  * Usage:
- *   lvcam_pull [-m 0|1|2] [-t 0|2] [-e exp] [-g again] [-o out.raw | -h host -p port]
+ *   lvcam_pull [-m 0|1|2|3|4] [-t 0|2] [-e exp] [-g again] [-o out.raw | -h host -p port]
  *
  * Modes:
- *   0 = 640x480   (384,000 B)
- *   1 = 1296x972  (1,578,528 B, stride 1624)
- *   2 = 2592x1944 (6,298,560 B, 5 MP @ ~15 fps)
+ *   0 = S5K5E8  640x480   (rear aux,  GRBG,   384,000 B)
+ *   1 = S5K5E8  1296x972  (rear aux,  GRBG, 1,578,528 B, stride 1624)
+ *   2 = S5K5E8  2592x1944 (rear aux,  GRBG, 6,298,560 B, 5 MP @ ~15 fps)
+ *   3 = S5KGM1  1280x720  (rear main, GRBG, 1,152,000 B, 4-lane phy1->csid0)
+ *   4 = OV13855 2112x1568 (front,     BGGR, 4,139,520 B, 4-lane phy2->csid2)
  */
 
 #include <arpa/inet.h>
@@ -100,7 +102,7 @@ main(int argc, char **argv)
 		case 'h': host = optarg; break;
 		case 'p': port = atoi(optarg); break;
 		default:
-			fprintf(stderr, "usage: %s [-m 0|1|2] [-t 0|2] [-e exp] "
+			fprintf(stderr, "usage: %s [-m 0|1|2|3|4] [-t 0|2] [-e exp] "
 			    "[-g again] [-o file.raw | -h host -p port]\n", argv[0]);
 			return 2;
 		}
@@ -121,10 +123,11 @@ main(int argc, char **argv)
 		close(cam_fd);
 		return 1;
 	}
-	fprintf(stderr, "lvcam: seq=%u mode=%u %ux%u stride=%u bytes=%u "
+	fprintf(stderr, "lvcam: seq=%u mode=%u %ux%u fmt=%s stride=%u bytes=%u "
 	    "luma=%u again=0x%x ecc=%u crc=%u bus=0x%x flags=0x%x\n",
-	    info.seq, info.mode, info.width, info.height, info.stride,
-	    info.frame_bytes, info.luma, info.again, info.csid_ecc,
+	    info.seq, info.mode, info.width, info.height,
+	    info.format == LVCAM_FMT_RAW10_BGGR ? "BGGR" : "GRBG",
+	    info.stride, info.frame_bytes, info.luma, info.again, info.csid_ecc,
 	    info.csid_crc, info.vfe_bus, info.flags);
 
 	buf = (uint8_t *)malloc(info.frame_bytes);

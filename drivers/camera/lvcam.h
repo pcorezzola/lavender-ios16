@@ -8,14 +8,17 @@
 #include <stdint.h>
 #include <sys/ioccom.h>
 
-#define LVCAM_MODE_640x480   0u
-#define LVCAM_MODE_1296x972  1u
-#define LVCAM_MODE_2592x1944 2u
+#define LVCAM_MODE_640x480           0u /* S5K5E8 rear aux  (GRBG) */
+#define LVCAM_MODE_1296x972          1u /* S5K5E8 rear aux  (GRBG) */
+#define LVCAM_MODE_2592x1944         2u /* S5K5E8 rear aux  (GRBG) */
+#define LVCAM_MODE_S5KGM1_1280x720   3u /* S5KGM1 rear main (GRBG) */
+#define LVCAM_MODE_OV13855_2112x1568 4u /* OV13855 front    (BGGR) */
 
 #define LVCAM_FLAG_HAS_FRAME (1u << 0)
 #define LVCAM_FLAG_OVERFLOW  (1u << 2)
 
 #define LVCAM_FMT_RAW10_GRBG 0u
+#define LVCAM_FMT_RAW10_BGGR 1u
 
 struct lvcam_info {
 	uint32_t width;
