@@ -6704,6 +6704,17 @@ lvcam_dev_capture_s5kgm1(const struct lvcam_capture_req *req)
 	bus_err = cam_rd(vfe, 0xC94u);
 	ecc = cam_rd(csid0, 0x9Cu);
 	crc = cam_rd(csid0, 0xA0u);
+	{
+		uint32_t ctot = cam_rd(csid0, 0x98u), cst = cam_rd(csid0, 0x6Cu);
+		uint32_t is0 = cam_rd(ispif, CAM_ISPIF_VFE0_STAT0);
+		uint32_t ir0 = cam_rd(ispif, CAM_ISPIF_VFE0_RDISTAT0);
+		uint32_t no0 = 0, ns0 = 0;
+		for (i = 0u; i < slot; i += 4u) {
+			if (*(volatile uint32_t *)(g_lvcam_va + i) == 0xA5A5A5A5u) { ns0++; } else { no0++; }
+		}
+		printf("SWEET CAM: /dev/lvcam S5KGM1 csid0 tot=%08x st=%08x ispif=%08x/%08x p0=%u/%u cb=%u\n",
+		    ctot, cst, is0, ir0, no0, ns0, cam_smmu_cb);
+	}
 
 	(void)cam_i2c_wr16(0x10u, 0x0100u, 0x0000u);
 	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFCFFu);
@@ -6973,6 +6984,21 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
 	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFDFFu);
 
 	(void)cam_i2c_wr8(0x36u, 0x0100u, 0x01u);
+	/* Re-lock CSIPHY2/CSID2 after sensor exits standby (matches verified 1106). */
+	cam_wr(camss, 0x128u, 2u);
+	cam_csiphy0_start_4lane(phy2, 0x14u);
+	cam_wr(csid2, 0x10u, 0x7FFFu);
+	for (i = 0; i < 100u; i++) {
+		if (cam_rd(csid2, 0x6Cu) & (1u << 11)) { break; }
+		cam_wait(1);
+	}
+	cam_wr(csid2, 0x64u, cam_rd(csid2, 0x6Cu));
+	cam_wr(csid2, 0x04u, 0x00032103u);
+	cam_wr(csid2, 0x08u, 0x0004000Fu);
+	cam_wr(csid2, 0x14u, 0x2Bu);
+	cam_wr(csid2, 0x24u, 0x23u);
+	cam_wr(vfe, 0x64u, 0xFFFFFFFFu);
+	cam_wr(vfe, 0x68u, 0xFFFFFFFFu);
 	for (i = 0; i < 400u; i++) {
 		s0 = cam_rd(vfe, 0x6Cu);
 		s1 = cam_rd(vfe, 0x70u);
@@ -6985,6 +7011,17 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
 	bus_err = cam_rd(vfe, 0xC94u);
 	ecc = cam_rd(csid2, 0x9Cu);
 	crc = cam_rd(csid2, 0xA0u);
+	{
+		uint32_t ctot = cam_rd(csid2, 0x98u), cst = cam_rd(csid2, 0x6Cu);
+		uint32_t is0 = cam_rd(ispif, CAM_ISPIF_VFE0_STAT0);
+		uint32_t ir0 = cam_rd(ispif, CAM_ISPIF_VFE0_RDISTAT0);
+		uint32_t no0 = 0, ns0 = 0;
+		for (i = 0u; i < slot; i += 4u) {
+			if (*(volatile uint32_t *)(g_lvcam_va + i) == 0xA5A5A5A5u) { ns0++; } else { no0++; }
+		}
+		printf("SWEET CAM: /dev/lvcam OV13855 csid2 tot=%08x st=%08x ispif=%08x/%08x p0=%u/%u cb=%u\n",
+		    ctot, cst, is0, ir0, no0, ns0, cam_smmu_cb);
+	}
 
 	(void)cam_i2c_wr8(0x36u, 0x0100u, 0x00u);
 	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFCFFu);
