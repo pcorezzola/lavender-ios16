@@ -228,7 +228,34 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
     product_props = d22ap_product(product_adt) if product_adt is not None else d22ap_product()
     if product_props:
         product_props = [(k, cstr('sRGB') if k == 'artwork-display-gamut' else v) for k, v in product_props]
-    product = [node('product', [ph()] + product_props)] if product_props else []
+        product = [node('product', [ph()] + product_props)]
+    else:
+        # 1154: fallback /product node when d22ap.adt is absent so MobileGestalt
+        # reports camera + flash capabilities to mediaserverd, SpringBoard, and Camera.app.
+        product = [node('product', [
+            ph(),
+            ('camera-rear', u32(1)),
+            ('camera-front', u32(1)),
+            ('camera-flash', u32(1)),
+            ('rear-facing-camera', u32(1)),
+            ('front-facing-camera', u32(1)),
+            ('still-camera', u32(1)),
+            ('video-camera', u32(1)),
+            ('auto-focus-camera', u32(1)),
+            ('flashlight', u32(1)),
+        ], [
+            node('camera', [
+                ph(),
+                ('camera-rear', u32(1)),
+                ('camera-front', u32(1)),
+                ('camera-flash', u32(1)),
+                ('rear-facing-camera', u32(1)),
+                ('front-facing-camera', u32(1)),
+                ('still-camera', u32(1)),
+                ('video-camera', u32(1)),
+                ('auto-focus-camera', u32(1)),
+            ]),
+        ])]
 
     return node('device-tree', [
         ph(),
