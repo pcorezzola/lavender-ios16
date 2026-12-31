@@ -1,0 +1,19 @@
+From: port_ios lavender
+Subject: [PATCH 1141] lavender: return 1 for AppleH10CamInUserClient boolean queries sel=5 and sel=61
+
+Disassembly of /usr/sbin/applecamerad shows both sel=5 (0x1000442a4) and
+sel=61 (0x100046784) check (ret == 0 && scalarOutput[0] == 1).
+
+---
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -349,5 +349,8 @@
+ 				args->scalarOutput[i] = 0;
+ 			}
++			if (selector == 5u || selector == 61u) {
++				args->scalarOutput[0] = 1;
++			}
+ 		}
+ 		if (args && args->structureOutput && args->structureOutputSize > 0) {
+ 			bzero(args->structureOutput, args->structureOutputSize);
