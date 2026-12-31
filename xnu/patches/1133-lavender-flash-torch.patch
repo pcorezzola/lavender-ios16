@@ -1,0 +1,76 @@
+From: port_ios lavender
+Subject: [PATCH 1133] lavender: allow PM660L flash/torch LED (0xD340..0xD34C) via shared SPMI lock
+
+Extends sweet_spmi_lavender_write() to permit the PM660L Flash LED v2
+control registers (SID 3, 0xD340..0xD34C) under the shared SPMI arbiter
+lock (0801), and adds lavender_flash_set_torch() verified on hardware
+(lvcam=20, 3 s pulse at ITARGET=0x04 <= 50 mA/ch, rt_sts=0xD0, clean off).
+
+---
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -303,8 +303,11 @@
+ 
+ 	/* 0999: and SID 0 0x88F, the PM660 restart reason */
+ 	bool pon_reason = sid == 0 && addr == 0x88fu;
++	/* 1133: and SID 3 0xD340..0xD34C, PM660L flash/torch LED control */
++	bool flash_led = sid == 3 && (addr >> 8) == 0xd3u &&
++	    (addr & 0xffu) >= 0x40u && (addr & 0xffu) <= 0x4cu;
+ 
+-	if (lsp_init() != 0 || (!pon_reason && (sid != 3 || (addr >> 8) != 0xf0))) {
++	if (lsp_init() != 0 || (!pon_reason && !flash_led && (sid != 3 || (addr >> 8) != 0xf0))) {
+ 		return -1;
+ 	}
+ 	uint8_t lo = (uint8_t)(addr & 0xffu);
+@@ -313,7 +316,7 @@
+ 	    lo == 0xb2u || lo == 0xb3u || lo == 0xb4u || lo == 0xb5u ||
+ 	    lo == 0xb6u || lo == 0xc0u || lo == 0xc1u || lo == 0xc3u ||
+ 	    addr == 0xf146u;
+-	if (!allowed && !pon_reason) {
++	if (!allowed && !pon_reason && !flash_led) {
+ 		return -1;
+ 	}
+ 	IOLockLock(lsp_lock);
+@@ -350,4 +353,41 @@
+ 	return -1;
+ }
+ 
++/*
++ * 1133: PM660L Flash LED v2 torch helper (qcom,qpnp-flash-led-v2, SID 3,
++ * base 0xD300). Verified on lavender hardware with ITARGET=0x04 (<=50 mA/ch
++ * at 12.5 mA/step) on led_switch_0 (ch0 + ch1, mask 0x03). Goes through
++ * sweet_spmi_lavender_write(), which holds the shared SPMI arbiter lock (0801).
++ */
++int lavender_flash_set_torch(int on, uint8_t itarget);
++
++int
++lavender_flash_set_torch(int on, uint8_t itarget)
++{
++	const unsigned sid = 3u;
++	const unsigned base = 0xd300u;
++	int err = 0;
++
++	if (!on) {
++		err |= sweet_spmi_lavender_write(sid, base | 0x4cu, 0x00u);
++		err |= sweet_spmi_lavender_write(sid, base | 0x46u, 0x00u);
++		return err;
++	}
++	if (itarget == 0u) {
++		itarget = 0x04u;        /* <=50 mA/ch default */
++	}
++	if (itarget > 0x08u) {
++		itarget = 0x08u;        /* conservative torch cap (<=100 mA/ch) */
++	}
++	err |= sweet_spmi_lavender_write(sid, base | 0x40u, 0x00u); /* TIMER0 off */
++	err |= sweet_spmi_lavender_write(sid, base | 0x41u, 0x00u); /* TIMER1 off */
++	err |= sweet_spmi_lavender_write(sid, base | 0x43u, itarget); /* ITARGET0 */
++	err |= sweet_spmi_lavender_write(sid, base | 0x44u, itarget); /* ITARGET1 */
++	err |= sweet_spmi_lavender_write(sid, base | 0x49u, 0x01u); /* SW strobe0 */
++	err |= sweet_spmi_lavender_write(sid, base | 0x4au, 0x01u); /* SW strobe1 */
++	err |= sweet_spmi_lavender_write(sid, base | 0x4cu, 0x03u); /* CHAN_EN ch0+ch1 */
++	err |= sweet_spmi_lavender_write(sid, base | 0x46u, 0x80u); /* MODULE_EN */
++	return err;
++}
++
+ #endif /* ARM64_BOARD_CONFIG_LAVENDER */

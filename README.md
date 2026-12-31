@@ -39,6 +39,7 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | ✅ | **Sound** | Ringtones and alerts play on the speaker |
 | ✅ | **Screen brightness** | With the usual iOS slider |
 | ✅ | **Battery level** | iOS gets the real charge of the battery |
+| ✅ | **Flash / torch LED** | Kernel control verified on the phone (not wired to iOS Control Center yet) |
 | ✅ | **USB connection** | To control the phone from a computer |
 
 ## What is missing
