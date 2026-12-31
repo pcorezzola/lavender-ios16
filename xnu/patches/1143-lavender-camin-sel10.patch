@@ -1,0 +1,53 @@
+From: port_ios lavender
+Subject: [PATCH 1143] lavender: handle AppleH10CamInUserClient sel=10 sCIspCmdConfigGet
+
+From /usr/sbin/applecamerad disassembly (0x100043f3c / 0x100043ba0):
+sel=10 takes (user_va, size, flags, timeout). Command 0x03
+(sCIspCmdConfigGet) reads maxChannels at +0x08 and timeStampFrequency
+at +0x0c. Reply with 3 channels and 24 MHz.
+
+Also sets byte[0x14] = 1 (useCTRR) in sel=15's 24-byte struct output.
+
+---
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -340,6 +340,28 @@
+ 			    nw > 4 ? w[4] : 0u, nw > 5 ? w[5] : 0u);
+ 		}
+ 	}
++	if (selector == 10u && args && args->scalarInputCount >= 2u) {
++		user_addr_t uaddr = (user_addr_t)args->scalarInput[0];
++		uint32_t sz = (uint32_t)args->scalarInput[1];
++		if (uaddr != 0 && sz >= 16u && sz <= 256u) {
++			uint8_t buf[256];
++			bzero(buf, sizeof(buf));
++			if (copyin(uaddr, buf, sz) == 0) {
++				uint16_t cmd = 0;
++				bcopy(buf + 4, &cmd, sizeof(cmd));
++				IOLog("SWEET CAMIN: sel=10 cmd=%#x sz=%u\n", (unsigned)cmd, sz);
++				if (cmd == 0x03u) {
++					uint32_t ch = 3u;
++					uint32_t freq = 24000000u;
++					bcopy(&ch, buf + 8, sizeof(ch));
++					bcopy(&freq, buf + 12, sizeof(freq));
++					(void)copyout(buf, uaddr, sz);
++					IOLog("SWEET CAMIN: sel=10 ConfigGet -> ch=%u freq=%u\n", ch, freq);
++				}
++			}
++		}
++		return kIOReturnSuccess;
++	}
+ 	bool ack = (g_camin_mode >= 2u) ||
+ 	    selector == 3u || selector == 4u || selector == 5u ||
+ 	    selector == 7u || selector == 15u || selector == 38u ||
+@@ -355,6 +375,9 @@
+ 		}
+ 		if (args && args->structureOutput && args->structureOutputSize > 0) {
+ 			bzero(args->structureOutput, args->structureOutputSize);
++			if (selector == 15u && args->structureOutputSize >= 21u) {
++				((uint8_t *)args->structureOutput)[0x14] = 1u; /* useCTRR */
++			}
+ 		}
+ 		if (do_log) {
+ 		IOLog("SWEET CAMIN: sel=%u -> kIOReturnSuccess\n", selector);
