@@ -1180,22 +1180,37 @@ cam_smmu_impl_defs(void)
 static void
 cam_smmu_vfe_translate(void)
 {
-	static const uint32_t sids[] = { 0x000u, 0xc00u, 0xc01u, 0xc02u, 0xc03u };
+	/* 1146: only map VFE stream IDs 0xc00..0xc03. 0x000 hits SMR0
+	 * (80000000/00000000), which is the bootloader's MDP/display stream;
+	 * hijacking it or halting the shared MMSS SMMU via 0x6000 bit 2
+	 * kills display scanout (leaving only ~2 top rows beside the notch). */
+	static const uint32_t sids[] = { 0xc00u, 0xc01u, 0xc02u, 0xc03u };
 	uint32_t idr0, idr1, idr2, nsmr, ncb, gfsr, g0, g1, g2, smr;
-	uint32_t mask, id, sctl[24], scr0;
+	uint32_t mask, id, sctl[24], scr0, smr0, s2cr0;
 	vm_offset_t ptva = 0, cb;
 	uint64_t ptpa = 0;
 	ppnum_t pn;
 	unsigned i, n, slot, c;
-	int found;
+	int found, mdp_live;
 
-	/* 1037: stock order: device reset state, then the attach-impl-defs,
-	 * then the context bank. */
-	cam_smmu_impl_defs();
+	if (cam_smmu_cb != 0) {
+		return;
+	}
+	smr0 = cam_rd(smmu_mmss, CAM_SMMU_SMR(0));
+	s2cr0 = cam_rd(smmu_mmss, CAM_SMMU_S2CR(0));
+	mdp_live = ((smr0 & 0x80000000u) != 0 && s2cr0 == 0u);
+	if (!mdp_live) {
+		/* 1037: stock order: device reset state, then the attach-impl-defs,
+		 * then the context bank. */
+		cam_smmu_impl_defs();
+	} else {
+		printf("SWEET CAM: smmu: smr0 %08x/%08x active (MDP live), "
+		    "skipping impl-defs/halt\n", smr0, s2cr0);
+	}
 	scr0 = cam_rd(smmu_mmss, CAM_SMMU_SCR0);
 	printf("SWEET CAM: smmu: scr0 %08x (clientpd %u usfcfg %u)\n",
 	    scr0, scr0 & 1u, (scr0 >> 10) & 1u);
-	if ((scr0 & 0x36u) != 0x36u) {
+	if (!mdp_live && (scr0 & 0x36u) != 0x36u) {
 		cam_wr(smmu_mmss, CAM_SMMU_SCR0, scr0 | 0x36u);
 		printf("SWEET CAM: smmu: scr0 after %08x (fault report bits)\n",
 		    cam_rd(smmu_mmss, CAM_SMMU_SCR0));
@@ -1312,8 +1327,9 @@ cam_smmu_vfe_translate(void)
 	    cam_rd(cb, CAM_SMMU_CB_MAIR0), cam_rd(cb, CAM_SMMU_CB_SCTLR),
 	    cam_rd(cb, CAM_SMMU_CB_FSR));
 	/* 1036: ATOS under the SMMU local halt (arm_smmu_verify_fault:
-	 * IMPL_DEF1 micro_mmu_ctrl at +0x6000, halt req bit2, idle bit3). */
-	{
+	 * IMPL_DEF1 micro_mmu_ctrl at +0x6000, halt req bit2, idle bit3).
+	 * 1146: skip when MDP/display is live so we never halt scanout. */
+	if (!mdp_live) {
 		uint32_t atsr = 0, parlo, parhi, def1, def1b;
 
 		def1 = cam_rd(smmu_mmss, 0x6000u);
@@ -1354,6 +1370,11 @@ cam_smmu_vfe_translate(void)
 			}
 			mask = (smr >> 16) & 0x7fffu;
 			if ((((smr & 0x7fffu) ^ id) & ~mask) != 0) {
+				continue;
+			}
+			if (n == 0 && mdp_live) {
+				printf("SWEET CAM: smmu: sid %04x skip smr0 "
+				    "(MDP live)\n", id);
 				continue;
 			}
 			cam_wr(smmu_mmss, CAM_SMMU_S2CR(n), slot);
