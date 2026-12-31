@@ -148,7 +148,8 @@ To get back to TWRP, flash `twrp-3.7.0_9-0-lavender.img` to `recovery` from fast
 
 ## Restarting a running iOS into fastboot
 
-Status: built, **not yet tested on a phone**.
+Status: verified once on 2026-12-30 (iOS to fastboot in 56 s). With `0609` alone the phone booted iOS
+again: `0999` is needed.
 
 With kernel patch `0609`, `lavreboot` (built by `userland/reboot/build.sh`, copied by
 hand to `/usr/local/bin/lavreboot` on the phone) restarts into fastboot. From the PC:
