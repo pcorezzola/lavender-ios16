@@ -5865,6 +5865,11 @@ santoni_sdhci_init(void)
 		extern int lavender_audio_probe(void);
 		(void)lavender_audio_probe();
 	}
+	/* 1134: /dev/lvcam + CAMSS probe (boot-arg lvcam=N). */
+	{
+		extern int lavender_cam_probe(void);
+		(void)lavender_cam_probe();
+	}
 #endif
 #if defined(ARM64_BOARD_CONFIG_WHYRED) || defined(ARM64_BOARD_CONFIG_LAVENDER)
 	/* Boot-arg sweetouchi2c=1: does the touch controller answer at all? */
