@@ -1,0 +1,22 @@
+From: port_ios lavender
+Subject: [PATCH 1138] lavender: return kIOReturnSuccess for AppleH10CamInUserClient sel 3/4
+
+applecamerad opens AppleH10CamIn (type=42) and calls sel=3 (scIn=1, a0=0)
+then sel=4 (close) when sel=3 returns kIOReturnUnsupported. Returning
+kIOReturnSuccess for sel=3 and sel=4 advances the handshake so live.txt
+logs the next selectors applecamerad sends.
+
+---
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -324,5 +324,9 @@
+ 	    (args && args->scalarInputCount > 0) ? args->scalarInput[0] : 0ull,
+ 	    (args && args->scalarInputCount > 1) ? args->scalarInput[1] : 0ull);
++	if (selector == 3u || selector == 4u) {
++		IOLog("SWEET CAMIN: sel=%u -> kIOReturnSuccess\n", selector);
++		return kIOReturnSuccess;
++	}
+ 	return kIOReturnUnsupported;
+ }
+ 
