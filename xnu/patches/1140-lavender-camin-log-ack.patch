@@ -1,0 +1,61 @@
+From: port_ios lavender
+Subject: [PATCH 1140] lavender: log AppleH10CamInUserClient stIn words and ack selectors under lavcamin=2
+
+When boot-arg lavcamin=2 is set, logs the first 24 bytes of structureInput
+and returns kIOReturnSuccess with zeroed outputs (rate-limited after 120
+calls) so one boot reveals the full applecamerad startup handshake.
+
+---
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -316,6 +316,14 @@
+     IOExternalMethodDispatch * /* dispatch */,
+     OSObject * /* target */, void * /* reference */)
+ {
++	static uint32_t g_camin_mode = 0;
++	static uint32_t g_camin_logs = 0;
++	if (g_camin_mode == 0) {
++		(void)PE_parse_boot_argn("lavcamin", &g_camin_mode, sizeof(g_camin_mode));
++	}
++	bool do_log = (g_camin_logs < 120u);
++	if (do_log) {
++		g_camin_logs++;
+ 	IOLog("SWEET CAMIN: sel=%u scIn=%u stIn=%u scOut=%u stOut=%u a0=%#llx a1=%#llx a2=%#llx\n",
+ 	    selector,
+ 	    args ? args->scalarInputCount : 0u,
+@@ -325,18 +329,32 @@
+ 	    (args && args->scalarInputCount > 0) ? args->scalarInput[0] : 0ull,
+ 	    (args && args->scalarInputCount > 1) ? args->scalarInput[1] : 0ull,
+ 	    (args && args->scalarInputCount > 2) ? args->scalarInput[2] : 0ull);
++		if (args && args->structureInput && args->structureInputSize >= 4) {
++			const uint32_t *w = (const uint32_t *)args->structureInput;
++			uint32_t nw = args->structureInputSize / 4u;
++			IOLog("SWEET CAMIN:   stIn[0..]= %08x %08x %08x %08x %08x %08x\n",
++			    nw > 0 ? w[0] : 0u, nw > 1 ? w[1] : 0u,
++			    nw > 2 ? w[2] : 0u, nw > 3 ? w[3] : 0u,
++			    nw > 4 ? w[4] : 0u, nw > 5 ? w[5] : 0u);
++		}
++	}
+-	if (selector == 3u || selector == 4u || selector == 5u ||
++	bool ack = (g_camin_mode >= 2u) ||
++	    selector == 3u || selector == 4u || selector == 5u ||
+ 	    selector == 7u || selector == 15u || selector == 38u ||
+-	    selector == 61u) {
++	    selector == 43u || selector == 44u || selector == 55u ||
++	    selector == 61u;
++	if (ack) {
+ 		if (args && args->scalarOutput && args->scalarOutputCount > 0) {
+ 			for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 				args->scalarOutput[i] = 0;
+ 			}
+ 		}
+ 		if (args && args->structureOutput && args->structureOutputSize > 0) {
+ 			bzero(args->structureOutput, args->structureOutputSize);
+ 		}
++		if (do_log) {
+ 		IOLog("SWEET CAMIN: sel=%u -> kIOReturnSuccess\n", selector);
++		}
+ 		return kIOReturnSuccess;
+ 	}
+ 	return kIOReturnUnsupported;
