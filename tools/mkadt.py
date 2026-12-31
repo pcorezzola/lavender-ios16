@@ -203,7 +203,10 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
         node('isp', [
             ph(),
             ('device_type', cstr('isp')),
-            ('compatible', cstr('isp,h10') + cstr('apple,h10isp')),
+            ('compatible', cstr('isp,t8015') + cstr('isp,s5l8960x')),
+            ('camera-front', u32(1)),
+            ('camera-rear', u32(1)),
+            ('sensor-type', u32(0xa2)),
         ])])
 
     fbcon = node('sweet-fbcon', [
