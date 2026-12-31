@@ -290,7 +290,7 @@ diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
  			    STREAM_PORT, ASM_DATA_CMD_WRITE_V2, wr,
  			    sizeof(wr), audio_dev_token)) {
  				break;
-@@ -3925,6 +4057,639 @@
+@@ -3925,6 +4057,643 @@
  	    "48kHz S16LE stereo)\n", audio_cmajor);
  }
  
@@ -398,7 +398,11 @@ diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
 +	mic_an(0x01da, 0xff, 0x0f);     /* ANALOG_PERPH_RESET_CTL3 */
 +	mic_an(0x0165, 0xff, 0x4c);     /* TX_1_2_OPAMP_BIAS */
 +	mic_an(0x0146, 0x30, 0x30);     /* MASTER_BIAS_CTL */
-+	/* LPASS digital codec clocks */
++	/* LPASS digital codec clocks. Without its master clock (0584 turns it on) an access stops the machine: say so first. */
++	if (mic_verbose) {
++		printf("SWEET AUDIO: MIC about to touch the LPASS digital codec\n");
++		audio_wait(1000);
++	}
 +	mic_dig(0x028, 0x03, 0x03);     /* CLK_PDM_CTL */
 +	mic_dig(0x0a4, 0x01, 0x01);     /* TOP_CTL: MCLK is 9.6 MHz */
 +	mic_dig(0x024, 0x01, 0x01);     /* CLK_MCLK_CTL */
@@ -930,7 +934,7 @@ diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
  /* Read-modify-write one PM660L analog register (the SPMI helper whitelists
   * only the speaker path). */
  static int
-@@ -4342,6 +5107,14 @@
+@@ -4342,6 +5111,14 @@
  					l3[pg] = (tone_pa_early +
  					    ((uint64_t)pg << 12)) | 0x643ULL;
  				}
@@ -945,7 +949,7 @@ diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
  				flush_dcache64(l2_pa, 4096, TRUE);
  				flush_dcache64(l3_pa, 4096, TRUE);
  			}
-@@ -5263,6 +6036,9 @@
+@@ -5263,6 +6040,9 @@
  		lavender_audio_dev_register();
  		audio_max98937_dump("post-tone");
  	}
@@ -955,7 +959,7 @@ diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
  
  	printf("SWEET AUDIO: probe done (lavaud=%u)\n", audio_step);
  }
-@@ -5288,6 +6064,7 @@
+@@ -5288,6 +6068,7 @@
  	audio_probe = probe != 0;
  	(void)PE_parse_boot_argn("lavaudchime", &chime, sizeof(chime));
  	audio_chime = chime != 0;

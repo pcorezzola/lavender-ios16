@@ -4,8 +4,8 @@
  * Based on RedwoodAudio (HackiOS, by way of the ios-topaz port; see CREDITS). What is different here:
  * the kernel's /dev/lavender-audio blocks until the DSP has taken what was written, so the HAL's
  * real-time thread only fills a ring and a thread of ours empties it into the device; both channels are
- * mixed to one, because the phone has one speaker; there is no motor and no microphone driver (the
- * devices "Actuator" and "Codec" are there because the virtual audio device wants them, and silent).
+ * mixed to one, because the phone has one speaker; there is no motor (the device "Actuator" is there
+ * because the virtual audio device wants it, and silent); the microphone is /dev/lavender-mic.
  *
  * Audio devices reach the audio server's hardware layer (the "HAL" of CoreAudio, inside
  * mediaserverd) in two ways: kernel drivers through IOAudio2 -- that is how an iPhone's own
@@ -29,7 +29,8 @@
  *               mandatory companion of the default one in the iPhone X's routing tables) whose
  *               only port is this input; without it everything stays on the null port.
  *   "Actuator"  one output of one channel: the iPhone's Taptic Engine; what is played there is dropped
- *   "Codec"     one input of one channel: the built-in microphone's; silent
+ *   "Codec"     one input of one channel: the built-in microphone's (from /dev/lavender-mic, see
+ *               hear(); silent with a kernel that has none)
  *
  * CoreAudio's own null device ("Null_Device", described in the framework's Info.plist, playing
  * into nowhere) stays as it is: it is the only device the virtual audio device takes while it
@@ -70,6 +71,10 @@
 #define LAV_AUDIO_CHANNELS      2
 #define LAV_AUDIO_FRAME         4       /* bytes */
 #define LAV_CHUNK               4096    /* frames of one write: 16 KiB, the kernel's buffer */
+#define LAV_MIC_DEVICE          "/dev/lavender-mic"
+#define LAV_MIC_CHUNK           1024    /* frames of one read: the kernel's buffer, 21 ms */
+#define LAV_MIC_RING            16384   /* frames, a power of two: 0.34 s */
+#define LAV_MIC_AHEAD           2048    /* frames kept back before the first are given out: 43 ms */
 #define LAV_RING                32768   /* frames, a power of two: 0.68 s */
 #define LAV_QUIET               9600    /* frames of silence (0.2 s) after which none is sent */
 /* how many buffers the kernel gives the DSP ahead; a kernel without it (0404) sends one at a time */
@@ -399,6 +404,96 @@ speaker_write(const int16_t *samples, UInt32 frames)
 	}
 }
 
+/*
+ * The way from the microphone. The kernel's device powers it while it is open, so it is open only while somebody does
+ * I/O on "Codec". hear() waits in read() and keeps the left channel, the main microphone; the HAL's I/O thread takes
+ * frames out of the ring and never waits: when there are none it gets silence.
+ */
+static int16_t mic_ring[LAV_MIC_RING];
+static atomic_uint mic_in, mic_out;     /* frames ever put in and taken out */
+static atomic_bool mic_wanted;
+static atomic_int mic_peak;
+static atomic_uint mic_missing;         /* frames given out as silence once sound had begun */
+static bool mic_flowing;                /* the I/O thread's */
+static pthread_t mic_thread;
+static dispatch_semaphore_t mic_start;
+
+static void *
+hear(__unused void *arg)
+{
+	static int16_t chunk[LAV_MIC_CHUNK * 2];
+
+	pthread_setname_np("LavenderAudio microphone");
+	for (;;) {
+		unsigned long long frames = 0;
+		int fd, failed = 0;
+
+		dispatch_semaphore_wait(mic_start, DISPATCH_TIME_FOREVER);
+		if (!atomic_load(&mic_wanted)) {
+			continue;
+		}
+		fd = open(LAV_MIC_DEVICE, O_RDONLY);
+		if (fd < 0) {
+			say("%s: %s\n", LAV_MIC_DEVICE, strerror(errno));
+			continue;
+		}
+		atomic_store(&mic_peak, 0);
+		atomic_store(&mic_missing, 0);
+		while (atomic_load(&mic_wanted)) {
+			ssize_t got = read(fd, chunk, sizeof(chunk));
+			unsigned n = got > 0 ? (unsigned)got / 4 : 0, in = atomic_load(&mic_in);
+			int peak = atomic_load(&mic_peak);
+
+			if (n == 0) {
+				failed = got < 0 ? errno : EIO;
+				break;
+			}
+			for (unsigned i = 0; i < n; i++) {
+				int v = abs(chunk[2 * i]);
+
+				peak = v > peak ? v : peak;
+				mic_ring[(in + i) % LAV_MIC_RING] = chunk[2 * i];
+			}
+			atomic_store(&mic_peak, peak);
+			atomic_store(&mic_in, in + n);
+			frames += n;
+		}
+		close(fd);
+		say("microphone: %llu.%02llu s, peak %d, %u frames missing%s%s\n", frames / LAV_AUDIO_RATE,
+		    frames % LAV_AUDIO_RATE * 100 / LAV_AUDIO_RATE, atomic_load(&mic_peak), atomic_load(&mic_missing),
+		    failed ? ": " : "", failed ? strerror(failed) : "");
+	}
+	return NULL;
+}
+
+static void
+mic_read(int16_t *samples, UInt32 frames)
+{
+	unsigned in = atomic_load(&mic_in), out = atomic_load(&mic_out), have = in - out;
+
+	/* the microphone's clock is not the system's: when it gets too far ahead, skip to where it should be */
+	if (have > LAV_MIC_RING / 2 + frames) {
+		out = in - LAV_MIC_AHEAD - frames;
+		have = in - out;
+	}
+	if (!mic_flowing && have >= LAV_MIC_AHEAD + frames) {
+		mic_flowing = true;
+	}
+	if (!mic_flowing || have < frames) {
+		if (mic_flowing) {
+			atomic_fetch_add(&mic_missing, frames);
+			mic_flowing = false;
+		}
+		memset(samples, 0, (size_t)frames * sizeof(*samples));
+		atomic_store(&mic_out, out);
+		return;
+	}
+	for (UInt32 i = 0; i < frames; i++) {
+		samples[i] = mic_ring[(out + i) % LAV_MIC_RING];
+	}
+	atomic_store(&mic_out, out + frames);
+}
+
 /* The volume control, applied to the samples. With the lock held. */
 static void
 volume_to_kernel(void)
@@ -470,6 +565,8 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	say("the speaker is with the HAL (pid %d)\n", getpid());
 	filled = dispatch_semaphore_create(0);
 	pthread_create(&pump_thread, NULL, pump, NULL);
+	mic_start = dispatch_semaphore_create(0);
+	pthread_create(&mic_thread, NULL, hear, NULL);
 	return 0;
 }
 
@@ -927,6 +1024,11 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 			loudest = 0;
 			say("%s starts\n", CFStringGetCStringPtr(d->uid, kCFStringEncodingUTF8));
 		}
+		if (object == OBJECT_CODEC) {
+			atomic_store(&mic_out, atomic_load(&mic_in));
+			atomic_store(&mic_wanted, true);
+			dispatch_semaphore_signal(mic_start);
+		}
 	}
 	pthread_mutex_unlock(&lock);
 	return 0;
@@ -945,6 +1047,9 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 		if (d->output != 0) {
 			say("stopped after %llu.%02llu s, peak %d (%llu frames lost)\n", written / LAV_AUDIO_RATE,
 			    written % LAV_AUDIO_RATE * 100 / LAV_AUDIO_RATE, loudest, refused);
+		}
+		if (object == OBJECT_CODEC) {
+			atomic_store(&mic_wanted, false);
 		}
 	}
 	pthread_mutex_unlock(&lock);
@@ -1001,8 +1106,12 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 		return kAudioHardwareBadObjectError;
 	}
 	if (operation == kAudioServerPlugInIOOperationReadInput) {
-		/* every input is silence */
-		memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
+		/* every other input is silence */
+		if (stream == OBJECT_CODEC_INPUT) {
+			mic_read(buffer, frames);
+		} else {
+			memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
+		}
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_SPEAKER_OUTPUT) {
 		speaker_write(buffer, frames);
 	}

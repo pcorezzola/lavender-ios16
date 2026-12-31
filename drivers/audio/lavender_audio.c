@@ -4161,7 +4161,11 @@ mic_codec_on(void)
 	mic_an(0x01da, 0xff, 0x0f);     /* ANALOG_PERPH_RESET_CTL3 */
 	mic_an(0x0165, 0xff, 0x4c);     /* TX_1_2_OPAMP_BIAS */
 	mic_an(0x0146, 0x30, 0x30);     /* MASTER_BIAS_CTL */
-	/* LPASS digital codec clocks */
+	/* LPASS digital codec clocks. Without its master clock (0584 turns it on) an access stops the machine: say so first. */
+	if (mic_verbose) {
+		printf("SWEET AUDIO: MIC about to touch the LPASS digital codec\n");
+		audio_wait(1000);
+	}
 	mic_dig(0x028, 0x03, 0x03);     /* CLK_PDM_CTL */
 	mic_dig(0x0a4, 0x01, 0x01);     /* TOP_CTL: MCLK is 9.6 MHz */
 	mic_dig(0x024, 0x01, 0x01);     /* CLK_MCLK_CTL */
