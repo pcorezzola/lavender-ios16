@@ -40,7 +40,8 @@ Es un proyecto de investigación hecho por gusto. **No está listo para usarse c
 | ✅ | **Sonido** | Los tonos de llamada y los avisos suenan por el altavoz |
 | ✅ | **Brillo de la pantalla** | Con el control de siempre de iOS |
 | ✅ | **Nivel de batería** | iOS recibe la carga real de la batería |
-| ✅ | **Flash / linterna** | Probado y confirmado desde el kernel (todavía sin el botón del Centro de Control) |
+| ✅ | **Flash / linterna** | Funciona desde el kernel y desde la app a medida `LavenderCam.app` (botón `LUZ` vía `LVCAM_IOC_TORCH`; todavía sin el botón del Centro de Control) |
+| ✅ | **Cámaras (app a medida)** | Las 3 cámaras (trasera principal `S5KGM1`, frontal `OV13855` y auxiliar 5MP `S5K5E8`) funcionan en vivo (~1 FPS de preview) en `LavenderCam.app` junto con GPU, audio y táctil |
 | ✅ | **Conexión USB** | Para manejar el teléfono desde una computadora |
 
 ## Qué falta
@@ -49,7 +50,7 @@ Es un proyecto de investigación hecho por gusto. **No está listo para usarse c
 | :-: | --- | --- |
 | 🚧 | **Internet (Wi-Fi)** | En desarrollo |
 | 🚧 | **Gráficos fluidos** | En desarrollo |
-| 🚧 | **Cámaras frontal y trasera** | En desarrollo |
+| 🚧 | **App nativa de Cámara** | En desarrollo (`AppleH10CamIn` / `applecamerad` / `mediaserverd`; las cámaras + flash ya funcionan en la app a medida `LavenderCam.app`) |
 | ❌ | **Bluetooth** | Sin empezar |
 | ❌ | **Tarjeta SIM** | Sin llamadas, mensajes ni datos móviles |
 | ❌ | **Micrófono y auriculares** | Por ahora solo el altavoz |

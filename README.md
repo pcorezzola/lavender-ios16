@@ -39,7 +39,8 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | ✅ | **Sound** | Ringtones and alerts play on the speaker |
 | ✅ | **Screen brightness** | With the usual iOS slider |
 | ✅ | **Battery level** | iOS gets the real charge of the battery |
-| ✅ | **Flash / torch LED** | Kernel control verified on the phone (not wired to iOS Control Center yet) |
+| ✅ | **Flash / torch LED** | Working from the kernel and the custom `LavenderCam.app` (`LUZ` button via `LVCAM_IOC_TORCH`); not wired to iOS Control Center yet |
+| ✅ | **Cameras (custom app)** | All 3 cameras (rear main `S5KGM1`, front `OV13855`, rear aux 5MP `S5K5E8`) capture live (~1 FPS preview) in `LavenderCam.app` alongside GPU, audio and touch |
 | ✅ | **USB connection** | To control the phone from a computer |
 
 ## What is missing
@@ -48,7 +49,7 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | :-: | --- | --- |
 | 🚧 | **Internet (Wi-Fi)** | In progress |
 | 🚧 | **Smooth graphics** | In progress |
-| 🚧 | **Front and rear cameras** | In progress |
+| 🚧 | **Native Camera app** | In progress (`AppleH10CamIn` / `applecamerad` / `mediaserverd`; cameras + flash already work in the custom `LavenderCam.app`) |
 | ❌ | **Bluetooth** | Not started |
 | ❌ | **SIM card** | No calls, messages or mobile data |
 | ❌ | **Microphone and headphones** | Only the speaker works |
