@@ -5334,7 +5334,7 @@ lvcam_dev_register(void)
 		return;
 	}
 	devfs_make_node(makedev(g_lvcam_cmajor, 0), DEVFS_CHAR,
-	    UID_ROOT, GID_OPERATOR, 0660, "lvcam");
+	    UID_ROOT, GID_OPERATOR, 0666, "lvcam");
 	printf("SWEET CAM: registered /dev/lvcam (major %d)\n", g_lvcam_cmajor);
 }
 
