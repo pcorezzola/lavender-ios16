@@ -186,6 +186,11 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
             ('compatible', cstr('sweet,display')),
             ('canvas-width', u32(fb_w if native else 1125)),
             ('canvas-height', u32(fb_h if native else 2436)),
+        ]),
+        node('isp', [
+            ph(),
+            ('device_type', cstr('isp')),
+            ('compatible', cstr('isp,h10') + cstr('apple,h10isp')),
         ])])
 
     fbcon = node('sweet-fbcon', [
