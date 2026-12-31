@@ -7510,6 +7510,13 @@ lavender_cam_probe(void)
 	thread_t thread;
 
 	lvcam_dev_register();
+	/* 1135: pre-allocate the 12.5 MiB contiguous /dev/lvcam buffer early,
+	 * before SpringBoard/GPU fragment kernel_map. */
+	{
+		int berr = lvcam_ensure_buf();
+		printf("SWEET CAM: lvcam buf %s pa=%#llx err=%d\n",
+		    berr == 0 ? "ready" : "FAILED", (unsigned long long)g_lvcam_pa, berr);
+	}
 	if (started ||
 	    !PE_parse_boot_argn("lvcam", &step, sizeof(step)) || step == 0) {
 		return 0;
