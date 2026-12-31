@@ -77,6 +77,19 @@ def d22ap_product(path=D22AP_ADT):
             return [(k, v) for k, f, v in c.props if not f and k not in ('name', 'AAPL,phandle')]
     raise SystemExit(f'{path}: no /product node')
 
+def d22ap_product_camera(path=D22AP_ADT):
+    """/product/camera properties of the real D22AP tree."""
+    if not os.path.exists(path):
+        return None
+    root, _ = adt.parse(open(path, 'rb').read())
+    for c in root.children:
+        if dict((k, v) for k, f, v in c.props).get('name') == b'product\0':
+            for ch in c.children:
+                if dict((k, v) for k, f, v in ch.props).get('name') == b'camera\0':
+                    return [(k, v) for k, f, v in ch.props if not f and k not in ('name', 'AAPL,phandle')]
+    return None
+
+
 u32 = lambda *v: struct.pack('<%dI' % len(v), *v)
 u64 = lambda *v: struct.pack('<%dQ' % len(v), *v)
 cstr = lambda s: s.encode() + b'\0'
@@ -228,7 +241,9 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
     product_props = d22ap_product(product_adt) if product_adt is not None else d22ap_product()
     if product_props:
         product_props = [(k, cstr('sRGB') if k == 'artwork-display-gamut' else v) for k, v in product_props]
-        product = [node('product', [ph()] + product_props)]
+        cam_props = d22ap_product_camera(product_adt) if product_adt is not None else d22ap_product_camera()
+        product_children = [node('camera', [ph()] + cam_props)] if cam_props else []
+        product = [node('product', [ph()] + product_props, product_children)]
     else:
         # 1154: fallback /product node when d22ap.adt is absent so MobileGestalt
         # reports camera + flash capabilities to mediaserverd, SpringBoard, and Camera.app.
