@@ -47,6 +47,7 @@ struct lvcam_capture_req {
 #define LVCAM_IOC_INFO    _IOR('L', 1, struct lvcam_info)
 #define LVCAM_IOC_CAPTURE _IOWR('L', 2, struct lvcam_capture_req)
 #define LVCAM_IOC_STOP    _IO('L', 3)
+#define LVCAM_IOC_TORCH   _IOW('L', 4, uint32_t) /* 0=off, 1..15=on (itarget) */
 
 /* Binary stream header sent by tools/lvcam_pull.c before the raw frame. */
 #define LVCAM_WIRE_MAGIC "LVC1"

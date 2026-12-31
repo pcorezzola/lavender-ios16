@@ -20,11 +20,13 @@ static void app_log(const char *msg) {
 @property (nonatomic, strong) UIImageView *previewView;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIButton *liveButton;
+@property (nonatomic, strong) UIButton *torchButton;
 @property (nonatomic, strong) UIButton *shutterButton;
 @property (nonatomic, strong) UISegmentedControl *modeControl;
 @property (nonatomic, strong) dispatch_queue_t camQueue;
 @property (nonatomic, assign) int camFd;
 @property (nonatomic, assign) BOOL live;
+@property (nonatomic, assign) BOOL torchOn;
 @property (nonatomic, assign) BOOL capturing;
 @property (nonatomic, assign) NSUInteger captureGen;
 @property (nonatomic, assign) uint32_t currentMode;
@@ -88,6 +90,17 @@ static void app_log(const char *msg) {
 	[self.liveButton addTarget:self action:@selector(liveToggled:) forControlEvents:UIControlEventTouchUpInside];
 	[self.view addSubview:self.liveButton];
 
+	self.torchButton = [UIButton buttonWithType:UIButtonTypeSystem];
+	self.torchButton.translatesAutoresizingMaskIntoConstraints = NO;
+	self.torchButton.backgroundColor = [[UIColor darkGrayColor] colorWithAlphaComponent:0.75];
+	[self.torchButton setTitle:@"LUZ" forState:UIControlStateNormal];
+	[self.torchButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+	self.torchButton.titleLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightBold];
+	self.torchButton.layer.cornerRadius = 26;
+	self.torchButton.clipsToBounds = YES;
+	[self.torchButton addTarget:self action:@selector(torchToggled:) forControlEvents:UIControlEventTouchUpInside];
+	[self.view addSubview:self.torchButton];
+
 	self.shutterButton = [UIButton buttonWithType:UIButtonTypeCustom];
 	self.shutterButton.translatesAutoresizingMaskIntoConstraints = NO;
 	self.shutterButton.backgroundColor = [UIColor whiteColor];
@@ -113,6 +126,11 @@ static void app_log(const char *msg) {
 		[self.shutterButton.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
 		[self.shutterButton.widthAnchor constraintEqualToConstant:72],
 		[self.shutterButton.heightAnchor constraintEqualToConstant:72],
+
+		[self.torchButton.centerYAnchor constraintEqualToAnchor:self.shutterButton.centerYAnchor],
+		[self.torchButton.trailingAnchor constraintEqualToAnchor:self.shutterButton.leadingAnchor constant:-32],
+		[self.torchButton.widthAnchor constraintEqualToConstant:52],
+		[self.torchButton.heightAnchor constraintEqualToConstant:52],
 
 		[self.modeControl.bottomAnchor constraintEqualToAnchor:self.shutterButton.topAnchor constant:-18],
 		[self.modeControl.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
@@ -162,6 +180,27 @@ static void app_log(const char *msg) {
 		self.live = YES;
 		[self updateLiveButton];
 		[self scheduleNextCapture];
+	}
+}
+
+- (void)torchToggled:(UIButton *)sender {
+	(void)sender;
+	if (self.camFd < 0) {
+		self.statusLabel.text = @" /dev/lvcam no disponible ";
+		return;
+	}
+	BOOL next = !self.torchOn;
+	uint32_t level = next ? 0x04u : 0u;
+	if (ioctl(self.camFd, LVCAM_IOC_TORCH, &level) == 0) {
+		self.torchOn = next;
+		self.torchButton.backgroundColor = next
+		    ? [[UIColor systemYellowColor] colorWithAlphaComponent:0.95]
+		    : [[UIColor darkGrayColor] colorWithAlphaComponent:0.75];
+		[self.torchButton setTitleColor:(next ? [UIColor blackColor] : [UIColor whiteColor])
+		    forState:UIControlStateNormal];
+	} else {
+		int e = errno;
+		self.statusLabel.text = [NSString stringWithFormat:@" ERR luz e=%d ", e];
 	}
 }
 

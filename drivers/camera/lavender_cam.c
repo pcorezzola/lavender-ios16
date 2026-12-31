@@ -4918,6 +4918,9 @@ struct lvcam_capture_req {
 #define LVCAM_IOC_INFO    _IOR('L', 1, struct lvcam_info)
 #define LVCAM_IOC_CAPTURE _IOWR('L', 2, struct lvcam_capture_req)
 #define LVCAM_IOC_STOP    _IO('L', 3)
+#define LVCAM_IOC_TORCH   _IOW('L', 4, uint32_t)
+
+extern int lavender_flash_set_torch(int on, uint8_t itarget);
 
 #define LVCAM_SLOT_MAX    6553600u          /* 6.25 MiB */
 #define LVCAM_BUF_MAX     (2u * LVCAM_SLOT_MAX) /* 12.5 MiB */
@@ -5357,6 +5360,16 @@ lvcam_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag,
 	}
 	case LVCAM_IOC_STOP:
 		return 0;
+	case LVCAM_IOC_TORCH: {
+		uint32_t level = *(const uint32_t *)data;
+		if (level == 0u) {
+			return lavender_flash_set_torch(0, 0x04u);
+		}
+		if (level > 0x0fu) {
+			level = 0x0fu;
+		}
+		return lavender_flash_set_torch(1, (uint8_t)level);
+	}
 	default:
 		return ENOTTY;
 	}

@@ -17,7 +17,7 @@ new file mode 100644
 index 0000000..0000000
 --- /dev/null
 +++ b/bsd/dev/lavender_cam.c
-@@ -0,0 +1,7622 @@
+@@ -0,0 +1,7635 @@
 +/*
 + * lavender: camera (CAMSS SDM660) platform probe, F0. Boot-arg gated.
 + * 1001b: the camera pins live in the TLMM south tile (0x03100000); 1001
@@ -4938,6 +4938,9 @@ index 0000000..0000000
 +#define LVCAM_IOC_INFO    _IOR('L', 1, struct lvcam_info)
 +#define LVCAM_IOC_CAPTURE _IOWR('L', 2, struct lvcam_capture_req)
 +#define LVCAM_IOC_STOP    _IO('L', 3)
++#define LVCAM_IOC_TORCH   _IOW('L', 4, uint32_t)
++
++extern int lavender_flash_set_torch(int on, uint8_t itarget);
 +
 +#define LVCAM_SLOT_MAX    6553600u          /* 6.25 MiB */
 +#define LVCAM_BUF_MAX     (2u * LVCAM_SLOT_MAX) /* 12.5 MiB */
@@ -5377,6 +5380,16 @@ index 0000000..0000000
 +	}
 +	case LVCAM_IOC_STOP:
 +		return 0;
++	case LVCAM_IOC_TORCH: {
++		uint32_t level = *(const uint32_t *)data;
++		if (level == 0u) {
++			return lavender_flash_set_torch(0, 0x04u);
++		}
++		if (level > 0x0fu) {
++			level = 0x0fu;
++		}
++		return lavender_flash_set_torch(1, (uint8_t)level);
++	}
 +	default:
 +		return ENOTTY;
 +	}
