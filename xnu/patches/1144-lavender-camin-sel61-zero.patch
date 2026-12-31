@@ -1,0 +1,21 @@
+From: port_ios lavender
+Subject: [PATCH 1144] lavender: return 0 for sel=61 so applecamerad enters sel=15/7/55/10
+
+With sel=61 returning 0 and sel=15 returning byte[0x14]=1 (useCTRR),
+applecamerad skips reading h10_isp_fw.bin from disk and calls sel=7,
+sel=55, and advances toward sel=10 (sCIspCmdConfigGet -> maxChannels=3).
+
+---
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -369,9 +369,6 @@
+ 			for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 				args->scalarOutput[i] = 0;
+ 			}
+-			if (selector == 61u) {
+-				args->scalarOutput[0] = 1;
+-			}
+ 		}
+ 		if (args && args->structureOutput && args->structureOutputSize > 0) {
+ 			bzero(args->structureOutput, args->structureOutputSize);
