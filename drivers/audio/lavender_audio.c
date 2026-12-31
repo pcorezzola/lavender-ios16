@@ -389,6 +389,21 @@ struct smp2p_entry {
 #define ASM_CMD_SHARED_MEM_MAP_REGIONS 0x00010D92u
 #define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS 0x00010D93u
 #define ASM_DATA_CMD_WRITE_V2          0x00010DABu
+/* 0585: capture */
+#define AFE_PORT_CMD_DEVICE_STOP       0x000100E6u
+#define AFE_CLK_INT3_MI2S_IBIT         0x00000112u
+#define AFE_PORT_INT3_MI2S_TX          0x1035u
+#define ADM_PATH_LIVE_REC              2u
+#define ADM_MATRIX_AUDIO_TX            1u
+#define ADM_CMD_DEVICE_CLOSE_V5        0x00010327u
+#define ASM_STREAM_CMD_OPEN_READ_V3    0x00010DB4u
+#define ASM_STREAM_CMD_SET_ENCDEC_PARAM 0x00010C10u
+#define ASM_PARAM_ENC_CFG_BLK_V2       0x00010DA3u
+#define ASM_DATA_CMD_READ_V2           0x00010DACu
+#define ASM_DATA_EVENT_READ_DONE_V2    0x00010D9Au
+#define ASM_SESSION_CMD_PAUSE          0x00010BD3u
+#define ASM_STREAM_CMD_CLOSE           0x00010BCDu
+#define MIC_STREAM_PORT                0x0201u  /* ASM session 2, stream 1 */
 
 struct glink_msg {
 	uint16_t cmd, p1;
@@ -488,6 +503,34 @@ static volatile int audio_dev_ready;
 static volatile int audio_dev_busy;
 static uint32_t audio_dev_token = 100;
 static int audio_cmajor = -1;
+/* 0585: the message channel, now shared by the speaker's writer and the microphones' reader */
+static volatile int audio_glink_busy;
+
+/*
+ * 0585: capture (boot-arg lavmic: bit 0 = /dev/lavender-mic, bit 1 = also a self-test at boot).
+ * The DSP fills MIC_SLOTS buffers in turn, 48 kHz S16LE, left = main microphone, right = secondary.
+ */
+#define MIC_SLOTS       8u
+#define MIC_SLOT_SIZE   4096u           /* 1024 frames, 21 ms */
+#define MIC_BUF_SIZE    (MIC_SLOTS * MIC_SLOT_SIZE)
+#define MIC_IOVA        (AUDIO_IOVA_BASE + AUDIO_BUF_SIZE)
+#define MIC_TOKEN       0x0c000000u     /* the tokens of the capture's messages */
+#define MIC_IS_TOKEN(t) (((t) & 0xff000000u) == MIC_TOKEN)
+static uint32_t audio_mic;
+static vm_offset_t mic_va;
+static uint64_t mic_pa;
+static uint32_t mic_token = MIC_TOKEN;
+static volatile uint32_t mic_rsp_token, mic_rsp_op, mic_rsp_w0, mic_rsp_w1;
+static uint32_t mic_map_handle, mic_copp;
+static volatile uint32_t mic_done;      /* buffers the DSP has filled since the start */
+static uint32_t mic_taken;              /* and those read */
+static uint32_t mic_off;                /* bytes read of the present one */
+static struct {
+	uint32_t status, size, offset;
+} mic_slot[MIC_SLOTS];
+static volatile int mic_busy;           /* start, stop and read, one at a time */
+static int mic_running, mic_verbose = 1;
+static uint32_t mic_errors;
 static uint32_t afe_vote_handle;
 static volatile uint32_t afe_vote_seen;
 static uint32_t afe_vote_status;
@@ -2316,6 +2359,34 @@ glink_send_apr(void)
 	    NULL, 0, 1);
 }
 
+/* 0585: one message of the capture stream, its map or its device path */
+static void
+mic_rx(uint32_t opcode, uint32_t token, const uint8_t *p, uint32_t len)
+{
+	if (opcode == ASM_DATA_EVENT_READ_DONE_V2) {
+		/* status, address low, high, map handle, size, offset, ... */
+		uint32_t i;
+
+		if (len < 24) {
+			return;
+		}
+		i = (audio_le32(p + 4) - MIC_IOVA) / MIC_SLOT_SIZE;
+		if (i != mic_done % MIC_SLOTS) {
+			mic_errors++;
+			return;
+		}
+		mic_slot[i].status = audio_le32(p);
+		mic_slot[i].size = audio_le32(p + 16);
+		mic_slot[i].offset = audio_le32(p + 20);
+		mic_done++;
+		return;
+	}
+	mic_rsp_op = opcode;
+	mic_rsp_w0 = len >= 4 ? audio_le32(p) : 0;
+	mic_rsp_w1 = len >= 8 ? audio_le32(p + 4) : 0;
+	mic_rsp_token = token;
+}
+
 static int
 glink_rx_one(void)
 {
@@ -2423,6 +2494,17 @@ glink_rx_one(void)
 				    audio_le32(buf + len - 4) : 0xffffffffu;
 				asm_write_done = 1;
 				asm_done_count++;
+			}
+			/* 0585: the capture's answers never touch the playback's state */
+			if (MIC_IS_TOKEN(a->token)) {
+				uint32_t hb = ((a->hdr_field >> 4) & 0x0fu) * 4u;
+
+				mic_rx(a->opcode, a->token, buf + hb,
+				    len > hb ? len - hb : 0);
+				glink_cmd(GCMD_RX_DONE, GLINK_LCID, m.p2);
+				glink_rx_advance((sizeof(h) + h.chunk + 7) & ~7u);
+				glink_rx_msgs++;
+				break;
 			}
 			/* 0584: quiet while /dev/lavender-audio is playing */
 			if (!audio_dev_ready) {
@@ -3617,6 +3699,16 @@ audio_asm_route(void)
 	    adm_copp, glink_tx_msgs, glink_rx_msgs);
 }
 
+/* 1 kHz at 48 kHz */
+static const int16_t audio_tone48[48] = {
+	0, 428, 848, 1254, 1638, 1995, 2317, 2600,
+	2838, 3028, 3165, 3249, 3277, 3249, 3165, 3028,
+	2838, 2600, 2317, 1995, 1638, 1254, 848, 428,
+	0, -428, -848, -1254, -1638, -1995, -2317, -2600,
+	-2838, -3028, -3165, -3249, -3277, -3249, -3165, -3028,
+	-2838, -2600, -2317, -1995, -1638, -1254, -848, -428,
+};
+
 /*
  * F6 data plane: a contiguous 16 KiB buffer with a 1 kHz stereo tone, mapped
  * for ASM with ASM_CMD_SHARED_MEM_MAP_REGIONS and written with
@@ -3625,14 +3717,6 @@ audio_asm_route(void)
 static void
 audio_asm_tone(void)
 {
-	static const int16_t tone[48] = {
-		0, 428, 848, 1254, 1638, 1995, 2317, 2600,
-		2838, 3028, 3165, 3249, 3277, 3249, 3165, 3028,
-		2838, 2600, 2317, 1995, 1638, 1254, 848, 428,
-		0, -428, -848, -1254, -1638, -1995, -2317, -2600,
-		-2838, -3028, -3165, -3249, -3277, -3249, -3165, -3028,
-		-2838, -2600, -2317, -1995, -1638, -1254, -848, -428,
-	};
 	struct {
 		uint16_t pool, regions;
 		uint32_t property;
@@ -3664,7 +3748,7 @@ audio_asm_tone(void)
 	int16_t *s = (int16_t *)buf;
 	for (uint32_t i = 0; i < 4096; i++) {
 		/* 0584: without lavaudchime=1 the first write is silence */
-		int16_t v = audio_chime ? (int16_t)(tone[i % 48] * 8) : 0;
+		int16_t v = audio_chime ? (int16_t)(audio_tone48[i % 48] * 8) : 0;
 
 		s[2 * i] = v;
 		s[2 * i + 1] = v;
@@ -3774,25 +3858,36 @@ audio_asm_tone(void)
  * A write is given to the DSP in buffers of up to 16 KiB and returns at once while
  * the DSP has fewer than AUDIO_SLOTS of them; WRITE_DONE (00010d99) frees one.
  */
+/* 0585: minor 1, /dev/lavender-mic */
+static int audio_mic_open(void);
+static void audio_mic_close(void);
+static int audio_mic_read(struct uio *uio);
+
 static int
-lavender_audio_dev_open(__unused dev_t dev, __unused int flags,
+lavender_audio_dev_open(dev_t dev, __unused int flags,
     __unused int devtype, __unused struct proc *p)
 {
+	if (minor(dev) == 1) {
+		return audio_mic_open();
+	}
 	return audio_dev_ready ? 0 : ENXIO;
 }
 
 static int
-lavender_audio_dev_close(__unused dev_t dev, __unused int flags,
+lavender_audio_dev_close(dev_t dev, __unused int flags,
     __unused int devtype, __unused struct proc *p)
 {
+	if (minor(dev) == 1) {
+		audio_mic_close();
+	}
 	return 0;
 }
 
 static int
-lavender_audio_dev_read(__unused dev_t dev, __unused struct uio *uio,
+lavender_audio_dev_read(dev_t dev, struct uio *uio,
     __unused int ioflag)
 {
-	return ENOTSUP;
+	return minor(dev) == 1 ? audio_mic_read(uio) : ENOTSUP;
 }
 
 static int
@@ -3806,12 +3901,49 @@ lavender_audio_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data,
 	return ENOTTY;
 }
 
+/*
+ * 0585: receiving and sending, one thread at a time. The writer waits for a free buffer with
+ * audio_dev_busy held for as long as sound plays, so the reader cannot use that one.
+ */
+static void
+audio_glink_lock(void)
+{
+	while (__sync_lock_test_and_set(&audio_glink_busy, 1) != 0) {
+		audio_wait(1);
+	}
+}
+
+static void
+audio_glink_unlock(void)
+{
+	__sync_lock_release(&audio_glink_busy);
+}
+
+static void
+audio_pump(void)
+{
+	audio_glink_lock();
+	while (glink_rx_one()) {
+	}
+	audio_glink_unlock();
+}
+
+static int
+audio_send(uint8_t svc, uint16_t src, uint16_t dst, uint32_t opcode, const void *payload, uint32_t len, uint32_t token)
+{
+	int ok;
+
+	audio_glink_lock();
+	ok = glink_send_apr_pkt(svc, src, dst, opcode, payload, len, token);
+	audio_glink_unlock();
+	return ok;
+}
+
 /* Buffers the DSP still has. With audio_dev_busy held. */
 static uint32_t
 audio_in_flight(void)
 {
-	while (glink_rx_one()) {
-	}
+	audio_pump();
 	if ((int32_t)(audio_sent_count - asm_done_count) < 0) {
 		audio_sent_count = asm_done_count;      /* late answers after a timeout */
 	}
@@ -3819,14 +3951,14 @@ audio_in_flight(void)
 }
 
 static int
-lavender_audio_dev_write(__unused dev_t dev, struct uio *uio,
+lavender_audio_dev_write(dev_t dev, struct uio *uio,
     __unused int ioflag)
 {
 	uint32_t wr[8];
 	int err = 0;
 
-	if (!audio_dev_ready || tone_va_early == 0 || tone_pa_early == 0 ||
-	    asm_map_handle == 0) {
+	if (minor(dev) != 0 || !audio_dev_ready || tone_va_early == 0 ||
+	    tone_pa_early == 0 || asm_map_handle == 0) {
 		return ENXIO;
 	}
 	while (__sync_lock_test_and_set(&audio_dev_busy, 1) != 0) {
@@ -3871,7 +4003,7 @@ lavender_audio_dev_write(__unused dev_t dev, struct uio *uio,
 		wr[3] = chunk;
 		/* a send can fail while the DSP has given back no intent */
 		for (ms = 0; ms < 500; ms += 5) {
-			if (glink_send_apr_pkt(APR_SVC_ASM, STREAM_PORT,
+			if (audio_send(APR_SVC_ASM, STREAM_PORT,
 			    STREAM_PORT, ASM_DATA_CMD_WRITE_V2, wr,
 			    sizeof(wr), audio_dev_token)) {
 				break;
@@ -3923,6 +4055,639 @@ lavender_audio_dev_register(void)
 	    UID_ROOT, GID_WHEEL, 0666, "lavender-audio");
 	printf("SWEET AUDIO: registered /dev/lavender-audio (major %d, "
 	    "48kHz S16LE stereo)\n", audio_cmajor);
+}
+
+/*
+ * 0585: the microphones.
+ *
+ * Path (DTB, stock mixer_paths and msm-analog-cdc.c / msm-digital-cdc.c): both are analog, on the PM660L codec.
+ * Main: AMIC1 -> ADC1 (TX_1). Secondary: AMIC3 -> ADC3 (TX_3), which goes out on the second TX line. Both take their
+ * bias from MICB_1. The PM660L sends them as PDM over the LPI pins to the LPASS digital codec (decimators 1 and 2), and
+ * that one as I2S to the AFE port INT3_MI2S_TX, then ADM (COPP) and an ASM read stream.
+ * Everything here is off until /dev/lavender-mic is opened, and off again when it is closed. The speaker uses none of it.
+ */
+extern int sweet_spmi_lavender_mic_write(unsigned addr, uint8_t val);
+
+static void
+mic_an(uint16_t reg, uint8_t mask, uint8_t val)
+{
+	uint8_t v = 0, now = 0;
+	int err = 0;
+
+	if (mask != 0xff) {
+		err = sweet_spmi_lavender_read(3, 0xf000u + reg, &v);
+	}
+	if (err == 0) {
+		v = (uint8_t)((v & ~mask) | (val & mask));
+		err = sweet_spmi_lavender_mic_write(0xf000u + reg, v);
+	}
+	if (err != 0) {
+		mic_errors++;
+	}
+	if (mic_verbose || err != 0) {
+		(void)sweet_spmi_lavender_read(3, 0xf000u + reg, &now);
+		printf("SWEET AUDIO: MIC pm660l %04x <- %02x reads %02x (%d)\n", reg, v, now, err);
+	}
+}
+
+static void
+mic_dig(uint32_t reg, uint8_t mask, uint8_t val)
+{
+	uint8_t v = (uint8_t)((audio_rd8(codec, reg) & ~mask) | (val & mask));
+
+	audio_wr8(codec, reg, v);
+	if (mic_verbose) {
+		printf("SWEET AUDIO: MIC codec %03x <- %02x reads %02x\n", reg, v, audio_rd8(codec, reg));
+	}
+}
+
+/* One command and its answer: the DSP's status, or -1. */
+static int
+mic_cmd(uint8_t svc, uint16_t src, uint16_t dst, uint32_t opcode, const void *payload, uint32_t len, const char *what)
+{
+	uint32_t token = MIC_TOKEN | (++mic_token & 0xffffffu), ms;
+	int status = -1;
+
+	for (ms = 0; ms < 500 && !audio_send(svc, src, dst, opcode, payload, len, token); ms += 5) {
+		audio_wait(5);
+		audio_pump();
+	}
+	for (ms = 0; ms < 1500; ms += 2) {
+		audio_pump();
+		if (mic_rsp_token == token) {
+			status = mic_rsp_op == 0x000110E8u ? (int)mic_rsp_w1 :
+			    mic_rsp_op == ADM_CMDRSP_DEVICE_OPEN_V5 ? (int)mic_rsp_w0 : 0;
+			break;
+		}
+		audio_wait(2);
+	}
+	if (mic_verbose || status != 0) {
+		printf("SWEET AUDIO: MIC %s: status %d (%x: %x %x)\n", what, status, mic_rsp_op, mic_rsp_w0, mic_rsp_w1);
+	}
+	return status;
+}
+
+static int
+mic_clock(int on)
+{
+	struct {
+		uint32_t payload_size;
+		uint32_t mem[3];
+		uint32_t module, param;
+		uint16_t size, reserved;
+		struct afe_clock_set clk;
+	} __attribute__((packed)) p;
+
+	memset(&p, 0, sizeof(p));
+	p.payload_size = 12 + sizeof(p.clk);
+	p.module = AFE_MODULE_CLOCK_SET;
+	p.param = AFE_PARAM_ID_CLOCK_SET;
+	p.size = sizeof(p.clk);
+	p.clk.version = 1;
+	p.clk.id = AFE_CLK_INT3_MI2S_IBIT;
+	p.clk.hz = on ? 48000 * 16 * 2 : 0;
+	p.clk.attribute = 1;            /* COUPLE_NO */
+	p.clk.enable = on ? 1 : 0;
+	return mic_cmd(APR_SVC_AFE, 1, 0, AFE_SVC_CMD_SET_PARAM, &p, sizeof(p), on ? "bit clock on" : "bit clock off");
+}
+
+static void
+mic_codec_on(void)
+{
+	/* PM660L: out of reset (each needs its key first), clock block (stock's cajon2p0 defaults, capture part only) */
+	mic_an(0x00d0, 0xff, 0xa5);     /* DIGITAL_SEC_ACCESS */
+	mic_an(0x00da, 0xff, 0x0f);     /* DIGITAL_PERPH_RESET_CTL3 */
+	mic_an(0x01d0, 0xff, 0xa5);     /* ANALOG_SEC_ACCESS */
+	mic_an(0x01da, 0xff, 0x0f);     /* ANALOG_PERPH_RESET_CTL3 */
+	mic_an(0x0165, 0xff, 0x4c);     /* TX_1_2_OPAMP_BIAS */
+	mic_an(0x0146, 0x30, 0x30);     /* MASTER_BIAS_CTL */
+	/* LPASS digital codec clocks */
+	mic_dig(0x028, 0x03, 0x03);     /* CLK_PDM_CTL */
+	mic_dig(0x0a4, 0x01, 0x01);     /* TOP_CTL: MCLK is 9.6 MHz */
+	mic_dig(0x024, 0x01, 0x01);     /* CLK_MCLK_CTL */
+	mic_dig(0x01c, 0x04, 0x04);     /* CLK_OTHR_CTL: CDC_CONN */
+	mic_an(0x0046, 0x80, 0x80);     /* CDC_RST_CTL */
+	mic_an(0x0048, 0x0c, 0x0c);     /* CDC_TOP_CLK_CTL */
+	/* bias 1, "External": 2.6 V, capacitor outside (this board's defaults) */
+	mic_an(0x0141, 0xf8, 0xa0);     /* MICB_1_VAL */
+	mic_an(0x0145, 0x02, 0x02);     /* TX_1_2_ATEST_CTL_2 */
+	mic_an(0x0140, 0x40, 0x00);     /* MICB_1_EN: external bypass capacitor */
+	mic_an(0x0140, 0x80, 0x80);
+	audio_wait(50);
+	/* ADC1 and ADC3, gain 6 as the stock mixer paths */
+	mic_an(0x0166, 0xff, 0x42);     /* TXFE_CLKDIV */
+	mic_an(0x0049, 0x20, 0x20);     /* ANA_CLK_CTL */
+	mic_an(0x004a, 0x10, 0x10);     /* DIG_CLK_CTL */
+	audio_wait(10);
+	mic_an(0x0163, 0x30, 0x30);     /* TX_1_2_TEST_CTL_2: init */
+	mic_an(0x0050, 0x03, 0x00);     /* CONN_TX1_CTL */
+	mic_an(0x0051, 0x03, 0x00);     /* CONN_TX2_CTL */
+	audio_wait(2);
+	mic_an(0x0160, 0xf8, 0x80 | (6 << 3));  /* TX_1_EN */
+	mic_an(0x0167, 0xf8, 0x80 | (6 << 3));  /* TX_3_EN */
+	audio_wait(12);
+	mic_an(0x0163, 0x30, 0x00);
+	audio_wait(2);
+	/* decimators: 1 = ADC1, 2 = the second line, muted while they settle */
+	mic_dig(0x288, 0x01, 0x01);     /* TX1_VOL_CTL_CFG */
+	mic_dig(0x2a8, 0x01, 0x01);     /* TX2_VOL_CTL_CFG */
+	mic_dig(0x1a0, 0x3f, 0x11);     /* CONN_TX_B1_CTL */
+	mic_dig(0x28c, 0x31, 0x10);     /* TX1_MUX_CTL: ADC, 150 Hz high-pass */
+	mic_dig(0x2ac, 0x31, 0x10);
+	mic_dig(0x010, 0x1f, 0x13);     /* CLK_TX_I2S_CTL: on, 48 kHz */
+	mic_dig(0x018, 0x03, 0x03);     /* CLK_TX_CLK_EN_B1_CTL */
+	mic_dig(0x28c, 0x08, 0x00);     /* high-pass on */
+	mic_dig(0x2ac, 0x08, 0x00);
+	mic_dig(0x284, 0xff, 0x00);     /* TX1_VOL_CTL_GAIN: 0 dB, written after the decimator is on */
+	mic_dig(0x2a4, 0xff, 0x00);
+	audio_wait(40);
+	mic_dig(0x288, 0x01, 0x00);
+	mic_dig(0x2a8, 0x01, 0x00);
+}
+
+static void
+mic_codec_off(void)
+{
+	mic_dig(0x288, 0x01, 0x01);
+	mic_dig(0x2a8, 0x01, 0x01);
+	mic_dig(0x018, 0x03, 0x00);
+	mic_dig(0x004, 0x03, 0x03);     /* CLK_TX_RESET_B1_CTL */
+	mic_dig(0x004, 0x03, 0x00);
+	mic_dig(0x010, 0x10, 0x00);
+	mic_an(0x0160, 0x80, 0x00);
+	mic_an(0x0167, 0x80, 0x00);
+	mic_an(0x0050, 0x03, 0x02);
+	mic_an(0x0051, 0x03, 0x02);
+	mic_an(0x004a, 0x10, 0x00);
+	mic_an(0x0049, 0x20, 0x00);
+	mic_an(0x0140, 0x80, 0x00);
+	mic_an(0x0145, 0x02, 0x00);
+	mic_an(0x0048, 0x0c, 0x00);
+	mic_an(0x0146, 0x30, 0x00);
+	mic_dig(0x01c, 0x04, 0x00);
+	mic_dig(0x024, 0x01, 0x00);
+	mic_dig(0x028, 0x03, 0x00);
+}
+
+/* Give the DSP an empty buffer. */
+static int
+mic_queue(uint32_t slot)
+{
+	uint32_t rd[5] = { MIC_IOVA + slot * MIC_SLOT_SIZE, 1u, mic_map_handle, MIC_SLOT_SIZE, slot };
+
+	/* the DSP writes past the CPU's caches: nothing of it may stay in them */
+	flush_dcache64(mic_pa + slot * MIC_SLOT_SIZE, MIC_SLOT_SIZE, TRUE);
+	for (uint32_t ms = 0; ms < 200; ms += 2) {
+		if (audio_send(APR_SVC_ASM, MIC_STREAM_PORT, MIC_STREAM_PORT, ASM_DATA_CMD_READ_V2, rd, sizeof(rd),
+		    MIC_TOKEN)) {
+			return 0;
+		}
+		audio_wait(2);
+		audio_pump();
+	}
+	return EIO;
+}
+
+/* How far mic_start() got, for mic_stop() to undo. */
+#define MIC_CLOCK       1u
+#define MIC_CODEC       2u
+#define MIC_AFE         4u
+#define MIC_ADM         8u
+#define MIC_ASM         16u
+static uint32_t mic_up;
+
+/* With mic_busy held, as mic_start(). */
+static void
+mic_stop(void)
+{
+	mic_running = 0;
+	if (mic_up & MIC_ASM) {
+		(void)mic_cmd(APR_SVC_ASM, MIC_STREAM_PORT, MIC_STREAM_PORT, ASM_SESSION_CMD_PAUSE, NULL, 0, "pause");
+		(void)mic_cmd(APR_SVC_ASM, MIC_STREAM_PORT, MIC_STREAM_PORT, ASM_STREAM_CMD_CLOSE, NULL, 0, "close");
+	}
+	if (mic_up & MIC_ADM) {
+		(void)mic_cmd(APR_SVC_ADM, 0, (uint16_t)mic_copp, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0, "device path close");
+	}
+	if (mic_up & MIC_AFE) {
+		uint16_t stop[2] = { AFE_PORT_INT3_MI2S_TX, 0 };
+
+		(void)mic_cmd(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), "port stop");
+	}
+	if (mic_up & MIC_CODEC) {
+		mic_codec_off();
+	}
+	if (mic_up & MIC_CLOCK) {
+		(void)mic_clock(0);
+	}
+	mic_up = 0;
+	mic_verbose = 0;                /* the first start and stop are logged step by step */
+}
+
+static int
+mic_start(void)
+{
+	struct {
+		uint16_t port_id, payload_size;
+		uint32_t mem[3];
+		uint32_t module, param;
+		uint16_t size, reserved;
+		struct afe_i2s_cfg cfg;
+	} __attribute__((packed)) port;
+	struct {
+		uint16_t flags, mode, endpoint1, endpoint2;
+		uint32_t topology;
+		uint16_t channels, bits;
+		uint32_t rate;
+		uint8_t map[8];
+	} __attribute__((packed)) path;
+	struct {
+		uint32_t flags, source, topology, format;
+		uint16_t bits, reserved;
+	} __attribute__((packed)) open = { 0, 0, ASM_TOPOLOGY_NONE, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2, 16, 0 };
+	struct {
+		uint32_t matrix, sessions;
+		uint16_t session, copps;
+		uint16_t copp[2];
+	} __attribute__((packed)) route = { ADM_MATRIX_AUDIO_TX, 1, MIC_STREAM_PORT >> 8, 1, { 0, 0 } };
+	struct {
+		uint32_t param, param_size;
+		uint32_t frames_per_buf, block_size;
+		uint16_t channels, bits;
+		uint32_t rate;
+		uint16_t is_signed, reserved;
+		uint8_t map[8];
+	} __attribute__((packed)) enc = { ASM_PARAM_ENC_CFG_BLK_V2, 28, 0, 20, 2, 16, 48000, 1, 0, { 1, 2 } };
+	uint16_t start[2] = { AFE_PORT_INT3_MI2S_TX, 0 };
+	uint32_t run[3] = { 0, 0, 0 };
+
+	mic_up = MIC_CLOCK;
+	if (mic_clock(1) != 0) {
+		goto fail;
+	}
+	mic_up |= MIC_CODEC;
+	mic_codec_on();
+
+	memset(&port, 0, sizeof(port));
+	port.port_id = AFE_PORT_INT3_MI2S_TX;
+	port.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
+	port.param = AFE_PARAM_ID_I2S_CONFIG;
+	port.size = sizeof(port.cfg);
+	port.payload_size = 12 + sizeof(port.cfg);
+	port.cfg.version = 1;
+	port.cfg.bit_width = 16;
+	port.cfg.channel_mode = 1;      /* SD0 */
+	port.cfg.mono_stereo = 1;       /* stereo */
+	port.cfg.ws_src = 1;            /* internal */
+	port.cfg.sample_rate = 48000;
+	if (mic_cmd(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_SET_PARAM_V2, &port, sizeof(port), "port config") != 0) {
+		goto fail;
+	}
+	mic_up |= MIC_AFE;
+	if (mic_cmd(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), "port start") != 0) {
+		goto fail;
+	}
+
+	memset(&path, 0, sizeof(path));
+	path.mode = ADM_PATH_LIVE_REC;
+	path.endpoint1 = AFE_PORT_INT3_MI2S_TX;
+	path.endpoint2 = 0xffff;
+	path.topology = ADM_TOPOLOGY_NONE;
+	path.channels = 2;
+	path.bits = 16;
+	path.rate = 48000;
+	path.map[0] = 1;
+	path.map[1] = 2;
+	if (mic_cmd(APR_SVC_ADM, 0, 0, ADM_CMD_DEVICE_OPEN_V5, &path, sizeof(path), "device path open") != 0 ||
+	    mic_rsp_op != ADM_CMDRSP_DEVICE_OPEN_V5) {
+		goto fail;
+	}
+	mic_copp = mic_rsp_w1 & 0xffffu;
+	mic_up |= MIC_ADM;
+
+	if (mic_cmd(APR_SVC_ASM, MIC_STREAM_PORT, MIC_STREAM_PORT, ASM_STREAM_CMD_OPEN_READ_V3, &open, sizeof(open),
+	    "stream open") != 0) {
+		goto fail;
+	}
+	mic_up |= MIC_ASM;
+	route.copp[0] = (uint16_t)mic_copp;
+	if (mic_cmd(APR_SVC_ADM, 0, 0, ADM_CMD_MATRIX_MAP_ROUTINGS_V5, &route, sizeof(route), "route") != 0 ||
+	    mic_cmd(APR_SVC_ASM, MIC_STREAM_PORT, MIC_STREAM_PORT, ASM_STREAM_CMD_SET_ENCDEC_PARAM, &enc, sizeof(enc),
+	    "format") != 0 ||
+	    mic_cmd(APR_SVC_ASM, MIC_STREAM_PORT, MIC_STREAM_PORT, ASM_SESSION_CMD_RUN_V2, run, sizeof(run),
+	    "run") != 0) {
+		goto fail;
+	}
+	mic_done = mic_taken = mic_off = 0;
+	for (uint32_t i = 0; i < MIC_SLOTS; i++) {
+		if (mic_queue(i) != 0) {
+			goto fail;
+		}
+	}
+	mic_running = 1;
+	return 0;
+fail:
+	printf("SWEET AUDIO: MIC start failed (got to %x)\n", mic_up);
+	mic_stop();
+	return EIO;
+}
+
+/* The present buffer with sound in it, waiting for it up to half a second. */
+static int
+mic_wait(const uint8_t **data, uint32_t *size)
+{
+	uint32_t i = mic_taken % MIC_SLOTS, ms;
+
+	for (ms = 0;; ms += 3) {
+		audio_pump();
+		if (mic_taken != mic_done) {
+			break;
+		}
+		if (ms >= 500) {
+			return EIO;
+		}
+		audio_wait(3);
+	}
+	if (mic_off == 0) {
+		flush_dcache64(mic_pa + i * MIC_SLOT_SIZE, MIC_SLOT_SIZE, TRUE);
+	}
+	*size = 0;
+	if (mic_slot[i].status == 0 && mic_slot[i].size <= MIC_SLOT_SIZE &&
+	    mic_slot[i].offset <= MIC_SLOT_SIZE - mic_slot[i].size) {
+		*size = mic_slot[i].size & ~3u;
+	} else {
+		mic_errors++;
+	}
+	*data = (const uint8_t *)mic_va + i * MIC_SLOT_SIZE + (*size != 0 ? mic_slot[i].offset : 0);
+	return 0;
+}
+
+static int
+mic_next(void)
+{
+	uint32_t i = mic_taken % MIC_SLOTS;
+
+	mic_taken++;
+	mic_off = 0;
+	return mic_queue(i);
+}
+
+static void
+mic_lock(void)
+{
+	while (__sync_lock_test_and_set(&mic_busy, 1) != 0) {
+		audio_wait(5);
+	}
+}
+
+static void
+mic_unlock(void)
+{
+	__sync_lock_release(&mic_busy);
+}
+
+static int
+audio_mic_open(void)
+{
+	int err = 0;
+
+	if (mic_map_handle == 0) {
+		return ENXIO;
+	}
+	mic_lock();
+	if (!mic_running) {
+		err = mic_start();
+	}
+	mic_unlock();
+	return err;
+}
+
+static void
+audio_mic_close(void)
+{
+	mic_lock();
+	if (mic_up != 0) {
+		mic_stop();
+	}
+	mic_unlock();
+}
+
+/* What there is, at least one buffer's worth or what was asked for. */
+static int
+audio_mic_read(struct uio *uio)
+{
+	int err = 0, some = 0;
+
+	mic_lock();
+	while (err == 0 && uio_resid(uio) >= 4) {
+		const uint8_t *data;
+		uint32_t size;
+		int64_t n;
+
+		if (!mic_running) {
+			err = EIO;
+			break;
+		}
+		if (some) {
+			audio_pump();
+			if (mic_taken == mic_done) {
+				break;
+			}
+		}
+		err = mic_wait(&data, &size);
+		if (err != 0) {
+			break;
+		}
+		n = (int64_t)size - mic_off;
+		if (n > uio_resid(uio)) {
+			n = uio_resid(uio) & ~3ll;
+		}
+		if (n > 0) {
+			err = uiomove((const char *)data + mic_off, (int)n, uio);
+			mic_off += (uint32_t)n;
+			some = 1;
+		}
+		if (err == 0 && mic_off >= size && mic_next() != 0) {
+			mic_stop();
+			err = some ? 0 : EIO;
+			break;
+		}
+	}
+	mic_unlock();
+	return err;
+}
+
+static uint32_t
+mic_isqrt(uint64_t v)
+{
+	uint64_t r = 0, bit = 1ull << 62;
+
+	while (bit > v) {
+		bit >>= 2;
+	}
+	for (; bit != 0; bit >>= 2) {
+		if (v >= r + bit) {
+			v -= r + bit;
+			r = (r >> 1) + bit;
+		} else {
+			r >>= 1;
+		}
+	}
+	return (uint32_t)r;
+}
+
+/* Keep two buffers of a 1 kHz tone in the speaker's queue; leave it alone while iOS plays. */
+static void
+mic_test_tone(void)
+{
+	const uint32_t frames = 3840;   /* 80 whole periods */
+
+	if (__sync_lock_test_and_set(&audio_dev_busy, 1) != 0) {
+		return;
+	}
+	while (audio_in_flight() < 2) {
+		uint32_t off = audio_next_slot * AUDIO_SLOT_SIZE;
+		uint32_t wr[8] = { AUDIO_IOVA_BASE + off, 1u, asm_map_handle, frames * 4 };
+		int16_t *s = (int16_t *)(tone_va_early + off);
+
+		for (uint32_t i = 0; i < frames; i++) {
+			s[2 * i] = s[2 * i + 1] = (int16_t)(audio_tone48[i % 48] * 3);
+		}
+		flush_dcache64(tone_pa_early + off, frames * 4, TRUE);
+		if (!audio_send(APR_SVC_ASM, STREAM_PORT, STREAM_PORT, ASM_DATA_CMD_WRITE_V2, wr, sizeof(wr),
+		    audio_dev_token)) {
+			break;
+		}
+		audio_dev_token++;
+		audio_sent_count++;
+		audio_next_slot = (audio_next_slot + 1) % AUDIO_SLOTS;
+	}
+	__sync_lock_release(&audio_dev_busy);
+}
+
+/*
+ * 24 seconds of levels, never of sound: peak, RMS (without the mean) and how much 1 kHz there is, of each microphone.
+ * From second 8 to 13 the speaker plays 1 kHz, so the capture proves itself with nobody around.
+ */
+static void
+audio_mic_selftest(void)
+{
+	uint64_t quiet[2] = { 0, 0 }, loud[2] = { 0, 0 };
+	uint32_t sec, k;
+	int err;
+
+	if ((err = audio_mic_open()) != 0) {
+		printf("SWEET AUDIO: MIC_TEST_FAIL no capture (%d)\n", err);
+		return;
+	}
+	mic_lock();
+	for (sec = 0; sec < 24 && err == 0; sec++) {
+		bool tone = sec >= 8 && sec < 14;
+		int64_t sum[2] = { 0, 0 }, sq[2] = { 0, 0 }, ci[2] = { 0, 0 }, cq[2] = { 0, 0 };
+		uint32_t n = 0, buffers = 0, empty = 0, peak[2] = { 0, 0 }, rms[2], one[2];
+
+		while (n < 48000) {
+			const uint8_t *data;
+			uint32_t size;
+
+			if (tone) {
+				mic_test_tone();
+			}
+			if ((err = mic_wait(&data, &size)) != 0) {
+				break;
+			}
+			for (uint32_t i = 0; i < size / 4; i++, n++) {
+				for (k = 0; k < 2; k++) {
+					int32_t v = ((const int16_t *)(const void *)data)[2 * i + k];
+					uint32_t a = (uint32_t)(v < 0 ? -v : v);
+
+					peak[k] = a > peak[k] ? a : peak[k];
+					sum[k] += v;
+					sq[k] += (int64_t)v * v;
+					ci[k] += (int64_t)v * audio_tone48[n % 48];
+					cq[k] += (int64_t)v * audio_tone48[(n + 12) % 48];
+				}
+			}
+			empty += size == 0;
+			buffers++;
+			if ((err = mic_next()) != 0 || buffers > 200) {
+				break;
+			}
+		}
+		if (n == 0) {
+			err = EIO;
+			break;
+		}
+		for (k = 0; k < 2; k++) {
+			int64_t mean = sum[k] / (int64_t)n, i = ci[k] / (int64_t)n, q = cq[k] / (int64_t)n;
+
+			sq[k] = sq[k] / (int64_t)n - mean * mean;
+			rms[k] = mic_isqrt(sq[k] > 0 ? (uint64_t)sq[k] : 0);
+			sum[k] = mean;
+			/* the amplitude of the 1 kHz, times ten: 3277 is the table's */
+			one[k] = mic_isqrt((uint64_t)(i * i + q * q)) * 20 / 3277;
+			if (sec >= 2 && sec < 8) {
+				quiet[k] += one[k];
+			} else if (sec >= 9 && sec < 13) {
+				loud[k] += one[k];
+			}
+		}
+		printf("SWEET AUDIO: MIC s%02u %s main peak %u rms %u dc %d 1k %u.%u | second peak %u rms %u dc %d 1k %u.%u "
+		    "(%u buffers, %u empty)\n", sec, tone ? "TONE " : "quiet", peak[0], rms[0], (int)sum[0], one[0] / 10,
+		    one[0] % 10, peak[1], rms[1], (int)sum[1], one[1] / 10, one[1] % 10, buffers, empty);
+	}
+	mic_unlock();
+	audio_mic_close();
+	if (err != 0) {
+		printf("SWEET AUDIO: MIC_TEST_FAIL no more sound at second %u (%d), %u buffers, %u errors\n", sec, err, mic_done,
+		    mic_errors);
+		return;
+	}
+	/* six quiet seconds against four with the tone */
+	for (k = 0; k < 2; k++) {
+		quiet[k] /= 6;
+		loud[k] /= 4;
+	}
+	printf("SWEET AUDIO: MIC_TEST_END 1 kHz x10: main quiet %llu tone %llu, second quiet %llu tone %llu: %s (%u errors)\n",
+	    quiet[0], loud[0], quiet[1], loud[1],
+	    loud[0] > 4 * quiet[0] + 50 ? "the main microphone hears the speaker" :
+	    loud[1] > 4 * quiet[1] + 50 ? "only the second microphone hears the speaker" : "no microphone hears the speaker",
+	    mic_errors);
+}
+
+/* Once the speaker is ready. */
+static void
+audio_mic_setup(void)
+{
+	struct {
+		uint16_t pool, regions;
+		uint32_t property;
+		uint32_t low, high, size;
+	} __attribute__((packed)) map = { 3, 1, 0, MIC_IOVA, 1, MIC_BUF_SIZE };
+	static const uint16_t rail[] = { 0x4608, 0x4640, 0x4641, 0x4645, 0x4646 };
+	uint8_t v[5] = { 0 };
+
+	if (mic_va == 0 || codec == 0 || pinctrl == 0) {
+		printf("SWEET AUDIO: MIC_TEST_FAIL no buffer or no codec\n");
+		return;
+	}
+	/* PM660L L7 feeds the bias; it also feeds the USB PHY, so it should be on. Only read: the RPM owns it. */
+	for (uint32_t i = 0; i < 5; i++) {
+		(void)sweet_spmi_lavender_read(3, rail[i], &v[i]);
+	}
+	printf("SWEET AUDIO: MIC rail L7 status %02x set %02x%02x mode %02x enable %02x\n", v[0], v[2], v[1], v[3], v[4]);
+	audio_lpi_pdm_pins("mic");
+	if (mic_cmd(APR_SVC_ASM, 0, 0, ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map), "buffer map") != 0 ||
+	    mic_rsp_op != ASM_CMDRSP_SHARED_MEM_MAP_REGIONS || mic_rsp_w0 == 0) {
+		printf("SWEET AUDIO: MIC_TEST_FAIL the DSP did not take the buffer\n");
+		return;
+	}
+	mic_map_handle = mic_rsp_w0;
+	/* only root and mobile (mediaserverd): it is a microphone */
+	devfs_make_node(makedev(audio_cmajor, 1), DEVFS_CHAR, 501, 501, 0600, "lavender-mic");
+	printf("SWEET AUDIO: registered /dev/lavender-mic (48kHz S16LE, left main, right second)\n");
+	if (audio_mic & 2u) {
+		audio_mic_selftest();
+	}
 }
 
 /* Read-modify-write one PM660L analog register (the SPMI helper whitelists
@@ -4341,6 +5106,14 @@ audio_lpass_smmu(void)
 				for (uint32_t pg = 0; pg < AUDIO_BUF_SIZE / 4096; pg++) {
 					l3[pg] = (tone_pa_early +
 					    ((uint64_t)pg << 12)) | 0x643ULL;
+				}
+				/* 0585: the capture buffer, right after the playback's */
+				if (audio_mic != 0 &&
+				    audio_contig(MIC_BUF_SIZE, &mic_va, &mic_pa) == 0) {
+					for (uint32_t pg = 0; pg < MIC_BUF_SIZE / 4096; pg++) {
+						l3[AUDIO_BUF_SIZE / 4096 + pg] = (mic_pa +
+						    ((uint64_t)pg << 12)) | 0x643ULL;
+					}
 				}
 				flush_dcache64(l2_pa, 4096, TRUE);
 				flush_dcache64(l3_pa, 4096, TRUE);
@@ -5263,6 +6036,9 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 		lavender_audio_dev_register();
 		audio_max98937_dump("post-tone");
 	}
+	if (audio_mic != 0 && audio_dev_ready) {
+		audio_mic_setup();
+	}
 
 	printf("SWEET AUDIO: probe done (lavaud=%u)\n", audio_step);
 }
@@ -5288,6 +6064,7 @@ lavender_audio_probe(void)
 	audio_probe = probe != 0;
 	(void)PE_parse_boot_argn("lavaudchime", &chime, sizeof(chime));
 	audio_chime = chime != 0;
+	(void)PE_parse_boot_argn("lavmic", &audio_mic, sizeof(audio_mic));
 	/*
 	 * 0584: below the user interface. The firmware copy keeps a core busy for
 	 * ~20 s while backboardd and SpringBoard start.
