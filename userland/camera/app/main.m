@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
@@ -9,6 +10,11 @@
 #include <unistd.h>
 #include "lvcam.h"
 #include "lvcam_raw.h"
+
+static void app_log(const char *msg) {
+	FILE *f = fopen("/var/tmp/lavcam_app.log", "a");
+	if (f) { fprintf(f, "%s\n", msg); fclose(f); }
+}
 
 @interface CamViewController : UIViewController
 @property (nonatomic, strong) UIImageView *previewView;
@@ -115,31 +121,55 @@
 	}
 	uint32_t mode = self.currentMode;
 	int fd = self.camFd;
+	self.statusLabel.text = [NSString stringWithFormat:@" Capturando mode=%u... ", mode];
+	app_log("capture start");
 	dispatch_async(self.camQueue, ^{
 		CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
 		struct lvcam_capture_req req;
 		memset(&req, 0, sizeof(req));
 		req.mode = mode;
 		if (ioctl(fd, LVCAM_IOC_CAPTURE, &req) < 0) {
+			int e = errno;
+			char buf[96];
+			snprintf(buf, sizeof(buf), "ioctl CAPTURE failed mode=%u errno=%d (%s)", mode, e, strerror(e));
+			app_log(buf);
 			dispatch_async(dispatch_get_main_queue(), ^{
-				self.statusLabel.text = [NSString stringWithFormat:@" Error capture mode=%u ", mode];
+				self.statusLabel.text = [NSString stringWithFormat:@" ERR cap m=%u e=%d ", mode, e];
 			});
 			return;
 		}
 		struct lvcam_info info;
 		memset(&info, 0, sizeof(info));
 		if (ioctl(fd, LVCAM_IOC_INFO, &info) < 0 || info.frame_bytes == 0) {
+			int e = errno;
+			char buf[96];
+			snprintf(buf, sizeof(buf), "ioctl INFO failed e=%d bytes=%u", e, info.frame_bytes);
+			app_log(buf);
+			dispatch_async(dispatch_get_main_queue(), ^{
+				self.statusLabel.text = [NSString stringWithFormat:@" ERR info e=%d ", e];
+			});
 			return;
 		}
+		dispatch_async(dispatch_get_main_queue(), ^{
+			self.statusLabel.text = [NSString stringWithFormat:@" Leyendo %ux%u... ", info.width, info.height];
+		});
 		uint8_t *raw = (uint8_t *)malloc(info.frame_bytes);
 		if (!raw) {
+			app_log("malloc raw failed");
 			return;
 		}
 		ssize_t got = 0;
 		while ((size_t)got < info.frame_bytes) {
 			ssize_t r = pread(fd, raw + got, info.frame_bytes - (size_t)got, got);
 			if (r <= 0) {
+				int e = errno;
+				char buf[96];
+				snprintf(buf, sizeof(buf), "pread failed got=%zd r=%zd e=%d", got, r, e);
+				app_log(buf);
 				free(raw);
+				dispatch_async(dispatch_get_main_queue(), ^{
+					self.statusLabel.text = [NSString stringWithFormat:@" ERR read e=%d ", e];
+				});
 				return;
 			}
 			got += r;
