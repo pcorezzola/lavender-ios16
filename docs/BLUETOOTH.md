@@ -53,6 +53,7 @@ additions (`0605`, `0607`) off (patch `0998`).
 | --- | --- |
 | `lavbt=1..3` | bring-up stages for diagnosis, see the header of `lavender_bt.c` |
 | `lavbt=4` | firmware, then serve the controller to iOS as `com.apple.uart.bluetooth` |
+| `lavbtbaud=3000000` | move the line to 3 Mbaud before the firmware download; falls back to 115200 (patch `0611`, not yet run on the phone) |
 | `lavbtdelay=S` | seconds after boot (default 2 for `lavbt=4`, 30 otherwise) |
 | `lavbtcompat=0..2` | correct HCI replies for `bluetoothd`: 0 off, 1 standard commands, 2 (default) Broadcom ones too |
 
