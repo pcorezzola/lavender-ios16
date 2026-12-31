@@ -89,7 +89,8 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=None):
+def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=None,
+          bluetooth=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ."""
     cfg = BOARDS[board]
     fb_w, fb_h, fb_stride = cfg['panel_w'], cfg['panel_h'], cfg['panel_w'] * 4
@@ -183,14 +184,15 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
         # bluetoothd looks the controller up by this name (lavbt=4 serves
         # it as com.apple.uart.bluetooth). The address is the one in the
         # WCN3990 NVM file, not the phone's own; 3 = H4BC.
-        node('bluetooth', [
+        # Only with lavbt=: without bt-phone-setup.sh bluetoothd crashes on this node.
+        *([node('bluetooth', [
             ph(),
             ('device_type', cstr('bluetooth')),
             ('compatible', cstr('qcom,wcn3990-bt')),
             ('local-mac-address', bytes([0x39, 0x90, 0x21, 0x64, 0x07, 0x00])),
             ('transport-encoding', u32(3)),
             ('transport-speed', u32(115200)),
-        ]),
+        ])] if bluetooth else []),
         node('disp0', [
             ph(),
             ('device_type', cstr('display-subsystem')),
@@ -274,7 +276,8 @@ if __name__ == '__main__':
         print("Usage: mkadt.py OUT.adt [--board lavender|whyred] [--dump] [--qemu] [--native]",
               file=sys.stderr)
         sys.exit(1)
-    root = build(qemu='--qemu' in args, native='--native' in args, board=board, product_adt=product_adt)
+    root = build(qemu='--qemu' in args, native='--native' in args, board=board, product_adt=product_adt,
+                 bluetooth='--bluetooth' in args)
     blob = adt.serialize(root)
     out_path = args[0]
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)

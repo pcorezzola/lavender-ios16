@@ -49,7 +49,7 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | 🚧 | **Internet (Wi-Fi)** | In progress |
 | 🚧 | **Smooth graphics** | In progress |
 | 🚧 | **Front and rear cameras** | In progress |
-| ❌ | **Bluetooth** | Not started |
+| 🚧 | **Bluetooth** | Experimental: a speaker connects and plays, the sound is choppy. [How to set it up](docs/BLUETOOTH.md) |
 | ❌ | **SIM card** | No calls, messages or mobile data |
 | ❌ | **Microphone and headphones** | Only the speaker works |
 | ⚠️ | **System glitches** | Some widgets stay empty and some apps or services close by themselves |

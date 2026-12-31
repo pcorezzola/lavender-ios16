@@ -50,7 +50,7 @@ Es un proyecto de investigación hecho por gusto. **No está listo para usarse c
 | 🚧 | **Internet (Wi-Fi)** | En desarrollo |
 | 🚧 | **Gráficos fluidos** | En desarrollo |
 | 🚧 | **Cámaras frontal y trasera** | En desarrollo |
-| ❌ | **Bluetooth** | Sin empezar |
+| 🚧 | **Bluetooth** | Experimental: un parlante se conecta y suena, el sonido sale entrecortado. [Cómo activarlo](docs/BLUETOOTH.md) |
 | ❌ | **Tarjeta SIM** | Sin llamadas, mensajes ni datos móviles |
 | ❌ | **Micrófono y auriculares** | Por ahora solo el altavoz |
 | ⚠️ | **Fallas del sistema** | Algunos widgets quedan vacíos y algunas apps o servicios se cierran solos |

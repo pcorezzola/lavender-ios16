@@ -1,7 +1,7 @@
 # Bluetooth
 
-Status 2026-12-30: **work in progress.** iOS drives the controller and scans; the Settings screen, pairing and
-any connection are not verified. This page records every step, including the ones that are not in any
+Status 2026-12-31: **experimental.** A speaker connects and plays iOS notification sounds, but the sound is
+choppy. This page records every step, including the ones that are not in any
 source file, so that someone else can repeat them.
 
 | Step | State on the phone |
@@ -15,6 +15,7 @@ source file, so that someone else can repeat them.
 | BlueTool stand-in (step 5) | verified: `boot` and `init` answered, `bluetoothd` opens the port |
 | HCI through the port | standard init commands answered; `bluetoothd` closes the port after `0x0c31` |
 | HCI compatibility (patch `0606`) | verified: the stack stays up and receives LE advertising reports (it hears nearby devices) |
+| Pairing and sound on a speaker | verified 2026-12-31: connects and plays notification sounds, choppy |
 
 ## Hardware
 
@@ -44,8 +45,9 @@ python3 tools/bt_fw_patch.py fw/crbtfw21.tlv fw/crnv21.bin 0699-local-bt-firmwar
 ### 2. Kernel and shim
 
 Build XNU as usual ([BUILD.md](BUILD.md)). Build the shim with the usual command line plus `lavbt=4`
-(the whole boot command line is limited to 607 bytes). The `bluetooth` node of the device tree comes from
-`tools/mkadt.py`, so it is in the shim.
+(the whole boot command line is limited to 607 bytes). `shim/build.sh` adds the `bluetooth` node to the device
+tree only when the command line has `lavbt=`. Without `lavbt=` the kernel also leaves the keychain and Skywalk
+additions (`0605`, `0607`) off (patch `0998`).
 
 | Boot-arg | Meaning |
 | --- | --- |
@@ -118,6 +120,7 @@ In the live log ([SSH.md](SSH.md) for access):
 ## Not done
 
 - The controller has the firmware's default address (`39:90:21:64:07:00`), not the phone's own.
-- 115200 baud only: not enough for audio.
+- 115200 baud only: too slow for audio, the likely cause of the choppy sound.
+- Sound was tested without the GPU and speaker-amplifier boot-args; with them it is not tested.
 
 Research on the iOS side of the transport comes from the bergamota port's notes.

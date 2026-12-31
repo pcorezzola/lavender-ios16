@@ -96,3 +96,9 @@ All dates are 2026-11-19 unless noted. This is the lavender-specific delta on to
 
 - `0192b` with a 1 s `CMD6_BUSY_TIMEOUT_NS` wait: CI run `44636855966`, kernel `2a6b542159cf5f314d907edddc7f7af96311e89c6cfcd11a24af7dcb56130d8b`. It stopped at `cc_fips_test`, earlier than the 30 s version. The 30 s timeout is the working one.
 - `cs_debug=2` + `-enable_kprintf_spam`: too much log volume; the lite shim without them reached the lock screen.
+
+## Bluetooth: first sound on a speaker (2026-12-31)
+
+- Patches `0600`-`0608` (`lavbt=4`) with firmware from the stock ROM, the `bluetoothd` environment and the BlueTool stand-in.
+- iOS paired and connected a Bluetooth speaker; notification sounds played on it, choppy.
+- Tested with a shim without the GPU and speaker-amplifier boot-args. The combination with them is not tested.
