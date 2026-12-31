@@ -17,6 +17,43 @@ Status 2026-12-29: **iOS ringtones and alerts play on the speaker**, through the
 Boot-args: `lavaud=14` (full bring-up), `lavaudforce=1` (reload the ADSP), `lavaudchime=1` (1 s test tone;
 silent without it), `lavauddelay=S` (default 25). The whole boot command line is limited to 607 bytes.
 
+## Microphones (0585)
+
+Status 2026-12-31: **written and compiled, not tested on a phone yet.** Off unless `lavmic` is on the command line;
+nothing of the speaker's path changes.
+
+| Piece | Value |
+| --- | --- |
+| Main microphone | analog, AMIC1 -> PM660L `ADC1` (`TX_1_EN`), bias `MICB_1` |
+| Second microphone | analog, AMIC3 -> PM660L `ADC3` (`TX_3_EN`, the second TX line), bias `MICB_1` |
+| Headset microphone | analog, AMIC2 -> `ADC2`, bias `MICB_2`: not done |
+| Bias | 2.6 V (`MICBIAS_DEFAULT_VAL` for this phone, F7A), external capacitor, from the rail PM660L L7 (also the USB PHY's) |
+| PM660L -> SoC | PDM over the LPI pins 18 (clock), 19 (sync), 20 (data), function 1 |
+| LPASS digital codec | `0x152c0000`, 8-bit registers: decimator 1 = ADC1, decimator 2 = ADC2 line, I2S TX, 48 kHz |
+| AFE | port `INT3_MI2S_TX` `0x1035`, bit clock `0x112` at 1.536 MHz, SD0, 16-bit stereo |
+| ADM / ASM | COPP with path 2 (live record), matrix 1 (TX); read stream `0x0201` (session 2) |
+| Buffer | 8 x 4 KiB at IOVA `0x10010000`, right after the speaker's, with its own map handle |
+| Userland | `/dev/lavender-mic` (mobile only, 0600): 48 kHz S16LE, left = main, right = second microphone |
+
+The sources: the phone's DTB (`qcom,audio-routing`, `cdc_pdm_gpios`), the stock `mixer_paths.xml` and
+`audio_platform_info_intcodec.xml`, and the stock kernel's `sdm660_cdc` and `qdsp6v2` drivers.
+
+Boot-args, next to `lavaud=14 lavaudforce=1`:
+
+- `lavmic=1`: `/dev/lavender-mic`. The bias, the converters, the port and the stream are on only while it is open.
+- `lavmic=3`: also a 24 s self-test when the speaker is ready. One line of levels a second (peak, RMS and the amplitude
+  at 1 kHz; never samples), with a 1 kHz tone on the speaker from second 8 to 13. It ends with `MIC_TEST_END` and
+  whether the microphones heard the speaker, or `MIC_TEST_FAIL`.
+
+The digital codec answers only while its master clock (AFE clock `0x305`, which the speaker's bring-up turns on) runs;
+without it an access stops the machine.
+
+### Steps on the phone that are not in the repository
+
+1. `userland/audio/build.sh` on a Mac, then `userland/audio/install.sh out/LavenderAudio.tar`: the HAL plug-in with the
+   microphone replaces the one in `/System/Library/Audio/Plug-Ins/HAL` (keep a copy of the old one first).
+2. `lavrec 10` (built by the same script) records through iOS and prints the levels; it deletes the recording.
+
 ## Do not
 
 - read `SMR[16..31]` of the LPASS SMMU (hangs the bus) or context bank 14 (hangs the thread);
@@ -36,7 +73,7 @@ silent without it), `lavauddelay=S` (default 25). The whole boot command line is
 
 ## Missing
 
-- Amplifier power-down while idle, microphone, headset and earpiece.
+- Amplifier power-down while idle, headset and earpiece.
 
 # History (before the MAX98937 was found)
 
