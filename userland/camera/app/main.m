@@ -19,11 +19,14 @@ static void app_log(const char *msg) {
 @interface CamViewController : UIViewController
 @property (nonatomic, strong) UIImageView *previewView;
 @property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIButton *liveButton;
 @property (nonatomic, strong) UIButton *shutterButton;
 @property (nonatomic, strong) UISegmentedControl *modeControl;
 @property (nonatomic, strong) dispatch_queue_t camQueue;
 @property (nonatomic, assign) int camFd;
 @property (nonatomic, assign) BOOL live;
+@property (nonatomic, assign) BOOL capturing;
+@property (nonatomic, assign) NSUInteger captureGen;
 @property (nonatomic, assign) uint32_t currentMode;
 @end
 
@@ -72,6 +75,17 @@ static void app_log(const char *msg) {
 	[self.modeControl addTarget:self action:@selector(modeChanged:) forControlEvents:UIControlEventValueChanged];
 	[self.view addSubview:self.modeControl];
 
+	self.liveButton = [UIButton buttonWithType:UIButtonTypeSystem];
+	self.liveButton.translatesAutoresizingMaskIntoConstraints = NO;
+	self.liveButton.backgroundColor = [[UIColor systemGreenColor] colorWithAlphaComponent:0.85];
+	[self.liveButton setTitle:@"LIVE" forState:UIControlStateNormal];
+	[self.liveButton setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+	self.liveButton.titleLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightBold];
+	self.liveButton.layer.cornerRadius = 10;
+	self.liveButton.clipsToBounds = YES;
+	[self.liveButton addTarget:self action:@selector(liveToggled:) forControlEvents:UIControlEventTouchUpInside];
+	[self.view addSubview:self.liveButton];
+
 	self.shutterButton = [UIButton buttonWithType:UIButtonTypeCustom];
 	self.shutterButton.translatesAutoresizingMaskIntoConstraints = NO;
 	self.shutterButton.backgroundColor = [UIColor whiteColor];
@@ -88,6 +102,11 @@ static void app_log(const char *msg) {
 		[self.statusLabel.heightAnchor constraintEqualToConstant:30],
 		[self.statusLabel.widthAnchor constraintGreaterThanOrEqualToConstant:220],
 
+		[self.liveButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
+		[self.liveButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+		[self.liveButton.heightAnchor constraintEqualToConstant:30],
+		[self.liveButton.widthAnchor constraintEqualToConstant:58],
+
 		[self.shutterButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-24],
 		[self.shutterButton.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
 		[self.shutterButton.widthAnchor constraintEqualToConstant:72],
@@ -98,19 +117,77 @@ static void app_log(const char *msg) {
 		[self.modeControl.widthAnchor constraintEqualToConstant:280],
 	]];
 
+	[[NSNotificationCenter defaultCenter] addObserver:self
+	    selector:@selector(appDidEnterBackground)
+	    name:UIApplicationDidEnterBackgroundNotification object:nil];
+	[[NSNotificationCenter defaultCenter] addObserver:self
+	    selector:@selector(appWillEnterForeground)
+	    name:UIApplicationWillEnterForegroundNotification object:nil];
+
+	self.live = YES;
+	[self updateLiveButton];
 	if (self.camFd >= 0) {
-		[self captureOneFrame];
+		[self scheduleNextCapture];
+	}
+}
+
+- (void)dealloc {
+	[[NSNotificationCenter defaultCenter] removeObserver:self];
+	if (self.camFd >= 0) {
+		close(self.camFd);
+		self.camFd = -1;
+	}
+}
+
+- (void)updateLiveButton {
+	if (self.live) {
+		[self.liveButton setTitle:@"LIVE" forState:UIControlStateNormal];
+		self.liveButton.backgroundColor = [[UIColor systemGreenColor] colorWithAlphaComponent:0.85];
+	} else {
+		[self.liveButton setTitle:@"PAUSA" forState:UIControlStateNormal];
+		self.liveButton.backgroundColor = [[UIColor systemGrayColor] colorWithAlphaComponent:0.85];
+	}
+}
+
+- (void)appDidEnterBackground {
+	self.live = NO;
+	self.captureGen++;
+	[self updateLiveButton];
+}
+
+- (void)appWillEnterForeground {
+	if (self.camFd >= 0) {
+		self.live = YES;
+		[self updateLiveButton];
+		[self scheduleNextCapture];
+	}
+}
+
+- (void)liveToggled:(UIButton *)sender {
+	(void)sender;
+	self.live = !self.live;
+	[self updateLiveButton];
+	if (self.live) {
+		[self scheduleNextCapture];
 	}
 }
 
 - (void)modeChanged:(UISegmentedControl *)sender {
 	self.currentMode = [self modeForSegment:sender.selectedSegmentIndex];
+	self.captureGen++;
 	self.statusLabel.text = [NSString stringWithFormat:@" Cambiando a mode=%u... ", self.currentMode];
-	[self captureOneFrame];
+	[self scheduleNextCapture];
 }
 
 - (void)shutterTapped:(UIButton *)sender {
 	(void)sender;
+	[self captureOneFrame];
+}
+
+- (void)scheduleNextCapture {
+	if (!self.live || self.capturing || self.camFd < 0) {
+		return;
+	}
 	[self captureOneFrame];
 }
 
@@ -119,9 +196,16 @@ static void app_log(const char *msg) {
 		self.statusLabel.text = @" /dev/lvcam no disponible ";
 		return;
 	}
+	if (self.capturing) {
+		return;
+	}
+	self.capturing = YES;
 	uint32_t mode = self.currentMode;
+	NSUInteger gen = self.captureGen;
 	int fd = self.camFd;
-	self.statusLabel.text = [NSString stringWithFormat:@" Capturando mode=%u... ", mode];
+	if (!self.live || self.previewView.image == nil) {
+		self.statusLabel.text = [NSString stringWithFormat:@" Capturando mode=%u... ", mode];
+	}
 	app_log("capture start");
 	dispatch_async(self.camQueue, ^{
 		CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
@@ -134,7 +218,12 @@ static void app_log(const char *msg) {
 			snprintf(buf, sizeof(buf), "ioctl CAPTURE failed mode=%u errno=%d (%s)", mode, e, strerror(e));
 			app_log(buf);
 			dispatch_async(dispatch_get_main_queue(), ^{
+				self.capturing = NO;
 				self.statusLabel.text = [NSString stringWithFormat:@" ERR cap m=%u e=%d ", mode, e];
+				if (self.live) {
+					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+					    dispatch_get_main_queue(), ^{ [self scheduleNextCapture]; });
+				}
 			});
 			return;
 		}
@@ -146,16 +235,19 @@ static void app_log(const char *msg) {
 			snprintf(buf, sizeof(buf), "ioctl INFO failed e=%d bytes=%u", e, info.frame_bytes);
 			app_log(buf);
 			dispatch_async(dispatch_get_main_queue(), ^{
+				self.capturing = NO;
 				self.statusLabel.text = [NSString stringWithFormat:@" ERR info e=%d ", e];
+				if (self.live) {
+					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+					    dispatch_get_main_queue(), ^{ [self scheduleNextCapture]; });
+				}
 			});
 			return;
 		}
-		dispatch_async(dispatch_get_main_queue(), ^{
-			self.statusLabel.text = [NSString stringWithFormat:@" Leyendo %ux%u... ", info.width, info.height];
-		});
 		uint8_t *raw = (uint8_t *)malloc(info.frame_bytes);
 		if (!raw) {
 			app_log("malloc raw failed");
+			dispatch_async(dispatch_get_main_queue(), ^{ self.capturing = NO; });
 			return;
 		}
 		ssize_t got = 0;
@@ -168,6 +260,7 @@ static void app_log(const char *msg) {
 				app_log(buf);
 				free(raw);
 				dispatch_async(dispatch_get_main_queue(), ^{
+					self.capturing = NO;
 					self.statusLabel.text = [NSString stringWithFormat:@" ERR read e=%d ", e];
 				});
 				return;
@@ -180,6 +273,7 @@ static void app_log(const char *msg) {
 		uint8_t *bgra = (uint8_t *)malloc(out_bytes);
 		if (!bgra) {
 			free(raw);
+			dispatch_async(dispatch_get_main_queue(), ^{ self.capturing = NO; });
 			return;
 		}
 		lvcam_raw10_to_bgra_half(raw, info.width, info.height, info.stride, info.format, bgra);
@@ -226,11 +320,16 @@ static void app_log(const char *msg) {
 
 		int ms = (int)((CFAbsoluteTimeGetCurrent() - t0) * 1000.0);
 		dispatch_async(dispatch_get_main_queue(), ^{
-			if (img) {
+			self.capturing = NO;
+			if (img && gen == self.captureGen) {
 				self.previewView.image = img;
 			}
 			self.statusLabel.text = [NSString stringWithFormat:@" %ux%u luma=%u #%u %dms ",
 			    info.width, info.height, info.luma, info.seq, ms];
+			if (self.live) {
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+				    dispatch_get_main_queue(), ^{ [self scheduleNextCapture]; });
+			}
 		});
 	});
 }
