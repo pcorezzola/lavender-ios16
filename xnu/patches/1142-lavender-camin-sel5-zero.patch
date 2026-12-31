@@ -1,0 +1,20 @@
+From: port_ios lavender
+Subject: [PATCH 1142] lavender: keep sel=5 returning 0 (busy/resetting), keep sel=61 returning 1
+
+On hardware (1141), returning 1 for sel=5 made applecamerad poll sel=5
+every 100 ms waiting for it to clear to 0. Keep sel=5 at 0 and test
+sel=61 returning 1.
+
+---
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -349,7 +349,7 @@
+ 			for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 				args->scalarOutput[i] = 0;
+ 			}
+-			if (selector == 5u || selector == 61u) {
++			if (selector == 61u) {
+ 				args->scalarOutput[0] = 1;
+ 			}
+ 		}
