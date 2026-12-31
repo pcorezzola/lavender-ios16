@@ -313,6 +313,13 @@ bt_uart(void)
 #define CSR_2400            0x44u       /* / (16 * 96) */
 #define CSR_115200          0xeeu       /* / (16 * 2) */
 
+/* 48 MHz = GPLL0 600 MHz * 2 / 25: 3 Mbaud is that divided by 16. */
+#define BT_RCG_M_3M         2u
+#define BT_RCG_N_3M         25u
+#define CSR_3000000         0xffu       /* / (16 * 1) */
+#define QCA_BAUD_3000000    0x0eu       /* vendor command 0xfc48 */
+#define BT_BAUD_3M          3000000u
+
 #define QCA_POWER_ON_PULSE  0xfcu
 #define QCA_POWER_OFF_PULSE 0xc0u
 
@@ -325,6 +332,9 @@ static struct {
 	unsigned rxn;
 	uint32_t errors;
 } bt;
+
+/* The line rate after bring-up: 115200, or 3000000 with boot-arg lavbtbaud. */
+static uint32_t bt_baud = 115200;
 
 static void
 bt_wr(vm_offset_t base, uint32_t off, uint32_t v)
@@ -347,6 +357,23 @@ bt_gcc_wait_clear(uint32_t off, uint32_t mask)
 	return false;
 }
 
+/* UART1 source clock: GPLL0 600 MHz * m / n. */
+static bool
+bt_rcg_set(uint32_t m, uint32_t n)
+{
+	bt_wr(bt.gcc, BT_GCC_RCG_CMD + 0x4u, BT_RCG_CFG);
+	bt_wr(bt.gcc, BT_GCC_RCG_CMD + 0x8u, m);
+	bt_wr(bt.gcc, BT_GCC_RCG_CMD + 0xcu, ~(n - m) & 0xffffu);
+	bt_wr(bt.gcc, BT_GCC_RCG_CMD + 0x10u, ~n & 0xffffu);
+	bt_wr(bt.gcc, BT_GCC_RCG_CMD, bt_rd(bt.gcc, BT_GCC_RCG_CMD) | 1u);
+	if (!bt_gcc_wait_clear(BT_GCC_RCG_CMD, 1u)) {
+		printf("SWEET BT: RCG update did not finish, cmd %08x\n",
+		    bt_rd(bt.gcc, BT_GCC_RCG_CMD));
+		return false;
+	}
+	return true;
+}
+
 static bool
 bt_clocks_on(void)
 {
@@ -357,14 +384,7 @@ bt_clocks_on(void)
 		    bt_rd(bt.gcc, BT_GCC_AHB_CBCR));
 		return false;
 	}
-	bt_wr(bt.gcc, BT_GCC_RCG_CMD + 0x4u, BT_RCG_CFG);
-	bt_wr(bt.gcc, BT_GCC_RCG_CMD + 0x8u, BT_RCG_M);
-	bt_wr(bt.gcc, BT_GCC_RCG_CMD + 0xcu, ~(BT_RCG_N - BT_RCG_M) & 0xffffu);
-	bt_wr(bt.gcc, BT_GCC_RCG_CMD + 0x10u, ~BT_RCG_N & 0xffffu);
-	bt_wr(bt.gcc, BT_GCC_RCG_CMD, bt_rd(bt.gcc, BT_GCC_RCG_CMD) | 1u);
-	if (!bt_gcc_wait_clear(BT_GCC_RCG_CMD, 1u)) {
-		printf("SWEET BT: RCG update did not finish, cmd %08x\n",
-		    bt_rd(bt.gcc, BT_GCC_RCG_CMD));
+	if (!bt_rcg_set(BT_RCG_M, BT_RCG_N)) {
 		return false;
 	}
 	bt_wr(bt.gcc, BT_GCC_APPS_CBCR, bt_rd(bt.gcc, BT_GCC_APPS_CBCR) | 1u);
@@ -632,6 +652,43 @@ bt_bringup(void)
 	return answered;
 }
 
+/*
+ * Move controller and port to 3 Mbaud, as Linux hci_qca.c does before the
+ * firmware download: RFR is held off while both sides change, so what the
+ * controller says at the new rate waits for the port. True if it then answers.
+ * On failure the next bt_bringup() power-cycles the controller, so any state
+ * it was left in does not matter.
+ */
+static bool
+bt_go_3m(void)
+{
+	static const uint8_t set_baud[] = {
+		0x01, 0x48, 0xfc, 0x01, QCA_BAUD_3000000
+	};
+	static const uint8_t read_version[] = { 0x01, 0x01, 0x10, 0x00 };
+
+	bt_announce("switch the line to 3 Mbaud");
+	bt_wr(bt.uart, U_MR1, 0);
+	bt_wr(bt.uart, U_CR, CR_RESET_RFR);
+	if (!bt_tx(set_baud, sizeof(set_baud))) {
+		return false;
+	}
+	IOSleep(10);
+	if (!bt_rcg_set(BT_RCG_M_3M, BT_RCG_N_3M)) {
+		return false;
+	}
+	bt_uart_setup(CSR_3000000, 31);
+	bt_wr(bt.uart, U_MR1, MR1_RX_RDY_CTL | MR1_RFR_LEVEL |
+	    ((bt_rd(bt.pin[2], 0x4) & 1u) ? 0u : MR1_CTS_CTL));
+	bt.rxn = 0;
+	bt.errors = 0;
+	bt_rx_for(100);
+	bt_print_rx("after the baud change");
+	bt_hci("Read Local Version at 3 Mbaud", read_version,
+	    sizeof(read_version));
+	return bt.rxn >= 7 && bt.rx[0] == 0x04;
+}
+
 #ifdef LAV_BT_HAS_FW
 /*
  * B2. Firmware download as Linux btqca.c does it for the WCN3990, staying at
@@ -766,9 +823,10 @@ bt_nvm_prepare(void)
 		}
 		if (id == 17 && len >= 3) {
 			printf("SWEET BT: NVM HCI tag: %02x %02x %02x -> %02x %02x %02x\n",
-			    d[0], d[1], d[2], d[0] & 0x7f, d[1], 0);
+			    d[0], d[1], d[2], d[0] & 0x7f, d[1],
+			    bt_baud == BT_BAUD_3M ? QCA_BAUD_3000000 : 0);
 			d[0] &= 0x7f;
-			d[2] = 0;
+			d[2] = bt_baud == BT_BAUD_3M ? QCA_BAUD_3000000 : 0;
 		} else if (id == 27 && len >= 1) {
 			printf("SWEET BT: NVM deep sleep tag: %02x -> %02x\n",
 			    d[0], d[0] & 0xfe);
@@ -843,7 +901,7 @@ bt_firmware(void)
 #define BT_TIOCSETA         0x80487414u
 #define BT_TIOCSETAW        0x80487415u
 #define BT_TIOCSETAF        0x80487416u
-#define BT_LINE_BAUD        115200ul
+#define BT_LINE_BAUD        ((unsigned long)bt_baud)
 #define BT_CRTSCTS          0x30000ul
 
 struct bt_termios {                     /* Darwin LP64 struct termios */
@@ -897,6 +955,11 @@ static unsigned
 bt_trace_len(const uint8_t *p, unsigned n)
 {
 	unsigned m = n < BT_TRACE_BYTES ? n : BT_TRACE_BYTES;
+
+	/* long ACL packets are audio: logging them would slow the line down */
+	if (n > 64 && p[0] == 0x02) {
+		return 0;
+	}
 
 	if (n >= 4 && p[0] == 0x01) {
 		unsigned op = p[1] | ((unsigned)p[2] << 8);
@@ -1340,7 +1403,8 @@ lavender_bt_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	uint32_t delay_s;
 	uint32_t stage = 0;
-	bool clocked;
+	uint32_t want_baud = 115200;
+	bool clocked, alive;
 
 	(void)PE_parse_boot_argn("lavbt", &stage, sizeof(stage));
 	/* The control must exist before launchd's bluetoothd (about 32 s). */
@@ -1364,8 +1428,26 @@ lavender_bt_thread(__unused void *arg, __unused wait_result_t wr)
 		}
 		printf("SWEET BT: B0 probe done\n");
 	}
-	if (stage >= 2 && bt_bringup() && stage >= 3 && bt_firmware() &&
-	    stage >= 4) {
+	if (stage < 2) {
+		return;
+	}
+	(void)PE_parse_boot_argn("lavbtbaud", &want_baud, sizeof(want_baud));
+	alive = bt_bringup();
+	if (alive && stage >= 3 && want_baud == BT_BAUD_3M) {
+		bt_baud = BT_BAUD_3M;
+		alive = bt_go_3m() && bt_firmware();
+		if (!alive) {
+			printf("SWEET BT: 3 Mbaud failed, starting over at 115200\n");
+			bt_baud = 115200;
+			(void)bt_rcg_set(BT_RCG_M, BT_RCG_N);
+			alive = bt_bringup() && bt_firmware();
+		}
+	} else if (alive && stage >= 3) {
+		alive = bt_firmware();
+	}
+	printf("SWEET BT: line at %u baud, %s\n", bt_baud,
+	    alive ? "controller answering" : "controller not answering");
+	if (alive && stage >= 4) {
 		bt_serve();
 	}
 }
