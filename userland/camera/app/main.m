@@ -1,0 +1,200 @@
+#import <UIKit/UIKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include "lvcam.h"
+#include "lvcam_raw.h"
+
+@interface CamViewController : UIViewController
+@property (nonatomic, strong) UIImageView *previewView;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIButton *shutterButton;
+@property (nonatomic, strong) UISegmentedControl *modeControl;
+@property (nonatomic, strong) dispatch_queue_t camQueue;
+@property (nonatomic, assign) int camFd;
+@property (nonatomic, assign) BOOL live;
+@property (nonatomic, assign) uint32_t currentMode;
+@end
+
+@implementation CamViewController
+
+- (uint32_t)modeForSegment:(NSInteger)idx {
+	switch (idx) {
+	case 0: return LVCAM_MODE_S5KGM1_1280x720;   /* Trasera principal */
+	case 1: return LVCAM_MODE_OV13855_2112x1568; /* Frontal */
+	case 2: return LVCAM_MODE_2592x1944;         /* Aux 5MP */
+	default: return LVCAM_MODE_S5KGM1_1280x720;
+	}
+}
+
+- (void)viewDidLoad {
+	[super viewDidLoad];
+	self.view.backgroundColor = [UIColor blackColor];
+	self.camQueue = dispatch_queue_create("com.lavender.cam.capture", DISPATCH_QUEUE_SERIAL);
+	self.currentMode = LVCAM_MODE_S5KGM1_1280x720;
+	self.camFd = open("/dev/lvcam", O_RDWR);
+
+	self.previewView = [[UIImageView alloc] initWithFrame:self.view.bounds];
+	self.previewView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+	self.previewView.contentMode = UIViewContentModeScaleAspectFit;
+	self.previewView.backgroundColor = [UIColor blackColor];
+	[self.view addSubview:self.previewView];
+
+	self.statusLabel = [[UILabel alloc] init];
+	self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+	self.statusLabel.textColor = [UIColor whiteColor];
+	self.statusLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
+	self.statusLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
+	self.statusLabel.textAlignment = NSTextAlignmentCenter;
+	self.statusLabel.layer.cornerRadius = 10;
+	self.statusLabel.clipsToBounds = YES;
+	self.statusLabel.text = (self.camFd >= 0) ? @" /dev/lvcam listo " : @" ERROR: /dev/lvcam ";
+	[self.view addSubview:self.statusLabel];
+
+	self.modeControl = [[UISegmentedControl alloc] initWithItems:@[@"Trasera", @"Frontal", @"Aux 5MP"]];
+	self.modeControl.translatesAutoresizingMaskIntoConstraints = NO;
+	self.modeControl.selectedSegmentIndex = 0;
+	self.modeControl.backgroundColor = [[UIColor darkGrayColor] colorWithAlphaComponent:0.7];
+	self.modeControl.selectedSegmentTintColor = [UIColor systemYellowColor];
+	[self.modeControl setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]} forState:UIControlStateNormal];
+	[self.modeControl setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor blackColor]} forState:UIControlStateSelected];
+	[self.modeControl addTarget:self action:@selector(modeChanged:) forControlEvents:UIControlEventValueChanged];
+	[self.view addSubview:self.modeControl];
+
+	self.shutterButton = [UIButton buttonWithType:UIButtonTypeCustom];
+	self.shutterButton.translatesAutoresizingMaskIntoConstraints = NO;
+	self.shutterButton.backgroundColor = [UIColor whiteColor];
+	self.shutterButton.layer.cornerRadius = 36;
+	self.shutterButton.layer.borderWidth = 4;
+	self.shutterButton.layer.borderColor = [[UIColor lightGrayColor] CGColor];
+	[self.shutterButton addTarget:self action:@selector(shutterTapped:) forControlEvents:UIControlEventTouchUpInside];
+	[self.view addSubview:self.shutterButton];
+
+	UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+	[NSLayoutConstraint activateConstraints:@[
+		[self.statusLabel.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
+		[self.statusLabel.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+		[self.statusLabel.heightAnchor constraintEqualToConstant:30],
+		[self.statusLabel.widthAnchor constraintGreaterThanOrEqualToConstant:220],
+
+		[self.shutterButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-24],
+		[self.shutterButton.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+		[self.shutterButton.widthAnchor constraintEqualToConstant:72],
+		[self.shutterButton.heightAnchor constraintEqualToConstant:72],
+
+		[self.modeControl.bottomAnchor constraintEqualToAnchor:self.shutterButton.topAnchor constant:-18],
+		[self.modeControl.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+		[self.modeControl.widthAnchor constraintEqualToConstant:280],
+	]];
+
+	if (self.camFd >= 0) {
+		[self captureOneFrame];
+	}
+}
+
+- (void)modeChanged:(UISegmentedControl *)sender {
+	self.currentMode = [self modeForSegment:sender.selectedSegmentIndex];
+	self.statusLabel.text = [NSString stringWithFormat:@" Cambiando a mode=%u... ", self.currentMode];
+	[self captureOneFrame];
+}
+
+- (void)shutterTapped:(UIButton *)sender {
+	(void)sender;
+	[self captureOneFrame];
+}
+
+- (void)captureOneFrame {
+	if (self.camFd < 0) {
+		self.statusLabel.text = @" /dev/lvcam no disponible ";
+		return;
+	}
+	uint32_t mode = self.currentMode;
+	int fd = self.camFd;
+	dispatch_async(self.camQueue, ^{
+		CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+		struct lvcam_capture_req req;
+		memset(&req, 0, sizeof(req));
+		req.mode = mode;
+		if (ioctl(fd, LVCAM_IOC_CAPTURE, &req) < 0) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				self.statusLabel.text = [NSString stringWithFormat:@" Error capture mode=%u ", mode];
+			});
+			return;
+		}
+		struct lvcam_info info;
+		memset(&info, 0, sizeof(info));
+		if (ioctl(fd, LVCAM_IOC_INFO, &info) < 0 || info.frame_bytes == 0) {
+			return;
+		}
+		uint8_t *raw = (uint8_t *)malloc(info.frame_bytes);
+		if (!raw) {
+			return;
+		}
+		ssize_t got = 0;
+		while ((size_t)got < info.frame_bytes) {
+			ssize_t r = pread(fd, raw + got, info.frame_bytes - (size_t)got, got);
+			if (r <= 0) {
+				free(raw);
+				return;
+			}
+			got += r;
+		}
+		uint32_t out_w = info.width >> 1;
+		uint32_t out_h = info.height >> 1;
+		size_t out_bytes = (size_t)out_w * out_h * 4u;
+		uint8_t *bgra = (uint8_t *)malloc(out_bytes);
+		if (!bgra) {
+			free(raw);
+			return;
+		}
+		lvcam_raw10_to_bgra_half(raw, info.width, info.height, info.stride, info.format, bgra);
+		free(raw);
+
+		CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+		CGContextRef ctx = CGBitmapContextCreate(bgra, out_w, out_h, 8, out_w * 4u, cs,
+		    (CGBitmapInfo)(kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little));
+		CGImageRef cg = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
+		UIImageOrientation orient = (mode == LVCAM_MODE_OV13855_2112x1568)
+		    ? UIImageOrientationLeftMirrored
+		    : UIImageOrientationRight;
+		UIImage *img = cg ? [UIImage imageWithCGImage:cg scale:1.0 orientation:orient] : nil;
+		if (cg) CGImageRelease(cg);
+		if (ctx) CGContextRelease(ctx);
+		CGColorSpaceRelease(cs);
+		free(bgra);
+
+		int ms = (int)((CFAbsoluteTimeGetCurrent() - t0) * 1000.0);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (img) {
+				self.previewView.image = img;
+			}
+			self.statusLabel.text = [NSString stringWithFormat:@" %ux%u luma=%u #%u %dms ",
+			    info.width, info.height, info.luma, info.seq, ms];
+		});
+	});
+}
+
+@end
+
+@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@end
+
+@implementation AppDelegate
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+	(void)application; (void)launchOptions;
+	self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
+	self.window.rootViewController = [[CamViewController alloc] init];
+	[self.window makeKeyAndVisible];
+	return YES;
+}
+@end
+
+int main(int argc, char *argv[]) {
+	@autoreleasepool {
+		return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
+	}
+}
