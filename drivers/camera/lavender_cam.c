@@ -1526,6 +1526,21 @@ cam_spin_us(uint32_t us)
 	}
 }
 
+/* 1148: cache SPMI OBS/CHNL/CFG and TLMM GPIO62 mappings so repeated
+ * /dev/lvcam captures never exhaust kernel io_submap (kmem_alloc error 3). */
+static vm_offset_t spmi_cfg_map;
+static vm_offset_t spmi_obs_map[512];
+static vm_offset_t spmi_chnl_map[512];
+static vm_offset_t g_tlmm_g62;
+
+static inline void
+cam_dbg_wait(unsigned ms)
+{
+	if (!g_lvcam_fast) {
+		cam_wait(ms);
+	}
+}
+
 static int
 cam_spmi_init(void)
 {
@@ -1535,14 +1550,14 @@ cam_spmi_init(void)
 		return 0;
 	}
 	printf("SWEET CAM: spmi: mapping the core\n");
-	cam_wait(300);
+	cam_dbg_wait(300);
 	spmi_core = ml_io_map(CAM_SPMI_CORE_PA, 0x1000);
 	if (spmi_core == 0) {
 		printf("SWEET CAM: SPMI core map failed\n");
 		return EIO;
 	}
 	printf("SWEET CAM: spmi: core mapped at %#lx\n", (unsigned long)spmi_core);
-	cam_wait(300);
+	cam_dbg_wait(300);
 	printf("SWEET CAM: spmi: reading the arbiter version\n");
 	version = cam_rd(spmi_core, 0);
 	printf("SWEET CAM: spmi: version %#x\n", version);
@@ -1589,7 +1604,10 @@ cam_spmi_read(uint8_t sid, uint16_t addr, uint8_t *out)
 		    addr >> 8);
 		return EIO;
 	}
-	chan = ml_io_map(CAM_SPMI_OBS_PA + CAM_SPMI_STRIDE * apid, 0x1000);
+	if (spmi_obs_map[apid] == 0) {
+		spmi_obs_map[apid] = ml_io_map(CAM_SPMI_OBS_PA + CAM_SPMI_STRIDE * apid, 0x1000);
+	}
+	chan = spmi_obs_map[apid];
 	if (chan == 0) {
 		return EIO;
 	}
@@ -1640,7 +1658,10 @@ cam_spmi_write(uint8_t sid, uint16_t addr, uint8_t val)
 		    addr >> 8);
 		return EIO;
 	}
-	cfg = ml_io_map(CAM_SPMI_CFG_PA, 0x1000);
+	if (spmi_cfg_map == 0) {
+		spmi_cfg_map = ml_io_map(CAM_SPMI_CFG_PA, 0x1000);
+	}
+	cfg = spmi_cfg_map;
 	if (cfg == 0) {
 		return EIO;
 	}
@@ -1648,7 +1669,10 @@ cam_spmi_write(uint8_t sid, uint16_t addr, uint8_t val)
 		printf("SWEET CAM: SPMI APID %u is not APPS-owned\n", apid);
 		return EACCES;
 	}
-	chan = ml_io_map(CAM_SPMI_CHNLS_PA + CAM_SPMI_STRIDE * apid, 0x1000);
+	if (spmi_chnl_map[apid] == 0) {
+		spmi_chnl_map[apid] = ml_io_map(CAM_SPMI_CHNLS_PA + CAM_SPMI_STRIDE * apid, 0x1000);
+	}
+	chan = spmi_chnl_map[apid];
 	if (chan == 0) {
 		return EIO;
 	}
@@ -1712,7 +1736,7 @@ cam_pad_save(uint8_t sid, uint16_t periph, struct cam_pad *pad)
 	for (i = 0; i < CAM_NITEMS(offs); i++) {
 		printf("SWEET CAM: spmi: pad %#x read reg %02x\n", periph,
 		    offs[i]);
-		cam_wait(300);
+		cam_dbg_wait(300);
 		if (cam_spmi_read(sid, (uint16_t)((periph << 8) | offs[i]),
 		    &p[i]) != 0) {
 			return EIO;
@@ -1926,7 +1950,7 @@ cam_f1_rails_up(void)
 		return EINVAL;
 	}
 	printf("SWEET CAM: rails step 1: reading the AVDD and reset pins\n");
-	cam_wait(300);
+	cam_dbg_wait(300);
 	cam_avdd_cfg = cam_rd(tlmm, CAM_GPIO_AVDD0 * 0x1000u);
 	cam_avdd_io = cam_rd(tlmm, CAM_GPIO_AVDD0 * 0x1000u + 4u);
 	cam_rst_cfg = cam_rd(tlmm, CAM_GPIO_RESET0 * 0x1000u);
@@ -1936,11 +1960,11 @@ cam_f1_rails_up(void)
 	    CAM_GPIO_RESET0, cam_rst_cfg, cam_rst_io);
 
 	printf("SWEET CAM: rails step 2: driving reset low\n");
-	cam_wait(300);
+	cam_dbg_wait(300);
 	cam_tlmm_drive(CAM_GPIO_RESET0, 0);
 	printf("SWEET CAM: rails step 3: reset io now %08x\n",
 	    cam_rd(tlmm, CAM_GPIO_RESET0 * 0x1000u + 4u));
-	cam_wait(300);
+	cam_dbg_wait(300);
 	cam_tlmm_drive(CAM_GPIO_AVDD0, 1);
 	printf("SWEET CAM: rails step 4: VANA io now %08x\n",
 	    cam_rd(tlmm, CAM_GPIO_AVDD0 * 0x1000u + 4u));
@@ -1956,7 +1980,7 @@ cam_f1_rails_up(void)
 		return 0;
 	}
 	printf("SWEET CAM: rails step 5: reading the PM660L pad\n");
-	cam_wait(300);
+	cam_dbg_wait(300);
 	cam_dvdd_saved = cam_pad_save(CAM_PM660L_SID, CAM_PM660L_DVDD0,
 	    &cam_dvdd) == 0;
 	if (!cam_dvdd_saved) {
@@ -1970,7 +1994,7 @@ cam_f1_rails_up(void)
 		return EIO;
 	}
 	printf("SWEET CAM: rails step 6: driving VDIG high\n");
-	cam_wait(300);
+	cam_dbg_wait(300);
 	err = cam_pad_drive(CAM_PM660L_SID, CAM_PM660L_DVDD0, 1);
 	if (err != 0) {
 		printf("SWEET CAM: VDIG did not take (%d); powering down\n",
@@ -1984,7 +2008,7 @@ cam_f1_rails_up(void)
 		return err;
 	}
 	printf("SWEET CAM: rails step 7: enabling MCLK0 (24 MHz)\n");
-	cam_wait(300);
+	cam_dbg_wait(300);
 	if (cam_mclk_on() != 0) {
 		printf("SWEET CAM: MCLK0 did not come up; releasing the reset "
 		    "anyway\n");
@@ -2007,7 +2031,7 @@ cam_f1_rails_down(void)
 		return;
 	}
 	printf("SWEET CAM: rails down: reset low, then the rails\n");
-	cam_wait(300);
+	cam_dbg_wait(300);
 	cam_tlmm_drive(CAM_GPIO_RESET0, 0);
 	cam_wait(1);
 	if (cam_dvdd_saved) {
@@ -6349,7 +6373,8 @@ cam_f6d_s5kgm1(int is_3m)
 		printf("SWEET CAM: F6d: mmcc/tlmm map failed\n");
 		return;
 	}
-	tlmm_g62 = ml_io_map(0x0393e000ull, 0x1000u);
+	if (g_tlmm_g62 == 0) { g_tlmm_g62 = ml_io_map(0x0393e000ull, 0x1000u); }
+	tlmm_g62 = g_tlmm_g62;
 	if (tlmm_g62 == 0) {
 		printf("SWEET CAM: F6d: TLMM north gpio62 map failed\n");
 		return;
@@ -6678,7 +6703,8 @@ lvcam_dev_capture_s5kgm1(const struct lvcam_capture_req *req)
 	g_lvcam_busy = 1;
 	if (mmcc == 0) { mmcc = ml_io_map(CAM_MMCC_PA, CAM_MMCC_SIZE); }
 	if (tlmm == 0) { tlmm = ml_io_map(CAM_TLMM_SOUTH_PA, CAM_TLMM_SOUTH_SIZE); }
-	tlmm_g62 = ml_io_map(0x0393e000ull, 0x1000u);
+	if (g_tlmm_g62 == 0) { g_tlmm_g62 = ml_io_map(0x0393e000ull, 0x1000u); }
+	tlmm_g62 = g_tlmm_g62;
 	if (mmcc == 0 || tlmm == 0 || tlmm_g62 == 0) {
 		g_lvcam_busy = 0;
 		return ENXIO;
