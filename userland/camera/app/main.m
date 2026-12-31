@@ -1,6 +1,8 @@
 #import <UIKit/UIKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -152,6 +154,32 @@
 		}
 		lvcam_raw10_to_bgra_half(raw, info.width, info.height, info.stride, info.format, bgra);
 		free(raw);
+
+		/* Auto-exposure + simple gamma boost so dim indoor frames (luma 15..40) are clearly visible. */
+		uint32_t maxv = 1u;
+		size_t npix = (size_t)out_w * out_h;
+		for (size_t i = 0; i < npix; i += 8) {
+			uint8_t b = bgra[i * 4u + 0u];
+			uint8_t g = bgra[i * 4u + 1u];
+			uint8_t r = bgra[i * 4u + 2u];
+			if (r > maxv) maxv = r;
+			if (g > maxv) maxv = g;
+			if (b > maxv) maxv = b;
+		}
+		if (maxv < 32u) maxv = 32u;
+		uint8_t lut[256];
+		for (int v = 0; v < 256; v++) {
+			float n = (float)v / (float)maxv;
+			if (n > 1.0f) n = 1.0f;
+			int outv = (int)(sqrtf(n) * 255.0f + 0.5f);
+			lut[v] = (uint8_t)(outv > 255 ? 255 : outv);
+		}
+		for (size_t i = 0; i < npix; i++) {
+			bgra[i * 4u + 0u] = lut[bgra[i * 4u + 0u]];
+			bgra[i * 4u + 1u] = lut[bgra[i * 4u + 1u]];
+			bgra[i * 4u + 2u] = lut[bgra[i * 4u + 2u]];
+			bgra[i * 4u + 3u] = 0xffu;
+		}
 
 		CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
 		CGContextRef ctx = CGBitmapContextCreate(bgra, out_w, out_h, 8, out_w * 4u, cs,
