@@ -1,0 +1,25 @@
+From: port_ios lavender
+Subject: [PATCH 1136] lavender: publish IOResources applecamerad=true under lavcamin=1
+
+Boot-arg gated diagnostic probe so launchd spawns /usr/sbin/applecamerad
+and live.txt logs every IOKit class, path and property it searches for.
+
+---
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -198,6 +198,14 @@
+ 		lav_reason = (volatile uint32_t *)(imem + LAV_IMEM_REASON);
+ 		PE_halt_restart = lav_halt_restart;
+ 	}
++
++	/* 1136: optional probe to make launchd spawn /usr/sbin/applecamerad
++	 * so live.txt logs every IOKit service/path it looks for. */
++	uint32_t lavcamin = 0;
++	if (PE_parse_boot_argn("lavcamin", &lavcamin, sizeof(lavcamin)) && lavcamin != 0) {
++		IOService::publishResource("applecamerad", kOSBooleanTrue);
++		IOLog("SWEET CAM: published IOResources applecamerad=true (lavcamin=%u)\n", lavcamin);
++	}
+ 
+ 	uint64_t deadline;
+ 	nanoseconds_to_deadline(10 * NSEC_PER_SEC, &deadline);
