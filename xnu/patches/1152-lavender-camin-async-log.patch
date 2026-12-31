@@ -1,0 +1,24 @@
+From: port_ios lavender
+Subject: [PATCH 1152] lavender: log AppleH10CamInUserClient sel=43 asyncWakePort and asyncReference
+
+When applecamerad finishes sel=3->38->5->61->15->7->55 it calls sel=43 twice
+with a 24-byte struct. Log asyncWakePort and asyncReference so we can inspect
+what notification ports it registers before advancing to sel=10.
+
+---
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -434,4 +434,12 @@
+ 			    nw > 4 ? w[4] : 0u, nw > 5 ? w[5] : 0u);
+ 		}
++		if (selector == 43u && args) {
++			IOLog("SWEET CAMIN: sel=43 asyncPort=%p refCnt=%u ref[0..2]=%#llx %#llx %#llx\n",
++			    (void *)args->asyncWakePort,
++			    args->asyncReferenceCount,
++			    (args->asyncReference && args->asyncReferenceCount > 0) ? args->asyncReference[0] : 0ull,
++			    (args->asyncReference && args->asyncReferenceCount > 1) ? args->asyncReference[1] : 0ull,
++			    (args->asyncReference && args->asyncReferenceCount > 2) ? args->asyncReference[2] : 0ull);
++		}
+ 	}
+ 	if (selector == 10u && args && args->scalarInputCount >= 2u) {
