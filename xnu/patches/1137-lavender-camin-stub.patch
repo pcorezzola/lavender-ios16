@@ -1,0 +1,136 @@
+From: port_ios lavender
+Subject: [PATCH 1137] lavender: add AppleH10CamIn + AppleH10CamInUserClient diagnostic stub
+
+Under lavcamin=1, registers IOService class AppleH10CamIn and publishes
+IOResources["applecamerad"] = true so applecamerad connects and logs
+every externalMethod selector and buffer size to live.txt.
+
+---
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -8,6 +8,7 @@
+ #if defined(SWEET)
+ #include <IOKit/IOCPU.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOUserClient.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <sys/sysctl.h>
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -199,11 +200,13 @@
+ 		PE_halt_restart = lav_halt_restart;
+ 	}
+ 
+-	/* 1136: optional probe to make launchd spawn /usr/sbin/applecamerad
+-	 * so live.txt logs every IOKit service/path it looks for. */
++	/* 1136/1137: optional probe to register AppleH10CamIn and make launchd
++	 * spawn /usr/sbin/applecamerad so live.txt logs every request. */
+ 	uint32_t lavcamin = 0;
+ 	if (PE_parse_boot_argn("lavcamin", &lavcamin, sizeof(lavcamin)) && lavcamin != 0) {
++		extern void LavCamInStart(void);
++		LavCamInStart();
+ 		IOService::publishResource("applecamerad", kOSBooleanTrue);
+-		IOLog("SWEET CAM: published IOResources applecamerad=true (lavcamin=%u)\n", lavcamin);
++		IOLog("SWEET CAM: started AppleH10CamIn stub and published applecamerad=true (lavcamin=%u)\n", lavcamin);
+ 	}
+ 
+@@ -264,4 +267,99 @@
+ {
+ 	return cpuName;
+ }
++
++/*
++ * 1137: minimal AppleH10CamIn + AppleH10CamInUserClient bring-up stub.
++ * Only started when boot-arg lavcamin=1 is set; logs every client open,
++ * selector, and input/output shape so we can see the exact protocol
++ * applecamerad expects on iOS 16.7.16 (D22).
++ */
++class AppleH10CamInUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AppleH10CamInUserClient)
++public:
++	bool start(IOService *provider) override;
++	IOReturn clientClose(void) override;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
++};
++
++class AppleH10CamIn : public IOService {
++	OSDeclareDefaultStructors(AppleH10CamIn)
++public:
++	bool start(IOService *provider) override;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    OSDictionary *properties, IOUserClient **handler) override;
++};
++
++OSDefineMetaClassAndStructors(AppleH10CamInUserClient, IOUserClient)
++OSDefineMetaClassAndStructors(AppleH10CamIn, IOService)
++
++bool
++AppleH10CamInUserClient::start(IOService *provider)
++{
++	bool ok = IOUserClient::start(provider);
++	IOLog("SWEET CAMIN: user client start ok=%d\n", ok ? 1 : 0);
++	return ok;
++}
++
++IOReturn
++AppleH10CamInUserClient::clientClose(void)
++{
++	IOLog("SWEET CAMIN: user client close\n");
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleH10CamInUserClient::externalMethod(uint32_t selector,
++    IOExternalMethodArguments *args,
++    IOExternalMethodDispatch * /* dispatch */,
++    OSObject * /* target */, void * /* reference */)
++{
++	IOLog("SWEET CAMIN: sel=%u scIn=%u stIn=%u scOut=%u stOut=%u a0=%#llx a1=%#llx\n",
++	    selector,
++	    args ? args->scalarInputCount : 0u,
++	    args ? args->structureInputSize : 0u,
++	    args ? args->scalarOutputCount : 0u,
++	    args ? args->structureOutputSize : 0u,
++	    (args && args->scalarInputCount > 0) ? args->scalarInput[0] : 0ull,
++	    (args && args->scalarInputCount > 1) ? args->scalarInput[1] : 0ull);
++	return kIOReturnUnsupported;
++}
++
++bool
++AppleH10CamIn::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	registerService();
++	IOLog("SWEET CAMIN: AppleH10CamIn registered\n");
++	return true;
++}
++
++IOReturn
++AppleH10CamIn::newUserClient(task_t /* owningTask */, void * /* securityID */,
++    UInt32 type, OSDictionary * /* properties */, IOUserClient **handler)
++{
++	AppleH10CamInUserClient *uc = OSTypeAlloc(AppleH10CamInUserClient);
++	IOLog("SWEET CAMIN: newUserClient type=%u\n", (unsigned)type);
++	if (!uc || !uc->init() || !uc->attach(this) || !uc->start(this)) {
++		OSSafeReleaseNULL(uc);
++		return kIOReturnError;
++	}
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++extern "C" void
++LavCamInStart(void)
++{
++	IOService *root = IOService::getPlatform();
++	AppleH10CamIn *svc = OSTypeAlloc(AppleH10CamIn);
++	if (!root || !svc || !svc->init() || !svc->attach(root) || !svc->start(root)) {
++		OSSafeReleaseNULL(svc);
++		IOLog("SWEET CAMIN: failed to start AppleH10CamIn\n");
++	}
++}
+ #endif /* SWEET */
