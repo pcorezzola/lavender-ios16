@@ -1,0 +1,42 @@
+From: port_ios lavender
+Subject: [PATCH 1139] lavender: advance AppleH10CamInUserClient handshake past sel 38/5/61/15/7
+
+Returns kIOReturnSuccess with zeroed outputs for selectors 38, 5, 61, 15,
+and 7, and logs a2 so applecamerad advances to the next stage of init.
+
+---
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -316,17 +316,28 @@
+     IOExternalMethodDispatch * /* dispatch */,
+     OSObject * /* target */, void * /* reference */)
+ {
+-	IOLog("SWEET CAMIN: sel=%u scIn=%u stIn=%u scOut=%u stOut=%u a0=%#llx a1=%#llx\n",
++	IOLog("SWEET CAMIN: sel=%u scIn=%u stIn=%u scOut=%u stOut=%u a0=%#llx a1=%#llx a2=%#llx\n",
+ 	    selector,
+ 	    args ? args->scalarInputCount : 0u,
+ 	    args ? args->structureInputSize : 0u,
+ 	    args ? args->scalarOutputCount : 0u,
+ 	    args ? args->structureOutputSize : 0u,
+ 	    (args && args->scalarInputCount > 0) ? args->scalarInput[0] : 0ull,
+-	    (args && args->scalarInputCount > 1) ? args->scalarInput[1] : 0ull);
+-	if (selector == 3u || selector == 4u) {
++	    (args && args->scalarInputCount > 1) ? args->scalarInput[1] : 0ull,
++	    (args && args->scalarInputCount > 2) ? args->scalarInput[2] : 0ull);
++	if (selector == 3u || selector == 4u || selector == 5u ||
++	    selector == 7u || selector == 15u || selector == 38u ||
++	    selector == 61u) {
++		if (args && args->scalarOutput && args->scalarOutputCount > 0) {
++			for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++				args->scalarOutput[i] = 0;
++			}
++		}
++		if (args && args->structureOutput && args->structureOutputSize > 0) {
++			bzero(args->structureOutput, args->structureOutputSize);
++		}
+ 		IOLog("SWEET CAMIN: sel=%u -> kIOReturnSuccess\n", selector);
+ 		return kIOReturnSuccess;
+ 	}
+ 	return kIOReturnUnsupported;
+ }
