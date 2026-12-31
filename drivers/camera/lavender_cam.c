@@ -7219,13 +7219,13 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
 	    cam_rd(mmcc, 0x31a4u),
 	    cam_rd(mmcc, 0x3738u));
 	cam_wr(vfe, 0x58u, 1u);
-	for (i = 0; i < 400u; i++) {
+	for (i = 0; i < 800u; i++) {
 		s0 = cam_rd(vfe, 0x6Cu);
 		s1 = cam_rd(vfe, 0x70u);
 		if ((s0 & 0x100u) != 0u) { break; }
 		cam_wait(1);
 	}
-	cam_wait(50);
+	cam_wait(20);
 	s0 = cam_rd(vfe, 0x6Cu);
 	s1 = cam_rd(vfe, 0x70u);
 	bus_err = cam_rd(vfe, 0xC94u);

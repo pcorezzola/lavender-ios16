@@ -60,6 +60,8 @@ static void app_log(const char *msg) {
 	self.statusLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
 	self.statusLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
 	self.statusLabel.textAlignment = NSTextAlignmentCenter;
+	self.statusLabel.adjustsFontSizeToFitWidth = YES;
+	self.statusLabel.minimumScaleFactor = 0.7;
 	self.statusLabel.layer.cornerRadius = 10;
 	self.statusLabel.clipsToBounds = YES;
 	self.statusLabel.text = (self.camFd >= 0) ? @" /dev/lvcam listo " : @" ERROR: /dev/lvcam ";
@@ -98,9 +100,9 @@ static void app_log(const char *msg) {
 	UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
 	[NSLayoutConstraint activateConstraints:@[
 		[self.statusLabel.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
-		[self.statusLabel.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+		[self.statusLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+		[self.statusLabel.trailingAnchor constraintEqualToAnchor:self.liveButton.leadingAnchor constant:-8],
 		[self.statusLabel.heightAnchor constraintEqualToConstant:30],
-		[self.statusLabel.widthAnchor constraintGreaterThanOrEqualToConstant:220],
 
 		[self.liveButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
 		[self.liveButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
@@ -310,7 +312,7 @@ static void app_log(const char *msg) {
 		    (CGBitmapInfo)(kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little));
 		CGImageRef cg = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
 		UIImageOrientation orient = (mode == LVCAM_MODE_OV13855_2112x1568)
-		    ? UIImageOrientationLeftMirrored
+		    ? UIImageOrientationRightMirrored
 		    : UIImageOrientationRight;
 		UIImage *img = cg ? [UIImage imageWithCGImage:cg scale:1.0 orientation:orient] : nil;
 		if (cg) CGImageRelease(cg);
