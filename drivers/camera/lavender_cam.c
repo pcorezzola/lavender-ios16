@@ -291,10 +291,17 @@ cam_wait(unsigned ms)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
+/* 1147: skip the 2 s debug log pauses in cam_announce() while serving
+ * /dev/lvcam captures so live preview runs at real speed instead of ~12 s/frame. */
+static int g_lvcam_fast;
+
 /* Announce, then give the log 2 s to leave the machine. */
 static void
 cam_announce(const char *what)
 {
+	if (g_lvcam_fast) {
+		return;
+	}
 	printf("SWEET CAM: about to %s\n", what);
 	cam_wait(2000);
 }
@@ -5317,8 +5324,13 @@ lvcam_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag,
 	case LVCAM_IOC_INFO:
 		*(struct lvcam_info *)data = g_lvcam_info;
 		return 0;
-	case LVCAM_IOC_CAPTURE:
-		return lvcam_dev_capture((const struct lvcam_capture_req *)data);
+	case LVCAM_IOC_CAPTURE: {
+		int err;
+		g_lvcam_fast = 1;
+		err = lvcam_dev_capture((const struct lvcam_capture_req *)data);
+		g_lvcam_fast = 0;
+		return err;
+	}
 	case LVCAM_IOC_STOP:
 		return 0;
 	default:
@@ -6855,7 +6867,7 @@ lvcam_dev_capture_s5kgm1(const struct lvcam_capture_req *req)
 		if ((s0 & 0x100u) != 0u) { break; }
 		cam_wait(1);
 	}
-	cam_wait(300);
+	cam_wait(30);
 	s0 = cam_rd(vfe, 0x6Cu);
 	s1 = cam_rd(vfe, 0x70u);
 	bus_err = cam_rd(vfe, 0xC94u);
