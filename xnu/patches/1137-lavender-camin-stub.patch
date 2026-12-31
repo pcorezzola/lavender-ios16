@@ -123,7 +123,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +	return kIOReturnSuccess;
 +}
 +
-+extern "C" void
++void
 +LavCamInStart(void)
 +{
 +	IOService *root = IOService::getPlatform();
