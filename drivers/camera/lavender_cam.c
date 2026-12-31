@@ -7066,6 +7066,7 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
 	}
 	cam_vfe_clk_576();
 	cam_rcg_on(CAM_MMCC_VFE0_CLK_SRC, CAM_CFG_VFE0_576MHZ);
+	cam_rcg_on(CAM_MMCC_CSI0_CLK_SRC, CAM_CFG_CSI0_200MHZ);
 	cam_rcg_on(0x3160u, CAM_CFG_CSI0_200MHZ);
 	cam_rcg_on(CAM_MMCC_CSIPHY_SRC, CAM_CFG_CSI0_200MHZ);
 	cam_rcg_on(0x3060u, CAM_CFG_CSI0_200MHZ);
@@ -7073,6 +7074,12 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
 	(void)cam_branch_on(0x36a8u);
 	(void)cam_branch_on(0x3720u);
 	(void)cam_branch_on(0x3704u);
+	/* 1149: also keep CSI0/RDI clocks on so ISPIF accepts VFE0 routing writes
+	 * when switching from S5KGM1 to OV13855. */
+	(void)cam_branch_on(0x30BCu);
+	(void)cam_branch_on(0x30B4u);
+	(void)cam_branch_on(0x30E4u);
+	(void)cam_branch_on(0x30D4u);
 	(void)cam_branch_on(0x3188u);
 	(void)cam_branch_on(0x3184u);
 	(void)cam_branch_on(0x31b4u);
@@ -7201,10 +7208,16 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
 	cam_wr(ispif, CAM_ISPIF_VFE0_INSEL, (2u << 4));
 	cam_wr(ispif, CAM_ISPIF_VFE0_RDICID0, 1u);
 	cam_wr(ispif, CAM_ISPIF_VFE0_CMD0, 0xFFFFFDFFu);
-	printf("SWEET CAM: /dev/lvcam OV13855 post-wr insel=%08x rdicid0=%08x ctrl0=%08x\n",
+	printf("SWEET CAM: /dev/lvcam OV13855 post-wr insel=%08x rdicid0=%08x ctrl0=%08x "
+	    "ver=%08x c36a8=%08x c30b4=%08x c31a4=%08x c3738=%08x\n",
 	    cam_rd(ispif, CAM_ISPIF_VFE0_INSEL),
 	    cam_rd(ispif, CAM_ISPIF_VFE0_RDICID0),
-	    cam_rd(ispif, CAM_ISPIF_VFE0_CTRL0));
+	    cam_rd(ispif, CAM_ISPIF_VFE0_CTRL0),
+	    cam_rd(ispif, 0x0000u),
+	    cam_rd(mmcc, 0x36a8u),
+	    cam_rd(mmcc, 0x30b4u),
+	    cam_rd(mmcc, 0x31a4u),
+	    cam_rd(mmcc, 0x3738u));
 	cam_wr(vfe, 0x58u, 1u);
 	for (i = 0; i < 400u; i++) {
 		s0 = cam_rd(vfe, 0x6Cu);
@@ -7212,7 +7225,7 @@ lvcam_dev_capture_ov13855(const struct lvcam_capture_req *req)
 		if ((s0 & 0x100u) != 0u) { break; }
 		cam_wait(1);
 	}
-	cam_wait(500);
+	cam_wait(50);
 	s0 = cam_rd(vfe, 0x6Cu);
 	s1 = cam_rd(vfe, 0x70u);
 	bus_err = cam_rd(vfe, 0xC94u);
