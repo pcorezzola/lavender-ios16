@@ -38,7 +38,16 @@ int main(void){
   for(uint32_t k=0;k<n;k++)lavender_qmi_rx(0,50+0x4012,0x4012,b,k);}
  /* modem mode: get, set online, get */
  sent=0;fake_ms+=100;lavender_qmi_service(2,1,0,50+0x4013);q_c[C_UIM].up=0;run(5000);assert(log_msg[0]==0x2d&&log_msg[1]==0x2e&&log_msg[2]==0x2d);
+ /* lavsim=2: a "detected" application gets activated, once */
+ {uint8_t c[64]={0};uint32_t o=8;c[o++]=1;c[o]=1;c[o+5]=1;o+=6;c[o]=2;c[o+1]=1;c[o+6]=3;c[o+7]=0xa0;c[o+9]=0x87;o+=7+3+7;n=7;q_put(b,600,&n,0x10,c,(uint16_t)o);mk(b,4,0,0x32,n);
+  q_simlvl=2;q_activated=0;g_sim.mode=0;lavender_qmi_service(0x0b,2,0,50+0x4012);q_c[C_UIM].up=1;q_c[C_UIM].step=1;q_c[C_UIM].pending=0;q_c[C_UIM].next=0;
+  lavender_qmi_rx(0,50+0x4012,0x4012,b,n);assert(g_sim.aid_len==3&&g_sim.aid_slot==1);sent=0;run(100);assert(sent==1&&log_msg[0]==0x38&&q_activated);
+  assert(q_c[C_UIM].req_len==7+5+8&&q_c[C_UIM].req[7]==1&&q_c[C_UIM].req[10]==0&&q_c[C_UIM].req[11]==1&&q_c[C_UIM].req[12]==0x10&&q_c[C_UIM].req[15]==1&&q_c[C_UIM].req[16]==3&&q_c[C_UIM].req[17]==0xa0);}
+ q_c[C_UIM].up=0;
+ /* network name and signal */
+ {uint8_t s[7]={1,1,1,1,1,8,0},p[]={0xd2,2,0x36,1,5,'C','l','a','r','o'},l[6]={0xc0,0xf6,0xa6,0xff,0,0};n=7;q_put(b,600,&n,1,s,6);q_put(b,600,&n,0x12,p,sizeof(p));mk(b,2,0,0x24,n);sim_network(b,n);assert(g_sim.rat==8&&!strcmp(g_sim.name,"Claro")&&g_sim.mnc==310);
+  n=7;q_put(b,600,&n,0x14,l,6);mk(b,2,0,0x4f,n);sim_signal(b,n);assert(g_sim.dbm==-90);for(uint32_t k=0;k<n;k++){sim_signal(b,k);sim_network(b,k);}q_sim_text(t,256);puts(t);}
  /* junk */
  size_t pg=(size_t)getpagesize();uint8_t*guard=mmap(0,2*pg,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(guard!=MAP_FAILED&&!mprotect(guard+pg,pg,PROT_NONE));
- srand(1);for(int i=0;i<300000;i++){uint8_t j[80];uint32_t l=(uint32_t)rand()%80;for(uint32_t k=0;k<l;k++)j[k]=(uint8_t)rand();if(l>6){j[0]=(uint8_t)(rand()%3*2);uint8_t ms[]={0x20,0x22,0x24,0x25,0x2c,0x32,0x2f};j[3]=ms[rand()%7];j[4]=0;j[7]=0x10;}uint8_t*h=guard+pg-l;memcpy(h,j,l);fflush(stdout);if(!freopen("/dev/null","w",stdout))return 1;lavender_qmi_rx(0,50+0x4011+i%4,0x4010+i%5,h,l);}
+ srand(1);for(int i=0;i<300000;i++){uint8_t j[80];uint32_t l=(uint32_t)rand()%80;for(uint32_t k=0;k<l;k++)j[k]=(uint8_t)rand();if(l>6){j[0]=(uint8_t)(rand()%3*2);uint8_t ms[]={0x20,0x22,0x24,0x25,0x2c,0x32,0x2f,0x4f};j[3]=ms[rand()%8];j[4]=0;j[7]=0x10;}uint8_t*h=guard+pg-l;memcpy(h,j,l);fflush(stdout);if(!freopen("/dev/null","w",stdout))return 1;lavender_qmi_rx(0,50+0x4011+i%4,0x4010+i%5,h,l);}
  fprintf(stderr,"PASS\n");return 0;}

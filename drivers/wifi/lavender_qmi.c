@@ -74,10 +74,12 @@ void lavender_qmi_tick(void);
 
 #define UIM_REG_EVENTS  0x2e
 #define UIM_CARD_STATUS 0x2f
+#define UIM_CHANGE_SESSION 0x38
 #define UIM_CARD_IND    0x32
 #define DMS_GET_MODE    0x2d
 #define DMS_SET_MODE    0x2e
 #define NAS_SERVING     0x24
+#define NAS_SIGNAL      0x4f
 
 #define REPLY_MS        5000u
 #define MAX_TRIES       3u
@@ -128,10 +130,15 @@ struct sim_state {
 	uint8_t slots, slot_card[2], slot_error[2], slot_apps[2];
 	int mode, reg;
 	uint16_t mcc, mnc;
+	uint8_t rat;                            /* 4 GSM, 5 UMTS, 8 LTE */
+	int dbm;                                /* LTE RSRP, else RSSI; 0 none */
+	char name[24];                          /* operator, as the network says */
+	uint8_t aid_slot, aid_len, aid[16];     /* first application; not logged */
 };
 static struct sim_state g_sim = { .mode = -1, .reg = -1 };
 
 static uint32_t q_gps, q_simlvl;
+static int q_activated;
 static int q_args;
 
 static LCK_GRP_DECLARE(q_lck_grp, "lavender_qmi");
@@ -447,6 +454,25 @@ uim_next(struct qmi_client *c, uint64_t now)
 	if (c->step == 0) {
 		q_put(c->req, sizeof(c->req), &n, 0x01, &mask, 4);
 		c_request(c, UIM_REG_EVENTS, n, now);
+	} else if (q_simlvl >= 2 && !q_activated && g_sim.mode == 0 &&
+	    g_sim.app_state == 1 && (g_sim.app_type == 1 ||
+	    g_sim.app_type == 2) && g_sim.aid_len != 0) {
+		/*
+		 * The application stays "detected" until somebody starts the
+		 * primary provisioning session (Android's RIL does). Once.
+		 */
+		uint8_t session[2] = { 0, 1 }, app[2 + sizeof(g_sim.aid)];
+
+		app[0] = g_sim.aid_slot;
+		app[1] = g_sim.aid_len;
+		memcpy(app + 2, g_sim.aid, g_sim.aid_len);
+		q_put(c->req, sizeof(c->req), &n, 0x01, session, 2);
+		q_put(c->req, sizeof(c->req), &n, 0x10, app,
+		    (uint16_t)(2 + g_sim.aid_len));
+		q_activated = 1;
+		printf("SWEET SIM: activating the application in slot %u\n",
+		    g_sim.aid_slot);
+		c_request(c, UIM_CHANGE_SESSION, n, now);
 	} else {
 		c_request(c, UIM_CARD_STATUS, n, now);
 	}
@@ -474,7 +500,10 @@ c_next(struct qmi_client *c, uint64_t now)
 	case C_LOC: loc_next(c, now); break;
 	case C_UIM: uim_next(c, now); break;
 	case C_DMS: dms_next(c, now); break;
-	case C_NAS: c_request(c, NAS_SERVING, QMI_HDR, now); break;
+	case C_NAS:
+		c_request(c, (c->step & 1) ? NAS_SIGNAL : NAS_SERVING, QMI_HDR,
+		    now);
+		break;
 	default: break;
 	}
 }
@@ -489,7 +518,7 @@ c_advance(struct qmi_client *c, uint64_t now)
 	case C_LOC: c->next = now; break;
 	case C_UIM: c->next = c->step == 1 ? now : now + 15000; break;
 	case C_DMS: c->next = c->step <= 2 ? now + 1000 : now + 5000; break;
-	default:    c->next = now + 15000; break;
+	default:    c->next = now + 5000; break;
 	}
 }
 
@@ -601,6 +630,7 @@ sim_parse(const uint8_t *v, uint32_t len, struct sim_state *s)
 	s->card = 0;
 	s->error = s->app_type = s->app_state = s->pin1 = s->pin1_left = 0;
 	s->slots = (uint8_t)cards;
+	s->aid_slot = s->aid_len = 0;
 	memset(s->slot_card, 0, sizeof(s->slot_card));
 	memset(s->slot_error, 0, sizeof(s->slot_error));
 	memset(s->slot_apps, 0, sizeof(s->slot_apps));
@@ -638,6 +668,11 @@ sim_parse(const uint8_t *v, uint32_t len, struct sim_state *s)
 				s->app_state = v[o + 1];
 				s->pin1 = v[o + 7 + aid + 1];
 				s->pin1_left = v[o + 7 + aid + 2];
+				if (aid != 0 && aid <= sizeof(s->aid)) {
+					s->aid_slot = (uint8_t)(c + 1);
+					s->aid_len = (uint8_t)aid;
+					memcpy(s->aid, v + o + 7, aid);
+				}
 			}
 			o += 7 + aid + 7;
 		}
@@ -703,6 +738,26 @@ sim_network(const uint8_t *d, uint32_t len)
 		return;
 	}
 	reg = v[0];
+	/* registration, CS, PS, network, then the list of radios */
+	if (q_tlv_len(v) >= 6 && v[4] != 0) {
+		g_sim.rat = v[5];
+	}
+	v = q_find(d, len, 0x12, 5);
+	if (v != NULL) {
+		unsigned k = 0, l = v[4];
+
+		if (l > (unsigned)q_tlv_len(v) - 5) {
+			l = q_tlv_len(v) - 5;
+		}
+		lck_mtx_lock(&q_lck);
+		for (unsigned i = 0; i < l && k + 1 < sizeof(g_sim.name); i++) {
+			if (v[5 + i] >= 0x20 && v[5 + i] < 0x7f) {
+				g_sim.name[k++] = (char)v[5 + i];
+			}
+		}
+		g_sim.name[k] = '\0';
+		lck_mtx_unlock(&q_lck);
+	}
 	v = q_find(d, len, 0x12, 4);
 	if (v != NULL) {
 		memcpy(plmn, v, 4);
@@ -718,6 +773,24 @@ sim_network(const uint8_t *d, uint32_t len)
 	printf("SWEET SIM: network %s, operator %u-%u\n", reg == 1 ?
 	    "REGISTERED" : reg == 2 ? "searching" : reg == 3 ? "denied" :
 	    "not registered", plmn[0], plmn[1]);
+}
+
+static void
+sim_signal(const uint8_t *d, uint32_t len)
+{
+	const uint8_t *v;
+	int dbm = 0;
+
+	if ((v = q_find(d, len, 0x14, 6)) != NULL) {            /* LTE */
+		dbm = (int16_t)(v[2] | (v[3] << 8));
+	} else if ((v = q_find(d, len, 0x13, 3)) != NULL) {     /* WCDMA */
+		dbm = (int8_t)v[0];
+	} else if ((v = q_find(d, len, 0x12, 1)) != NULL) {     /* GSM */
+		dbm = (int8_t)v[0];
+	}
+	lck_mtx_lock(&q_lck);
+	g_sim.dbm = dbm < 0 && dbm > -150 ? dbm : 0;
+	lck_mtx_unlock(&q_lck);
 }
 
 /* --- entry points --------------------------------------------------------- */
@@ -824,8 +897,12 @@ lavender_qmi_rx(uint32_t node, uint32_t port, uint32_t dst_port,
 			    msg == LOC_START ? ", session STARTED" : "");
 		} else if (c == &q_c[C_UIM] && msg == UIM_CARD_STATUS) {
 			sim_status(d, len);
+		} else if (c == &q_c[C_UIM] && msg == UIM_CHANGE_SESSION) {
+			printf("SWEET SIM: activation accepted\n");
 		} else if (c == &q_c[C_DMS] && msg == DMS_GET_MODE) {
 			sim_mode(d, len);
+		} else if (c == &q_c[C_NAS] && msg == NAS_SIGNAL) {
+			sim_signal(d, len);
 		} else if (c == &q_c[C_NAS]) {
 			sim_network(d, len);
 		}
@@ -907,9 +984,10 @@ q_sim_text(char *b, size_t n)
 	s = g_sim;
 	lck_mtx_unlock(&q_lck);
 	return snprintf(b, n, "known=%d card=%u error=%u app=%u state=%u "
-	    "pin1=%u pin1_left=%u mode=%d reg=%d mcc=%u mnc=%u", s.known,
+	    "pin1=%u pin1_left=%u mode=%d reg=%d mcc=%u mnc=%u rat=%u "
+	    "dbm=%d name=%s", s.known,
 	    s.card, s.error, s.app_type, s.app_state, s.pin1, s.pin1_left,
-	    s.mode, s.reg, s.mcc, s.mnc);
+	    s.mode, s.reg, s.mcc, s.mnc, s.rat, s.dbm, s.name);
 }
 
 #ifndef LAV_QMI_HOST_TEST
