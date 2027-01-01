@@ -201,7 +201,7 @@ camin_isqrt(uint32_t v)
 static void
 camin_convert(const uint8_t *raw, uint32_t sw, uint32_t sh, uint32_t stride,
     uint32_t bggr, uint8_t *yp, uint32_t ypitch, uint8_t *cp, uint32_t cpitch,
-    uint32_t dw, uint32_t dh, bool full_range)
+    uint32_t dw, uint32_t dh, bool full_range, bool flip)
 {
 	static uint32_t gain_r = 384, gain_b = 384;     /* 256 = 1.0 */
 	uint64_t sum_r = 0, sum_g = 0, sum_b = 0;
@@ -216,8 +216,7 @@ camin_convert(const uint8_t *raw, uint32_t sw, uint32_t sh, uint32_t stride,
 	y0 = (sh - ch) / 2u;
 
 	for (y = 0; y < dh; y++) {
-		/* both sensors are mounted upside down for what the iPhone X userland expects */
-		uint32_t sy = (y0 + (uint32_t)((uint64_t)(dh - 1u - y) * ch / dh)) & ~1u;
+		uint32_t sy = (y0 + (uint32_t)((uint64_t)(flip ? dh - 1u - y : y) * ch / dh)) & ~1u;
 		if (sy + 1u >= sh) {
 			sy = sh - 2u;
 		}
@@ -226,7 +225,7 @@ camin_convert(const uint8_t *raw, uint32_t sw, uint32_t sh, uint32_t stride,
 		uint8_t *out = yp + (size_t)y * ypitch;
 
 		for (x = 0; x < dw; x++) {
-			uint32_t sx = (x0 + (uint32_t)((uint64_t)(dw - 1u - x) * cw / dw)) & ~1u;
+			uint32_t sx = (x0 + (uint32_t)((uint64_t)(flip ? dw - 1u - x : x) * cw / dw)) & ~1u;
 			if (sx + 1u >= sw) {
 				sx = sw - 2u;
 			}
@@ -267,7 +266,7 @@ camin_convert(const uint8_t *raw, uint32_t sw, uint32_t sh, uint32_t stride,
 /* Put the newest camera frame into the NV12 surface with this id. */
 static bool
 camin_fill(uint32_t surface_id, const uint8_t *raw, uint32_t sw, uint32_t sh,
-    uint32_t stride, uint32_t bggr)
+    uint32_t stride, uint32_t bggr, bool flip)
 {
 	SweetSurface *s = sweet_surface_copy(surface_id);
 	bool done = false;
@@ -289,7 +288,7 @@ camin_fill(uint32_t surface_id, const uint8_t *raw, uint32_t sw, uint32_t sh,
 		camin_convert(raw, sw, sh, stride, bggr,
 		    (uint8_t *)(base + y->offset), y->bytesPerRow,
 		    (uint8_t *)(base + c->offset), c->bytesPerRow,
-		    y->width & ~1u, y->height & ~1u, s->pixelFormat == 0x34323066u /* 420f */);
+		    y->width & ~1u, y->height & ~1u, s->pixelFormat == 0x34323066u /* 420f */, flip);
 		/* the GPU reads physical memory without snooping the CPU caches */
 		sweet_dcache_clean((vm_offset_t)base, s->allocSize);
 		done = true;
@@ -356,7 +355,8 @@ camin_thread(void *, wait_result_t)
 		IOLockUnlock(camin_lock);
 
 		for (uint32_t i = 0; i < nuse; i++) {
-			if (!camin_fill(use[i].surface, raw, sw, sh, stride, bggr)) {
+			/* only the front sensor is upside down for the iPhone X userland */
+			if (!camin_fill(use[i].surface, raw, sw, sh, stride, bggr, channel >= 2u)) {
 				CAMIN_LOG("surface %u (%ux%u) could not be filled\n",
 				    use[i].surface, use[i].width, use[i].height);
 			}
