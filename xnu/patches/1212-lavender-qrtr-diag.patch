@@ -1,0 +1,86 @@
+lavender: with lavgps/lavsim, serve the modem DIAG sockets over QRTR
+
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -2602,8 +2602,59 @@
+ 	pd_reqs++;
+ 	printf("SWEET WLAN: pd-mapper \"%s\" -> %u domain(s)\n", name, cnt);
+ }
++
++/*
++ * Qualcomm DIAG over QRTR (downstream diagfwd_socket.c): the AP serves
++ * service 0x1001 for the modem, instance 0 control, 2 data, 4 DCI. The
++ * modem's diag task starves ~44 s after boot; see whether it wants these.
++ */
++#define DIAG_SVC      0x1001
++#define PORT_DIAG     0x4300    /* + instance */
+ 
++static unsigned diag_pkts;
++static boolean_t diag_mask_sent;
++
+ static void
++wlan_diag_announce(void)
++{
++	static const uint32_t inst[] = { 0, 2, 4 };
++
++	for (unsigned i = 0; i < 3; i++) {
++		struct qrtr_ctrl d = { QRTR_TYPE_NEW_SERVER, DIAG_SVC,
++		    inst[i], QRTR_NODE_APPS, PORT_DIAG + inst[i] };
++
++		wlan_qrtr_send_ctl(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL,
++		    q_modem_node, QRTR_PORT_CTRL, &d, sizeof(d));
++	}
++	printf("SWEET DIAG: announced 0x1001 instances 0 2 4\n");
++}
++
++static void
++wlan_diag_rx(uint32_t src_node, uint32_t src_port, uint32_t dst_port,
++    const uint8_t *d, uint32_t len)
++{
++	/* Feature mask: bits 0 2 9 11 13 (sockets) 14. */
++	static const uint8_t mask[] = { 8, 0, 0, 0, 6, 0, 0, 0, 2, 0, 0, 0,
++		0x05, 0x6a };
++
++	if (diag_pkts < 40) {
++		diag_pkts++;
++		printf("SWEET DIAG: inst %u from %u:%x len %u:",
++		    dst_port - PORT_DIAG, src_node, src_port, len);
++		for (uint32_t i = 0; i < len && i < 24; i++) {
++			printf(" %02x", d[i]);
++		}
++		printf("\n");
++	}
++	if (dst_port == PORT_DIAG && !diag_mask_sent) {
++		diag_mask_sent = TRUE;
++		wlan_qrtr_send(QRTR_TYPE_DATA, PORT_DIAG, src_node, src_port,
++		    mask, sizeof(mask));
++		printf("SWEET DIAG: sent feature mask\n");
++	}
++}
++
++static void
+ wlan_svc_announce(void)
+ {
+ 	struct qrtr_ctrl c = { QRTR_TYPE_NEW_SERVER, 0x40, 0x101,
+@@ -2647,6 +2698,9 @@
+ 			    sizeof(s));
+ 			printf("SWEET WLAN: announced memshare\n");
+ 		}
++	}
++	if (lavender_qmi_on()) {
++		wlan_diag_announce();
+ 	}
+ }
+ 
+@@ -2657,6 +2711,11 @@
+ 	uint16_t txn, msg;
+ 
+ 	if (lavender_qmi_rx(src_node, src_port, dst_port, d, len)) {
++		return TRUE;
++	}
++	if (lavender_qmi_on() && (dst_port == PORT_DIAG ||
++	    dst_port == PORT_DIAG + 2 || dst_port == PORT_DIAG + 4)) {
++		wlan_diag_rx(src_node, src_port, dst_port, d, len);
+ 		return TRUE;
+ 	}
+ 	if (dst_port == PORT_RMTFS) {

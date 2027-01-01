@@ -1,0 +1,30 @@
+lavender: with lavgps/lavsim, acknowledge every GLINK channel the modem opens
+
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -2832,6 +2832,12 @@
+ 			if (!g_open_sent) {
+ 				wlan_glink_open();
+ 			}
++		} else if (lavender_qmi_on()) {
++			/*
++			 * Linux acknowledges every channel the modem opens.
++			 * Without intents the modem cannot send data on them.
++			 */
++			wlan_glink_cmd(CMD_OPEN_ACK, (uint16_t)m.p1, 0);
+ 		}
+ 		break;
+ 	}
+@@ -2909,6 +2915,12 @@
+ 		break;
+ 	case CMD_RX_INTENT_REQ:
+ 		wlan_rx_advance(8);
++		if (m.p1 != g_rcid) {
++			/* Not our channel: no intents for it. */
++			printf("SWEET WLAN: glink intent req ignored rcid %u\n",
++			    m.p1);
++			break;
++		}
+ 		wlan_glink_intents(1, MAX(m.p2, GLINK_INTENT_SIZE));
+ 		wlan_glink_cmd(CMD_RX_INTENT_REQ_ACK, GLINK_LCID, 1);
+ 		break;
