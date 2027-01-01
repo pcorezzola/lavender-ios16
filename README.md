@@ -52,6 +52,7 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | 🚧 | **Bluetooth** | Experimental: a speaker connects and plays, the sound is choppy. [How to set it up](docs/BLUETOOTH.md) |
 | ❌ | **SIM card** | No calls, messages or mobile data |
 | ❌ | **Microphone and headphones** | Only the speaker works |
+| ❌ | **Vibration** | The phone does not vibrate yet (unlock gesture, keyboard, calls and alerts). Being worked on |
 | ⚠️ | **System glitches** | Some widgets stay empty and some apps or services close by themselves |
 
 ## Where we are now

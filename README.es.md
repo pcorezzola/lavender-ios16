@@ -53,6 +53,7 @@ Es un proyecto de investigación hecho por gusto. **No está listo para usarse c
 | 🚧 | **Bluetooth** | Experimental: un parlante se conecta y suena, el sonido sale entrecortado. [Cómo activarlo](docs/BLUETOOTH.md) |
 | ❌ | **Tarjeta SIM** | Sin llamadas, mensajes ni datos móviles |
 | ❌ | **Micrófono y auriculares** | Por ahora solo el altavoz |
+| ❌ | **Vibración** | El teléfono todavía no vibra (gesto de desbloqueo, teclado, llamadas y avisos). Estamos trabajando en eso |
 | ⚠️ | **Fallas del sistema** | Algunos widgets quedan vacíos y algunas apps o servicios se cierran solos |
 
 ## En qué estamos ahora
