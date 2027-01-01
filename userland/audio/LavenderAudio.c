@@ -419,6 +419,8 @@ device_of(AudioObjectID object)
 	return NULL;
 }
 
+static void haptic_tuning(void);        /* the actuator's settings, below */
+
 /* The one format of a stream: 16-bit samples at LAV_AUDIO_RATE, so many channels. */
 static AudioStreamBasicDescription
 format_of(AudioObjectID stream)
