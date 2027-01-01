@@ -1,6 +1,7 @@
 # Vibration
 
-**State: written, not yet tried on the phone.**
+**State: the motor vibrates from the kernel (2027-01-01, shim 1300, `echo` to `/dev/lavender-haptic`). The iOS side
+(plug-in, feedbacks, LavVibra) has not been confirmed yet.**
 
 ## Hardware
 
