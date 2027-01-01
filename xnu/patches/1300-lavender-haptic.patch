@@ -1,0 +1,447 @@
+From: port_ios lavender
+Subject: [PATCH 1300] lavender: PM660 vibration motor, /dev/lavender-haptic (lavvib=1)
+
+Drives the ERM motor on the PM660 haptics block (SPMI slave 1, 0xc000) with
+the settings of the Android device tree. The writes go through the guarded
+SPMI path of the codec (0510b, 0801). A kernel thread stops the motor when
+the requested time is over.
+
+---
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -115,6 +115,7 @@
+ bsd/dev/santoni_sdhci.c			standard
+ bsd/dev/santoni_touch.c			standard
+ bsd/dev/lavender_gpu.c			standard
++bsd/dev/lavender_haptic.c		standard
+ bsd/dev/lavender_wlan.c			standard
+ bsd/dev/lavender_modem.c			standard
+ bsd/dev/lavender_qmi.c			standard
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -307,7 +307,17 @@
+ 	bool flash_led = sid == 3 && (addr >> 8) == 0xd3u &&
+ 	    (addr & 0xffu) >= 0x40u && (addr & 0xffu) <= 0x4cu;
+ 
+-	if (lsp_init() != 0 || (!pon_reason && !flash_led && (sid != 3 || (addr >> 8) != 0xf0))) {
++	/* 1300: and SID 1, the PM660 haptics block, the registers the vibration motor needs */
++	bool haptic = false;
++
++	if (sid == 1 && (addr >> 8) == 0xc0u) {
++		unsigned reg = addr & 0xffu;
++
++		haptic = reg == 0x46u || reg == 0x48u || (reg >= 0x4cu && reg <= 0x56u) ||
++		    reg == 0x58u || reg == 0x59u || reg == 0x5cu || reg == 0x70u;
++	}
++
++	if (lsp_init() != 0 || (!pon_reason && !flash_led && !haptic && (sid != 3 || (addr >> 8) != 0xf0))) {
+ 		return -1;
+ 	}
+ 	uint8_t lo = (uint8_t)(addr & 0xffu);
+@@ -316,7 +326,7 @@
+ 	    lo == 0xb2u || lo == 0xb3u || lo == 0xb4u || lo == 0xb5u ||
+ 	    lo == 0xb6u || lo == 0xc0u || lo == 0xc1u || lo == 0xc3u ||
+ 	    addr == 0xf146u;
+-	if (!allowed && !pon_reason && !flash_led) {
++	if (!allowed && !pon_reason && !flash_led && !haptic) {
+ 		return -1;
+ 	}
+ 	IOLockLock(lsp_lock);
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -813,8 +813,10 @@
+ 		extern void sweet_keys_init(void);
+ 		extern void sweet_usb_probe(void);
+ 		extern void sweet_usb_hold(void);
++		extern void lavender_haptic_init(void);
+ 
+ 		sweet_keys_init();
++		lavender_haptic_init();   /* 1300: the vibration motor, lavvib=1 */
+ 		sweet_usb_probe();
+ 		sweet_usb_hold();       /* 0210: sweetusbhold=1 stops the boot here */
+ 	}
+diff --git a/bsd/dev/lavender_haptic.c b/bsd/dev/lavender_haptic.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/lavender_haptic.c
+@@ -0,0 +1,377 @@
++/*
++ * The vibration motor of the Redmi Note 7 (lavender): an eccentric rotating mass (ERM) on the haptics
++ * block of the PM660, over SPMI (slave 1, peripheral 0xc000). The settings are the ones of the phone's
++ * Android device tree (qcom,haptic@c000): ERM, direct play, 3200 mV, 800 mA, square wave, 6667 us, brake.
++ * The register sequence is that of Qualcomm's qpnp-haptic driver.
++ *
++ * Boot-arg lavvib=1 creates /dev/lavender-haptic; without it nothing is touched.
++ *
++ *   ioctl LAV_HAPTIC_ON {ms, mv}   vibrate for ms from now (a new call replaces the one running)
++ *   ioctl LAV_HAPTIC_OFF           stop
++ *   ioctl LAV_HAPTIC_INFO          what the chip says
++ *   echo "200"      > /dev/lavender-haptic     200 ms at 3200 mV, for a test from a shell
++ *   echo "200 1800" > /dev/lavender-haptic
++ *
++ * The callers only leave a request; a kernel thread does all the SPMI traffic and stops the motor when
++ * the time is over, so the motor does not stay on if the program that asked for it dies. One request
++ * is at most LAV_HAPTIC_MAX_MS; requests that follow each other without a pause are cut after
++ * LAV_HAPTIC_RUN_MS, and the motor then rests for LAV_HAPTIC_REST_MS.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/ioccom.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <IOKit/IOLocks.h>
++#include <pexpert/pexpert.h>
++
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++
++extern int sweet_spmi_lavender_read(unsigned sid, unsigned addr, uint8_t *out);
++extern int sweet_spmi_lavender_write(unsigned sid, unsigned addr, uint8_t val);
++void lavender_haptic_init(void);
++
++#define HAP_SID                 1u
++#define HAP_BASE                0xc000u
++
++#define HAP_STATUS              0x0au
++#define HAP_STATUS_BUSY         0x02u
++#define HAP_STATUS_SHORT        0x08u
++#define HAP_EN_CTL              0x46u   /* bit 7: the module */
++#define HAP_EN_CTL2             0x48u   /* bit 0: brake */
++#define HAP_CFG1                0x4cu   /* bit 0: ERM */
++#define HAP_CFG2                0x4du   /* bit 0: square wave */
++#define HAP_SEL                 0x4eu   /* bits 5:4: play mode, 0 = direct */
++#define HAP_LRA_AUTO_RES        0x4fu
++#define HAP_VMAX                0x51u   /* bits 5:1, steps of 116 mV */
++#define HAP_ILIM                0x52u
++#define HAP_SC_DEB              0x53u
++#define HAP_RATE_CFG1           0x54u
++#define HAP_RATE_CFG2           0x55u
++#define HAP_INT_PWM             0x56u
++#define HAP_PWM_CAP             0x58u
++#define HAP_SC_CLR              0x59u
++#define HAP_BRAKE               0x5cu
++#define HAP_PLAY                0x70u   /* bit 7: play */
++
++#define HAP_MV_MIN              1200u
++#define HAP_MV_MAX              3200u   /* what Android gives this motor */
++#define LAV_HAPTIC_MAX_MS       2000u
++#define LAV_HAPTIC_RUN_MS       15000u
++#define LAV_HAPTIC_REST_MS      1000u
++#define HAP_SHORT_LIMIT         5u
++
++struct lav_haptic_on {
++	uint32_t ms;
++	uint32_t mv;            /* 0: HAP_MV_MAX */
++};
++
++struct lav_haptic_info {
++	uint32_t status;        /* register 0x0a, 0xffffffff if not read */
++	uint32_t pulses;        /* times the motor was started */
++	uint32_t shorts;        /* short circuits the chip reported */
++	uint32_t errors;        /* SPMI transfers that failed */
++};
++
++#define LAV_HAPTIC_ON           _IOW('V', 1, struct lav_haptic_on)
++#define LAV_HAPTIC_OFF          _IO('V', 2)
++#define LAV_HAPTIC_INFO         _IOR('V', 3, struct lav_haptic_info)
++
++static IOLock *hap_lock;
++static bool hap_started;
++/* the request, under hap_lock */
++static uint64_t hap_until;      /* mach time the motor is to stop at; 0 = off */
++static uint32_t hap_mv = HAP_MV_MAX;
++static struct lav_haptic_info hap_info = { .status = 0xffffffffu };
++
++static int
++hap_write(unsigned reg, uint8_t val)
++{
++	int err = sweet_spmi_lavender_write(HAP_SID, HAP_BASE | reg, val);
++
++	if (err != 0) {
++		hap_info.errors++;
++	}
++	return err;
++}
++
++static int
++hap_read(unsigned reg, uint8_t *val)
++{
++	int err = sweet_spmi_lavender_read(HAP_SID, HAP_BASE | reg, val);
++
++	if (err != 0) {
++		hap_info.errors++;
++	}
++	return err;
++}
++
++static int
++hap_update(unsigned reg, uint8_t mask, uint8_t val)
++{
++	uint8_t v = 0;
++
++	if (hap_read(reg, &v) != 0) {
++		return -1;
++	}
++	return hap_write(reg, (uint8_t)((v & ~mask) | (val & mask)));
++}
++
++static int
++hap_set_mv(uint32_t mv)
++{
++	return hap_update(HAP_VMAX, 0x7eu, (uint8_t)((mv / 116u) << 1));
++}
++
++static int
++hap_configure(void)
++{
++	int err = 0;
++
++	err |= hap_write(HAP_PLAY, 0x00u);
++	err |= hap_write(HAP_EN_CTL, 0x00u);
++	err |= hap_update(HAP_CFG1, 0x01u, 0x01u);              /* ERM */
++	err |= hap_write(HAP_LRA_AUTO_RES, 0x00u);
++	err |= hap_update(HAP_SEL, 0x30u, 0x00u);               /* direct */
++	err |= hap_set_mv(HAP_MV_MAX);
++	err |= hap_update(HAP_ILIM, 0x01u, 0x01u);              /* 800 mA */
++	err |= hap_update(HAP_SC_DEB, 0x07u, 0x01u);            /* 8 cycles */
++	err |= hap_update(HAP_INT_PWM, 0x03u, 0x01u);           /* 505 kHz */
++	err |= hap_update(HAP_PWM_CAP, 0x03u, 0x01u);
++	err |= hap_update(HAP_CFG2, 0x01u, 0x01u);              /* square */
++	err |= hap_write(HAP_RATE_CFG1, 0x35u);                 /* 6667 us in 5 us steps: 0x535 */
++	err |= hap_write(HAP_RATE_CFG2, 0x05u);
++	err |= hap_update(HAP_EN_CTL2, 0x01u, 0x01u);           /* brake */
++	err |= hap_write(HAP_BRAKE, 0x0fu);                     /* pattern 3 3 0 0 */
++	return err;
++}
++
++static void
++hap_motor_stop(void)
++{
++	uint8_t status = 0;
++
++	(void)hap_write(HAP_PLAY, 0x00u);
++	/* let the brake finish: at most 5 times four periods of the drive */
++	for (unsigned i = 0; i < 5; i++) {
++		if (hap_read(HAP_STATUS, &status) != 0 || (status & HAP_STATUS_BUSY) == 0) {
++			break;
++		}
++		IOSleep(27);
++	}
++	(void)hap_write(HAP_EN_CTL, 0x00u);
++}
++
++static bool
++hap_motor_start(uint32_t mv)
++{
++	uint8_t status = 0;
++
++	if (hap_set_mv(mv) != 0 || hap_write(HAP_EN_CTL, 0x80u) != 0 || hap_write(HAP_PLAY, 0x80u) != 0) {
++		hap_motor_stop();
++		return false;
++	}
++	hap_info.pulses++;
++	if (hap_read(HAP_STATUS, &status) == 0 && (status & HAP_STATUS_SHORT) != 0) {
++		hap_info.shorts++;
++		printf("SWEET HAPTIC: the chip reports a short circuit (%u)\n", hap_info.shorts);
++		(void)hap_write(HAP_SC_CLR, 0x01u);
++		hap_motor_stop();
++		return false;
++	}
++	return true;
++}
++
++static void
++hap_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	bool on = false;
++	uint32_t playing_mv = 0;
++	uint64_t run_limit = 0, rest_until = 0;
++
++	IOLockLock(hap_lock);
++	for (;;) {
++		uint64_t now = mach_absolute_time(), wake;
++		bool want = hap_until > now && now >= rest_until && hap_info.shorts < HAP_SHORT_LIMIT;
++		uint32_t mv = hap_mv;
++
++		if (on && now >= run_limit) {
++			printf("SWEET HAPTIC: %u ms without a pause: resting\n", LAV_HAPTIC_RUN_MS);
++			clock_interval_to_deadline(LAV_HAPTIC_REST_MS, NSEC_PER_MSEC, &rest_until);
++			want = false;
++		}
++		if (on != want || (on && mv != playing_mv)) {
++			IOLockUnlock(hap_lock);
++			if (!want) {
++				hap_motor_stop();
++				on = false;
++			} else if (on) {
++				(void)hap_set_mv(mv);
++			} else {
++				on = hap_motor_start(mv);
++				clock_interval_to_deadline(LAV_HAPTIC_RUN_MS, NSEC_PER_MSEC, &run_limit);
++			}
++			playing_mv = mv;
++			IOLockLock(hap_lock);
++			if (want && !on) {
++				hap_until = 0;  /* it did not start: drop the request */
++			}
++			continue;               /* the request may have changed meanwhile */
++		}
++		if (on) {
++			wake = hap_until < run_limit ? hap_until : run_limit;
++			IOLockSleepDeadline(hap_lock, &hap_until, wake, THREAD_UNINT);
++		} else {
++			IOLockSleep(hap_lock, &hap_until, THREAD_UNINT);
++		}
++	}
++}
++
++static void
++hap_request(uint32_t ms, uint32_t mv)
++{
++	uint64_t until = 0;
++
++	if (ms > LAV_HAPTIC_MAX_MS) {
++		ms = LAV_HAPTIC_MAX_MS;
++	}
++	if (mv == 0 || mv > HAP_MV_MAX) {
++		mv = HAP_MV_MAX;
++	} else if (mv < HAP_MV_MIN) {
++		mv = HAP_MV_MIN;
++	}
++	if (ms != 0) {
++		clock_interval_to_deadline(ms, NSEC_PER_MSEC, &until);
++	}
++	IOLockLock(hap_lock);
++	hap_until = until;
++	hap_mv = mv;
++	IOLockWakeup(hap_lock, &hap_until, false);
++	IOLockUnlock(hap_lock);
++}
++
++static int
++hap_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++hap_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	char text[24];
++	uint32_t number[2] = { 0, 0 };
++	int n = 0, error;
++	user_ssize_t len = uio_resid(uio);
++
++	if (len <= 0 || len >= (user_ssize_t)sizeof(text)) {
++		return EINVAL;
++	}
++	if ((error = uiomove(text, (int)len, uio)) != 0) {
++		return error;
++	}
++	for (int i = 0; i < (int)len && n < 2; i++) {
++		if (text[i] >= '0' && text[i] <= '9') {
++			if (number[n] < 100000u) {
++				number[n] = number[n] * 10u + (uint32_t)(text[i] - '0');
++			}
++			if (i + 1 >= (int)len || text[i + 1] < '0' || text[i + 1] > '9') {
++				n++;
++			}
++		}
++	}
++	if (n == 0) {
++		return EINVAL;
++	}
++	hap_request(number[0], number[1]);
++	return 0;
++}
++
++static int
++hap_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
++{
++	switch (cmd) {
++	case LAV_HAPTIC_ON: {
++		const struct lav_haptic_on *on = (const struct lav_haptic_on *)(void *)data;
++
++		hap_request(on->ms, on->mv);
++		return 0;
++	}
++	case LAV_HAPTIC_OFF:
++		hap_request(0, 0);
++		return 0;
++	case LAV_HAPTIC_INFO: {
++		struct lav_haptic_info info;
++		uint8_t status = 0;
++
++		info.status = sweet_spmi_lavender_read(HAP_SID, HAP_BASE | HAP_STATUS, &status) == 0 ? status : 0xffffffffu;
++		info.pulses = hap_info.pulses;
++		info.shorts = hap_info.shorts;
++		info.errors = hap_info.errors;
++		*(struct lav_haptic_info *)(void *)data = info;
++		return 0;
++	}
++	}
++	return ENOTTY;
++}
++
++static const struct cdevsw hap_cdevsw = {
++	.d_open       = hap_open,
++	.d_close      = hap_open,
++	.d_read       = eno_rdwrt,
++	.d_write      = hap_dev_write,
++	.d_ioctl      = hap_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0,
++};
++
++void
++lavender_haptic_init(void)
++{
++	int enabled = 0, major;
++	uint8_t type = 0, subtype = 0;
++	thread_t thread;
++
++	if (hap_started) {
++		return;
++	}
++	hap_started = true;
++	(void)PE_parse_boot_argn("lavvib", &enabled, sizeof(enabled));
++	if (!enabled) {
++		return;
++	}
++	hap_lock = IOLockAlloc();
++	if (hap_lock == NULL) {
++		return;
++	}
++	if (hap_read(0x04u, &type) != 0 || hap_read(0x05u, &subtype) != 0) {
++		printf("SWEET HAPTIC: the PM660 haptics block does not answer\n");
++		return;
++	}
++	if (hap_configure() != 0) {
++		printf("SWEET HAPTIC: configuration failed (type %#x subtype %#x, %u SPMI errors)\n", type, subtype, hap_info.errors);
++		return;
++	}
++	if (kernel_thread_start(hap_thread, NULL, &thread) != KERN_SUCCESS) {
++		return;
++	}
++	thread_deallocate(thread);
++	major = cdevsw_add(-1, &hap_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "lavender-haptic") == NULL) {
++		printf("SWEET HAPTIC: /dev/lavender-haptic cannot be made\n");
++		return;
++	}
++	printf("SWEET HAPTIC: /dev/lavender-haptic ready (PM660 type %#x subtype %#x)\n", type, subtype);
++}
++
++#endif /* ARM64_BOARD_CONFIG_LAVENDER */

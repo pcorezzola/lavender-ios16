@@ -28,7 +28,8 @@
  *               speaker route without a second virtual device of its own (its type 'vhaw', a
  *               mandatory companion of the default one in the iPhone X's routing tables) whose
  *               only port is this input; without it everything stays on the null port.
- *   "Actuator"  one output of one channel: the iPhone's Taptic Engine; what is played there is dropped
+ *   "Actuator"  one output of one channel: the iPhone's Taptic Engine, on which iOS plays its vibrations and
+ *               feedbacks as waveforms; they move the phone's motor through /dev/lavender-haptic (actuator_write())
  *   "Codec"     one input of one channel: the built-in microphone's; silent
  *
  * CoreAudio's own null device ("Null_Device", described in the framework's Info.plist, playing
@@ -920,6 +921,9 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 	}
 	pthread_mutex_lock(&lock);
 	if (d->running++ == 0) {
+		if (object == OBJECT_ACTUATOR) {
+			haptic_tuning();
+		}
 		d->anchor = mach_absolute_time();
 		d->periods = 0;
 		if (d->output != 0) {
@@ -990,6 +994,82 @@ begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused Audi
 	return 0;
 }
 
+/*
+ * What iOS plays on the actuator (only with /product/haptics in the device tree, boot-arg lavvib=1): the
+ * ringer's vibration, the feedbacks of UIKit and CoreHaptics' patterns, as waveforms made for a Taptic
+ * Engine. Our motor is a spinning weight: it cannot follow a waveform, only run with more or less voltage,
+ * and a run shorter than some tens of milliseconds is not felt. So each buffer that is not silent becomes
+ * "run at this strength for at least HAP_TAP_MS"; the kernel stops the motor by itself when nothing more
+ * comes. /var/mobile/Library/Preferences/lavhaptic.conf may hold "tap_ms min_mv max_mv full_peak" to tune
+ * it on a running phone (read once for each time the actuator starts).
+ */
+#define HAPTIC_DEVICE           "/dev/lavender-haptic"
+#define HAPTIC_CONF             "/var/mobile/Library/Preferences/lavhaptic.conf"
+#define HAPTIC_SILENT           256     /* of 32768 */
+#define LAV_HAPTIC_ON           _IOW('V', 1, struct lav_haptic_on)
+
+struct lav_haptic_on {
+	uint32_t ms, mv;
+};
+
+static int motor = -1;
+static int hap_tap_ms = 40, hap_min_mv = 1800, hap_max_mv = 3200, hap_full_peak = 11000;
+static UInt64 tap_end;                  /* mach_absolute_time() until which the current tap's shortest run lasts */
+static unsigned hap_said;
+
+static void
+haptic_tuning(void)
+{
+	FILE *f = fopen(HAPTIC_CONF, "r");
+	int a, b, c, d;
+
+	if (f == NULL) {
+		return;
+	}
+	if (fscanf(f, "%d %d %d %d", &a, &b, &c, &d) == 4 && a >= 10 && a <= 500 && b >= 1200 && c >= b && c <= 3200 && d > 0) {
+		hap_tap_ms = a, hap_min_mv = b, hap_max_mv = c, hap_full_peak = d;
+	}
+	fclose(f);
+}
+
+static void
+actuator_write(const int16_t *samples, UInt32 frames)
+{
+	struct lav_haptic_on on;
+	UInt64 now = mach_absolute_time();
+	int peak = 0, ms, left;
+
+	for (UInt32 i = 0; i < frames; i++) {
+		int v = abs(samples[i]);
+
+		peak = v > peak ? v : peak;
+	}
+	if (peak <= HAPTIC_SILENT) {
+		return;
+	}
+	if (motor < 0) {
+		motor = open(HAPTIC_DEVICE, O_WRONLY);
+	}
+	if (motor < 0) {
+		if (hap_said++ < 3) {
+			say("the actuator plays, but %s does not open: %s\n", HAPTIC_DEVICE, strerror(errno));
+		}
+		return;
+	}
+	if (now >= tap_end) {
+		tap_end = now + (UInt64)(ticks_per_frame * hap_tap_ms * (LAV_AUDIO_RATE / 1000));
+	}
+	left = (int)((Float64)(tap_end - now) / ticks_per_frame / (LAV_AUDIO_RATE / 1000));
+	ms = (int)(frames / (LAV_AUDIO_RATE / 1000)) + 15;      /* this buffer, and a margin for the next one to come */
+	on.ms = (uint32_t)(ms > left ? ms : left);
+	on.mv = (uint32_t)(hap_min_mv + (hap_max_mv - hap_min_mv) * (peak > hap_full_peak ? hap_full_peak : peak) / hap_full_peak);
+	(void)ioctl(motor, LAV_HAPTIC_ON, &on);
+	if (hap_said < 40) {
+		hap_said++;
+		say("actuator: peak %d, %u frames -> %u ms at %u mV\n", peak, (unsigned)frames, on.ms, on.mv);
+	}
+}
+
 static OSStatus
 do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, AudioObjectID stream,
     __unused UInt32 client, UInt32 operation, UInt32 frames, __unused const AudioServerPlugInIOCycleInfo *cycle, void *buffer,
@@ -1005,6 +1085,8 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 		memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_SPEAKER_OUTPUT) {
 		speaker_write(buffer, frames);
+	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
+		actuator_write(buffer, frames);
 	}
 	return 0;
 }

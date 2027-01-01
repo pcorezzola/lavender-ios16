@@ -129,7 +129,8 @@ if [ -n "$PAYLOAD" ]; then
 		# canvas (1125x2436), backboardd then creates 1125x2436 surfaces,
 		# and the 1080x2160 panel stays black while SpringBoard "runs".
 		BT_ADT=""; case " $CMDLINE " in *" lavbt="[1-9]*) BT_ADT=--bluetooth ;; esac
-		python3 ../tools/mkadt.py out/$BOARD_LC.adt --board "$BOARD_LC" --native $BT_ADT
+		HAP_ADT=""; case " $CMDLINE " in *" lavvib="[1-9]*) HAP_ADT=--haptics ;; esac
+		python3 ../tools/mkadt.py out/$BOARD_LC.adt --board "$BOARD_LC" --native $BT_ADT $HAP_ADT
 		python3 ../tools/mkpayload.py "$PAYLOAD" out/$BOARD_LC.adt out/payload.bin --cmdline "$CMDLINE" --ramdisk out/init.macho
 	fi
 fi
