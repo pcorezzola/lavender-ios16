@@ -32,10 +32,9 @@ diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
  		return -1;
  	}
  	IOLockLock(lsp_lock);
-@@ -350,4 +353,41 @@
+@@ -350,3 +353,40 @@
  	return -1;
  }
- 
 +/*
 + * 1133: PM660L Flash LED v2 torch helper (qcom,qpnp-flash-led-v2, SID 3,
 + * base 0xD300). Verified on lavender hardware with ITARGET=0x04 (<=50 mA/ch

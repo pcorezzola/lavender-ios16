@@ -24,8 +24,9 @@
  *   28 GetDotPitch, 72 Enable/DisableNotifications [func, refcon, type, 0]
  * Everything else is accepted and logged once.
  *
- * SwapEnd copies the enabled layers' surfaces into the panel memory (no
- * scaling, CPU copy). Vsync (notification type 5) is a 60 Hz timer that
+ * SwapEnd copies the enabled layers' surfaces into the panel memory (BGRA
+ * without scaling; a 4:2:0 video layer, the camera preview, is converted and
+ * scaled: 1164), CPU copy. Vsync (notification type 5) is a 60 Hz timer that
  * sends (count, mach_absolute_time, 0) as 32-bit halves to clients that
  * enabled it, through the port they registered (IOConnectSetNotificationPort).
  *
@@ -126,6 +127,23 @@ enum {
 #define SWEET_FB_LOGICAL_W              1125
 #define SWEET_FB_LOGICAL_H              2436
 #define SWEET_FB_FORMAT_BGRA            0x42475241
+#define SWEET_FB_FORMAT_420F            0x34323066      /* NV12, full range */
+#define SWEET_FB_FORMAT_420V            0x34323076      /* NV12, video range */
+#define SWEET_FB_VIDEO_TICKS            12      /* redraw the video layer at 5 Hz */
+
+/*
+ * 1164: iOS hands video (the camera preview) to the display as a layer of its
+ * own and keeps it across swaps whose mask leaves its bit out. New camera
+ * frames are written into the same surface without a swap, so the panel is
+ * redrawn from it on a timer until the layer is turned off or its surface is
+ * gone. While one is shown, the last surface and rectangles of every layer are
+ * kept here.
+ */
+struct sweet_fb_layer {
+	SweetSurface *s;                /* retained and held, or NULL */
+	int32_t       src[4];           /* x, y, w, h in the surface */
+	int32_t       dst[4];           /* x, y, w, h in logical display coordinates */
+};
 
 class IOMobileFramebuffer : public IOService {
 	OSDeclareDefaultStructors(IOMobileFramebuffer);
@@ -147,6 +165,13 @@ static uint32_t sweet_mdp_mode __attribute__((unused));
 extern SweetSurface *sweet_surface_create_scanout(uint32_t width, uint32_t height, uint32_t pixelFormat);
 extern "C" uint32_t sweet_mdp_get(void);
 extern "C" int sweet_mdp_set(uint32_t mode);
+
+static bool
+sweet_fb_is_video(const SweetSurface *s)
+{
+	return s != NULL && s->planeCount >= 2 &&
+	       (s->pixelFormat == SWEET_FB_FORMAT_420F || s->pixelFormat == SWEET_FB_FORMAT_420V);
+}
 
 class AppleCLCD;
 static AppleCLCD *sweet_fb_shot_fb;     /* the framebuffer kern.sweet_fb_shot reads (patch 0348) */
@@ -205,6 +230,13 @@ public:
 	uint32_t      fLastStride;
 	SweetSurface *fLastSurf;      /* keeps fLastVA alive */
 	SweetSurface *fPendHold[4], *fShowHold[4], *fRetireHold[4];   /* in-use holds */
+	struct sweet_fb_layer fLayer[4];    /* 1164: only filled while a video layer is shown */
+	bool          fVideoOn;             /* a video layer is shown */
+	IOBufferMemoryDescriptor *fCompose; /* cached frame to compose in when there is no page flip */
+	void          cacheLayers(const uint8_t *rec);
+	bool          presentVideo(void);
+	void          blitBGRA(uint8_t *dst, SweetSurface *s, const int32_t *src, const int32_t *to);
+	void          blitVideo(uint8_t *dst, SweetSurface *s, const int32_t *src, const int32_t *to);
 	void          fadeStep(const uint8_t *src, uint32_t srcStride, uint32_t step);
 	void          lavenderMdpInit(void);
 	bool          mdpReady(void) { return fVig0 != NULL && fFlip[0] != NULL; }
@@ -581,7 +613,16 @@ AppleCLCD::start(IOService *provider)
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+	/* QuartzCore and VideoToolbox read this as a dictionary; a plain number
+	 * crashed mediaserverd when it built the camera preview */
+	OSDictionary *align = OSDictionary::withCapacity(1);
+	OSNumber *linear = OSNumber::withNumber(64ULL, 32);
+	if (align != NULL && linear != NULL) {
+		align->setObject("PlaneBaseAlignmentLinear", linear);
+		setProperty("DisplayPipePlaneBaseAlignment", align);
+	}
+	OSSafeReleaseNULL(linear);
+	OSSafeReleaseNULL(align);
 	registerService();
 	__atomic_store_n(&sweet_fb_shot_fb, this, __ATOMIC_RELEASE);    /* kern.sweet_fb_shot (patch 0348) */
 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
@@ -601,6 +642,33 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		0, 0,
 	};
 
+	SweetSurface *gone[4] = {};
+	IOLockLock(fb->fLock);
+	if (fb->fVideoOn && (count % SWEET_FB_VIDEO_TICKS) == 0) {
+		bool left = false;
+		for (uint32_t i = 0; i < 4; i++) {
+			SweetSurface *v = fb->fLayer[i].s;
+			if (!sweet_fb_is_video(v)) {
+				continue;
+			}
+			/* released by its owners without turning the layer off (app gone) */
+			SweetSurface *now_there = sweet_surface_copy(v->id);
+			if (now_there == v) {
+				left = true;
+			}
+			OSSafeReleaseNULL(now_there);
+		}
+		if (!left) {
+			for (uint32_t i = 0; i < 4; i++) {
+				gone[i] = fb->fLayer[i].s;
+				fb->fLayer[i].s = NULL;
+			}
+			fb->fVideoOn = false;
+		}
+		fb->fDirty = true;
+	}
+	IOLockUnlock(fb->fLock);
+	sweet_hold_set(gone, false);
 	IOLockLock(fb->fLock);
 	/*
 	 * 0235: the panel only shows a frame every fFlushTicks ticks
@@ -744,6 +812,281 @@ static uint32_t sweet_fb_swap_last_mask;
 static uint32_t sweet_fb_swap_last_ids[4];
 static bool sweet_fb_swap_log_ready;
 
+static void sweet_fps_draw(uint8_t *buf, uint32_t stride, uint32_t width, uint32_t height);      /* 0381, below */
+
+/* Rectangles come as integers or as 16.16 fixed point; no screen is 65536 wide. */
+static void
+sweet_fb_rect(const uint8_t *p, int32_t *out)
+{
+	for (uint32_t i = 0; i < 4; i++) {
+		int32_t v = (int32_t)get32(p, 4 * i);
+		out[i] = (v >= 0x10000 || v <= -0x10000) ? (v >> 16) : v;
+	}
+}
+
+/* 1164: done at SwapEnd, not at present time: pending swaps are merged and a video frame would be lost. */
+void
+AppleCLCD::cacheLayers(const uint8_t *rec)
+{
+	uint32_t mask = get32(rec, 0x104);
+	SweetSurface *next[4] = {}, *dropped[4] = {};
+	bool video = false;
+
+	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+		uint32_t sid = get32(rec, 0x54 + 4 * i);
+		if ((mask & (1u << i)) && sid != 0) {
+			next[i] = sweet_surface_copy(sid);
+			video = video || sweet_fb_is_video(next[i]);
+		}
+	}
+	static uint32_t logs;
+	if (video && logs < 8) {
+		logs++;
+		for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+			const uint8_t *a = rec + 0x64 + 16 * i, *b = rec + 0xc4 + 16 * i;
+			if (next[i] != NULL) {
+				IOLog("SWEET FB: video swap mask 0x%x layer %u surface %u %ux%u fmt 0x%x planes %u a %x %x %x %x b %x %x %x %x\n",
+				    mask, i, next[i]->id, next[i]->width, next[i]->height, next[i]->pixelFormat, next[i]->planeCount,
+				    get32(a, 0), get32(a, 4), get32(a, 8), get32(a, 12),
+				    get32(b, 0), get32(b, 4), get32(b, 8), get32(b, 12));
+			}
+		}
+	}
+	IOLockLock(fLock);
+	if (video || fVideoOn) {
+		for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+			if (!(mask & (1u << i))) {
+				continue;       /* keeps what it had */
+			}
+			dropped[i] = fLayer[i].s;
+			fLayer[i].s = next[i];
+			next[i] = NULL;
+			if (fLayer[i].s != NULL) {
+				sweet_hold(fLayer[i].s, true);
+				sweet_fb_rect(rec + 0x64 + 16 * i, fLayer[i].src);
+				sweet_fb_rect(rec + 0xc4 + 16 * i, fLayer[i].dst);
+			}
+		}
+		if (video) {
+			fVideoOn = true;
+		}
+		bool left = false;
+		for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+			left = left || sweet_fb_is_video(fLayer[i].s);
+		}
+		if (!left) {
+			/* the video layer was turned off: forget the others too */
+			for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+				if (fLayer[i].s != NULL) {
+					next[i] = fLayer[i].s;          /* released below */
+					sweet_hold(next[i], false);
+					fLayer[i].s = NULL;
+				}
+			}
+			fVideoOn = false;
+		}
+	}
+	IOLockUnlock(fLock);
+	sweet_hold_set(dropped, false);
+	for (uint32_t i = 0; i < 4; i++) {
+		OSSafeReleaseNULL(next[i]);
+	}
+}
+
+/* One BGRA layer, without scaling, into a panel sized frame. */
+void
+AppleCLCD::blitBGRA(uint8_t *dst, SweetSurface *s, const int32_t *src_r, const int32_t *to)
+{
+	int32_t sx = src_r[0], sy = src_r[1];
+	int32_t dx = to[0], dy = to[1], w = to[2], h = to[3];
+	uintptr_t src = s->kernelAddress();
+	uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+
+	if (w <= 0 || h <= 0) {
+		w = (int32_t)s->width;
+		h = (int32_t)s->height;
+	}
+	if (sx < 0 || sy < 0) {
+		sx = sy = 0;
+	}
+	if (dx < 0 || dy < 0) {
+		dx = dy = 0;
+	}
+	/* Logical (presented) display coordinates -> panel coordinates. */
+	dx -= fOffX;
+	dy -= fOffY;
+	if (dx < 0) {
+		sx -= dx;
+		w += dx;
+		dx = 0;
+	}
+	if (dy < 0) {
+		sy -= dy;
+		h += dy;
+		dy = 0;
+	}
+	if (w > (int32_t)s->width - sx) {
+		w = (int32_t)s->width - sx;
+	}
+	if (h > (int32_t)s->height - sy) {
+		h = (int32_t)s->height - sy;
+	}
+	if (w > (int32_t)fWidth - dx) {
+		w = (int32_t)fWidth - dx;
+	}
+	if (h > (int32_t)fHeight - dy) {
+		h = (int32_t)fHeight - dy;
+	}
+	uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+	    (uint64_t)(sx + w) * 4;
+	if (src == 0 || bpe != 4 || w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
+	    s->memory == NULL || last > s->memory->getLength()) {
+		return;
+	}
+	for (int32_t y = 0; y < h; y++) {
+		memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+		    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+		    (size_t)w * 4);
+	}
+}
+
+static inline uint32_t
+sweet_fb_clamp(int32_t v)
+{
+	return v < 0 ? 0 : (v > 255 ? 255 : (uint32_t)v);
+}
+
+/*
+ * 1164: one NV12 layer (plane 0 Y, plane 1 CbCr at half size) converted with
+ * the BT.601 matrix and scaled (nearest pixel) from its source rectangle to
+ * its destination.
+ */
+void
+AppleCLCD::blitVideo(uint8_t *dst, SweetSurface *s, const int32_t *src_r, const int32_t *to)
+{
+	const struct sweet_surface_plane *py = &s->planes[0], *pc = &s->planes[1];
+	uintptr_t base = s->kernelAddress();
+	uint32_t width = s->width, height = s->height;
+
+	if (base == 0 || s->memory == NULL || width < 2 || height < 2 ||
+	    py->bytesPerRow < width || pc->bytesPerRow < (width & ~1u)) {
+		return;
+	}
+	uint64_t len = s->memory->getLength();
+	if (py->offset + (uint64_t)(height - 1) * py->bytesPerRow + width > len ||
+	    pc->offset + (uint64_t)(height / 2 - 1) * pc->bytesPerRow + (width & ~1u) > len) {
+		return;
+	}
+	int32_t sx = src_r[0], sy = src_r[1], sw = src_r[2], sh = src_r[3];
+	if (sx < 0 || sy < 0 || sw <= 0 || sh <= 0 || sx + sw > (int32_t)width || sy + sh > (int32_t)height) {
+		sx = sy = 0;
+		sw = (int32_t)width;
+		sh = (int32_t)height;
+	}
+	int32_t dx = to[0] - fOffX, dy = to[1] - fOffY, dw = to[2], dh = to[3];
+	if (dw <= 0 || dh <= 0 || dw > 0x4000 || dh > 0x4000) {
+		return;
+	}
+	const uint32_t stepx = ((uint32_t)sw << 16) / (uint32_t)dw, stepy = ((uint32_t)sh << 16) / (uint32_t)dh;
+	const bool full = s->pixelFormat == SWEET_FB_FORMAT_420F;
+	const int32_t x0 = dx < 0 ? -dx : 0, y0 = dy < 0 ? -dy : 0;
+	const int32_t x1 = dx + dw > (int32_t)fWidth ? (int32_t)fWidth - dx : dw;
+	const int32_t y1 = dy + dh > (int32_t)fHeight ? (int32_t)fHeight - dy : dh;
+
+	for (int32_t y = y0; y < y1; y++) {
+		uint32_t v = (uint32_t)sy + (uint32_t)(((uint64_t)y * stepy) >> 16);
+		if (v >= height) {
+			v = height - 1;
+		}
+		uint32_t cv = v / 2 < height / 2 ? v / 2 : height / 2 - 1;
+		const uint8_t *ly = (const uint8_t *)(base + py->offset + (uint64_t)v * py->bytesPerRow);
+		const uint8_t *lc = (const uint8_t *)(base + pc->offset + (uint64_t)cv * pc->bytesPerRow);
+		uint32_t *out = (uint32_t *)(dst + (uint64_t)(dy + y) * fRowBytes) + (dx + x0);
+		uint32_t fx = ((uint32_t)sx << 16) + (uint32_t)x0 * stepx;
+
+		for (int32_t x = x0; x < x1; x++, fx += stepx) {
+			uint32_t u = fx >> 16;
+			if (u >= width) {
+				u = width - 1;
+			}
+			uint32_t c = u & ~1u;
+			if (c > (width & ~1u) - 2) {
+				c = (width & ~1u) - 2;
+			}
+			int32_t lum = ly[u], cb = (int32_t)lc[c] - 128, cr = (int32_t)lc[c + 1] - 128;
+			if (!full) {
+				lum = ((lum - 16) * 298) >> 8;
+				cb = (cb * 291) >> 8;
+				cr = (cr * 291) >> 8;
+			}
+			uint32_t r = sweet_fb_clamp(lum + ((359 * cr) >> 8));
+			uint32_t g = sweet_fb_clamp(lum - ((88 * cb + 183 * cr) >> 8));
+			uint32_t b = sweet_fb_clamp(lum + ((454 * cb) >> 8));
+			*out++ = 0xff000000u | (r << 16) | (g << 8) | b;
+		}
+	}
+}
+
+/*
+ * 1164: while a video layer is shown, the frame is composed from the kept
+ * layers, in layer order. Returns false when there is none.
+ */
+bool
+AppleCLCD::presentVideo(void)
+{
+	struct sweet_fb_layer layer[4];
+	bool video;
+
+	IOLockLock(fLock);
+	video = fVideoOn;
+	if (video) {
+		memcpy(layer, fLayer, sizeof(layer));
+		for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+			if (layer[i].s != NULL) {
+				layer[i].s->retain();
+			}
+		}
+		fLastVA = NULL;
+	}
+	IOLockUnlock(fLock);
+	if (!video) {
+		return false;
+	}
+	const bool flip = flipOn();
+	vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
+	if (!flip && fCompose == NULL) {
+		/* without page flip, composing in the scanned memory would flicker */
+		fCompose = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, fsz, page_size);
+	}
+	uint8_t *dst = flip ? backBuffer() : fCompose != NULL ? (uint8_t *)fCompose->getBytesNoCopy() : (uint8_t *)fPixels;
+	if (!flip && fVig0 != NULL && fScanPhys != fBootSrc) {
+		scanFrom(fBootSrc, fBootStride);
+	}
+	memset(dst, 0, fsz);
+	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+		SweetSurface *s = layer[i].s;
+		if (s == NULL) {
+			continue;
+		}
+		if (sweet_fb_is_video(s)) {
+			blitVideo(dst, s, layer[i].src, layer[i].dst);
+		} else if (s != fSurface && s->planeCount < 2) {
+			blitBGRA(dst, s, layer[i].src, layer[i].dst);
+		}
+		s->release();
+	}
+	if (flip) {
+		flipBack();
+	} else {
+		if (dst != (uint8_t *)fPixels) {
+			memcpy((void *)fPixels, dst, fsz);
+		}
+		sweet_fb_flip_count++;
+		sweet_fps_draw((uint8_t *)fPixels, fRowBytes, fWidth, fHeight);
+	}
+	return true;
+}
+
 /* Copy each enabled layer's surface into the panel memory (no scaling). */
 /*
  * A swap only records the frame: copying 10 MB into the panel on every
@@ -770,6 +1113,7 @@ AppleCLCD::swap(const uint8_t *rec)
 	memcpy(fPendHold, held, sizeof(held));
 	IOLockUnlock(fLock);
 	sweet_hold_set(dropped, false);
+	cacheLayers(rec);
 	if (!sweet_fb_swap_log_ready) {
 		uint32_t logn = 2000;
 		PE_parse_boot_argn("sweetfblog", &logn, sizeof(logn));
@@ -1469,7 +1813,10 @@ AppleCLCD::present(const uint8_t *rec)
 		return;
 	}
 	fConsShown = false;
-	if (directPresent(rec)) {
+	IOLockLock(fLock);
+	const bool video = fVideoOn;
+	IOLockUnlock(fLock);
+	if (!video && directPresent(rec)) {
 		if (!fConsolePaused) {
 			int quiet = 0;
 			fConsolePaused = true;
@@ -1503,6 +1850,9 @@ AppleCLCD::present(const uint8_t *rec)
 			sweet_console_muted = 1;
 		}
 	}
+	if (video && presentVideo()) {
+		return;
+	}
 
 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
 		uint32_t id = get32(rec, 0x54 + 4 * layer);
@@ -1523,60 +1873,12 @@ AppleCLCD::present(const uint8_t *rec)
 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
 			    get32(a, 12), dx, dy, w, h);
 		}
-		if (s == NULL || s == fSurface) {
+		if (s == NULL || s == fSurface || s->planeCount >= 2) {
 			OSSafeReleaseNULL(s);
 			continue;
 		}
-		uintptr_t src = s->kernelAddress();
-		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
-		if (w <= 0 || h <= 0) {
-			w = (int32_t)s->width;
-			h = (int32_t)s->height;
-		}
-		if (sx < 0 || sy < 0) {
-			sx = sy = 0;
-		}
-		if (dx < 0 || dy < 0) {
-			dx = dy = 0;
-		}
-		/* Logical (presented) display coordinates -> panel coordinates. */
-		dx -= fOffX;
-		dy -= fOffY;
-		if (dx < 0) {
-			sx -= dx;
-			w += dx;
-			dx = 0;
-		}
-		if (dy < 0) {
-			sy -= dy;
-			h += dy;
-			dy = 0;
-		}
-		if (w > (int32_t)s->width - sx) {
-			w = (int32_t)s->width - sx;
-		}
-		if (h > (int32_t)s->height - sy) {
-			h = (int32_t)s->height - sy;
-		}
-		if (w > (int32_t)fWidth - dx) {
-			w = (int32_t)fWidth - dx;
-		}
-		if (h > (int32_t)fHeight - dy) {
-			h = (int32_t)fHeight - dy;
-		}
-		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
-		    (uint64_t)(sx + w) * 4;
-		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
-		    s->memory == NULL || last > s->memory->getLength()) {
-			src = 0;
-		}
-		if (src != 0 && bpe == 4) {
-			for (int32_t y = 0; y < h; y++) {
-				memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
-				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
-				    (size_t)w * 4);
-			}
-		}
+		const int32_t from[2] = { sx, sy }, to[4] = { dx, dy, w, h };
+		blitBGRA(dst, s, from, to);
 		s->release();
 	}
 	if (flip) {

@@ -5375,6 +5375,35 @@ lvcam_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag,
 	}
 }
 
+/*
+ * 1160: one frame for the in-kernel consumer (LavenderCamIn.cpp).  *raw is the
+ * RAW10 capture buffer, valid until the next capture.
+ */
+int lavcam_kernel_capture(uint32_t mode, const uint8_t **raw, uint32_t *width,
+    uint32_t *height, uint32_t *stride, uint32_t *bggr);
+int
+lavcam_kernel_capture(uint32_t mode, const uint8_t **raw, uint32_t *width,
+    uint32_t *height, uint32_t *stride, uint32_t *bggr)
+{
+	struct lvcam_capture_req req;
+	int err;
+
+	bzero(&req, sizeof(req));
+	req.mode = mode;
+	g_lvcam_fast = 1;
+	err = lvcam_dev_capture(&req);
+	g_lvcam_fast = 0;
+	if (err != 0 || g_lvcam_va == 0) {
+		return err != 0 ? err : EAGAIN;
+	}
+	*raw = (const uint8_t *)g_lvcam_va;
+	*width = g_lvcam_info.width;
+	*height = g_lvcam_info.height;
+	*stride = g_lvcam_info.stride;
+	*bggr = mode == LVCAM_MODE_OV13855_2112x1568;
+	return 0;
+}
+
 static const struct cdevsw lvcam_cdevsw = {
 	.d_open       = lvcam_open,
 	.d_close      = lvcam_close,

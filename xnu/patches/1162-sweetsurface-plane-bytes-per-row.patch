@@ -1,0 +1,23 @@
+From: claude-camara
+Subject: [PATCH] sweet surface: planes with no bytes per row
+
+---
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -526,6 +526,15 @@
+ 			p->offset = sweet_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
+ 			p->size = sweet_dict_u32(pd, "IOSurfacePlaneSize",
+ 			    p->bytesPerRow * sweet_div_up(p->height, p->elementHeight));
++			/*
++			 * CoreVideo can send a plane with 0 bytes per row (camera
++			 * buffers): lay it out as if the keys were absent.
++			 */
++			if ((uint64_t)p->bytesPerRow < (uint64_t)sweet_div_up(p->width, p->elementWidth) * p->bytesPerElement) {
++				p->bytesPerRow = sweet_row_bytes(p->width, p->elementWidth, p->bytesPerElement);
++				p->offset = (uint32_t)next;
++				p->size = p->bytesPerRow * sweet_div_up(p->height, p->elementHeight);
++			}
+ 			next = round_page((uint64_t)p->offset + p->size);
+ 			if ((uint64_t)p->offset + p->size > end) {
+ 				end = (uint64_t)p->offset + p->size;

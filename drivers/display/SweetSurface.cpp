@@ -466,12 +466,20 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
 	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
-	if (s->width > SWEET_SURFACE_MAX_DIM || s->height > SWEET_SURFACE_MAX_DIM ||
+	/*
+	 * The camera uses 'yuvs' Nx8 surfaces as data blocks (163073x8 seen), so
+	 * a very low surface may be wider; the allocation is still bounded.
+	 */
+	if (s->width > (s->height <= 8 ? (1u << 20) : SWEET_SURFACE_MAX_DIM) || s->height > SWEET_SURFACE_MAX_DIM ||
 	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
 		return kIOReturnBadArgument;
 	}
 	s->bytesPerRow = sweet_dict_u32(props, "IOSurfaceBytesPerRow",
 	    sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
+	/* 0 means unspecified, as for planes (camera 'yuvs' 21072x8 buffers) */
+	if (s->bytesPerRow == 0) {
+		s->bytesPerRow = sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement);
+	}
 	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
 		return kIOReturnBadArgument;
 	}
@@ -526,6 +534,15 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 			p->offset = sweet_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
 			p->size = sweet_dict_u32(pd, "IOSurfacePlaneSize",
 			    p->bytesPerRow * sweet_div_up(p->height, p->elementHeight));
+			/*
+			 * CoreVideo can send a plane with 0 bytes per row (camera
+			 * buffers): lay it out as if the keys were absent.
+			 */
+			if ((uint64_t)p->bytesPerRow < (uint64_t)sweet_div_up(p->width, p->elementWidth) * p->bytesPerElement) {
+				p->bytesPerRow = sweet_row_bytes(p->width, p->elementWidth, p->bytesPerElement);
+				p->offset = (uint32_t)next;
+				p->size = p->bytesPerRow * sweet_div_up(p->height, p->elementHeight);
+			}
 			next = round_page((uint64_t)p->offset + p->size);
 			if ((uint64_t)p->offset + p->size > end) {
 				end = (uint64_t)p->offset + p->size;
@@ -803,6 +820,8 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
 		put32(p, 0x00, pl->width);
 		put32(p, 0x04, pl->height);
 		put32(p, 0x08, pl->bytesPerRow);
+		/* iOS 16 IOSurfaceClientGetBytesPerRowOfPlane reads record + 0x10 */
+		put32(p, 0x10, pl->bytesPerRow);
 		put32(p, 0x0c, pl->offset);
 		put32(p, 0x14, pl->size);
 		memcpy(p + 0x18, &pl->bytesPerElement, 2);

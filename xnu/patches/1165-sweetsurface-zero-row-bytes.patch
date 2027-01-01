@@ -1,0 +1,31 @@
+From: claude-camara
+Subject: [PATCH] sweet surface: accept the camera Nx8 data surfaces
+
+mediaserverd crashed (NULL surface) when this create was refused.
+
+---
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -466,12 +466,20 @@
+ 	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
+ 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
+ 	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
+-	if (s->width > SWEET_SURFACE_MAX_DIM || s->height > SWEET_SURFACE_MAX_DIM ||
++	/*
++	 * The camera uses 'yuvs' Nx8 surfaces as data blocks (163073x8 seen), so
++	 * a very low surface may be wider; the allocation is still bounded.
++	 */
++	if (s->width > (s->height <= 8 ? (1u << 20) : SWEET_SURFACE_MAX_DIM) || s->height > SWEET_SURFACE_MAX_DIM ||
+ 	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 	s->bytesPerRow = sweet_dict_u32(props, "IOSurfaceBytesPerRow",
+ 	    sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
++	/* 0 means unspecified, as for planes (camera 'yuvs' 21072x8 buffers) */
++	if (s->bytesPerRow == 0) {
++		s->bytesPerRow = sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement);
++	}
+ 	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
+ 		return kIOReturnBadArgument;
+ 	}

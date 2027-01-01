@@ -1,0 +1,25 @@
+From: claude-camara
+Subject: [PATCH] sweet fb: DisplayPipePlaneBaseAlignment is a dictionary
+
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -581,7 +581,16 @@
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/* QuartzCore and VideoToolbox read this as a dictionary; a plain number
++	 * crashed mediaserverd when it built the camera preview */
++	OSDictionary *align = OSDictionary::withCapacity(1);
++	OSNumber *linear = OSNumber::withNumber(64ULL, 32);
++	if (align != NULL && linear != NULL) {
++		align->setObject("PlaneBaseAlignmentLinear", linear);
++		setProperty("DisplayPipePlaneBaseAlignment", align);
++	}
++	OSSafeReleaseNULL(linear);
++	OSSafeReleaseNULL(align);
+ 	registerService();
+ 	__atomic_store_n(&sweet_fb_shot_fb, this, __ATOMIC_RELEASE);    /* kern.sweet_fb_shot (patch 0348) */
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
