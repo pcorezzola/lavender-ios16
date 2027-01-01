@@ -67,7 +67,7 @@ diff --git a/bsd/dev/lavender_haptic.c b/bsd/dev/lavender_haptic.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/lavender_haptic.c
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,378 @@
 +/*
 + * The vibration motor of the Redmi Note 7 (lavender): an eccentric rotating mass (ERM) on the haptics
 + * block of the PM660, over SPMI (slave 1, peripheral 0xc000). The settings are the ones of the phone's
@@ -95,6 +95,7 @@ new file mode 100644
 +#include <miscfs/devfs/devfs.h>
 +#include <kern/clock.h>
 +#include <kern/thread.h>
++#include <IOKit/IOLib.h>
 +#include <IOKit/IOLocks.h>
 +#include <pexpert/pexpert.h>
 +
