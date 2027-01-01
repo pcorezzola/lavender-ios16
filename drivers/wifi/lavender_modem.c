@@ -49,7 +49,36 @@
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
+extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
+extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern int santoni_emmc_read(uint64_t lba, uint32_t count, void *buf);
+extern void lavender_wlan_after_modem(void);
+extern int lavender_qmi_on(void);
+
+int lavender_modem_fw_size(const char *name, uint32_t *size);
+int lavender_modem_fw_read(const char *name, uint32_t off, void *dst,
+    uint32_t len);
+int lavender_modem_part_prepare(const char *name, uint32_t *size);
+int lavender_modem_part_read(const char *name, uint32_t off, void *dst,
+    uint32_t len);
+int lavender_modem_part_write(const char *name, uint32_t off, const void *src,
+    uint32_t len);
+int lavender_modem_rmtfs_buf(uint64_t *pa, uint32_t *size);
+int lavender_modem_rmtfs_copy(uint32_t off, void *buf, uint32_t len,
+    boolean_t to_buf);
+int lavender_modem_assign(uint32_t pa, uint32_t size, const uint32_t *src,
+    int nsrc, const uint32_t *dst, const uint32_t *perm, int ndst);
+int lavender_modem_share_alloc(uint32_t size, uint64_t *pa);
+
+/*
+ * 1200: the modem, SCM lists and the 32-bit addresses here need memory below
+ * 4 GiB. The old limit, 0xff000, is right for 4 KiB pages only; with 16 KiB
+ * pages it allowed up to 16 GiB and the address was then cut to 32 bits.
+ */
+#define MODEM_MAX_PPNUM ((ppnum_t)(0xffffffffu >> PAGE_SHIFT))
+
+#define IO_CHUNK        (2u << 20)      /* windows into the 118 MiB image */
 
 #define GCC_PA          0x00100000u
 #define GCC_SIZE        0x94000u
@@ -130,10 +159,13 @@ extern int santoni_emmc_read(uint64_t lba, uint32_t count, void *buf);
 #define MEM_PROT_ASSIGN_ID      0x16u
 #define VMID_HLOS               0x3u
 #define VMID_MSS_MSA            0x0fu
+#define VMID_WLAN               0x18u
+#define VMID_WLAN_CE            0x19u
 #define PERM_READ               0x4u
 #define PERM_WRITE              0x2u
 #define PERM_EXEC               0x1u
 #define SCM_ARGINFO_7           0x1117u  /* SCM_ARGS(7, RO, VAL, RO, VAL, RO, VAL, VAL) */
+#define SCM_CHUNK               (2u << 20) /* secure_buffer.c BATCH_MAX_SIZE */
 
 /* modem FAT16 (GPT: modem at LBA 786432; BPB: 512/32/1/2/512/49) */
 #define MODEM_LBA               786432ull
@@ -171,16 +203,25 @@ mwr(vm_offset_t base, uint32_t off, uint32_t v)
  * 0247: ml_io_map() returns Device-nGnRnE memory. XNU's memset/bzero store
  * engine emits STNP (non-temporal) pairs, which are not safe on Device
  * memory: the 0246 boot wedged the modem thread inside the 1 MiB MBA zeroing
- * with no error line. Zero/copy with explicit volatile 64-bit stores.
+ * with no error line. Zero/copy with explicit volatile stores.
+ *
+ * 0711: Device memory also requires naturally aligned accesses. MODEM.B05 has
+ * an odd filesz, so its tail zero started at 0x8ac901d3 (offset 0x1d3) and
+ * the first 64-bit store wedged the thread after the "blob 05 zero" line.
+ * Touch single bytes until the destination is 8-byte aligned, then use
+ * 64-bit stores, then finish with single bytes.
  */
 static void
 io_zero(vm_offset_t dst, uint32_t n)
 {
-	volatile uint64_t *d = (volatile uint64_t *)dst;
-	uint32_t i;
+	uint32_t i = 0;
 
-	for (i = 0; i + 8 <= n; i += 8) {
-		*d++ = 0;
+	while (i < n && ((dst + i) & 7) != 0) {
+		*(volatile uint8_t *)(dst + i) = 0;
+		i++;
+	}
+	for (; i + 8 <= n; i += 8) {
+		*(volatile uint64_t *)(dst + i) = 0;
 	}
 	for (; i < n; i++) {
 		*(volatile uint8_t *)(dst + i) = 0;
@@ -192,19 +233,81 @@ static void
 io_copy(vm_offset_t dst, const void *src, uint32_t n)
 {
 	const uint8_t *s = src;
-	volatile uint64_t *d = (volatile uint64_t *)dst;
-	uint32_t i;
+	uint32_t i = 0;
 
-	for (i = 0; i + 8 <= n; i += 8) {
+	while (i < n && ((dst + i) & 7) != 0) {
+		*(volatile uint8_t *)(dst + i) = s[i];
+		i++;
+	}
+	for (; i + 8 <= n; i += 8) {
 		uint64_t v;
 
 		memcpy(&v, s + i, 8);
-		*d++ = v;
+		*(volatile uint64_t *)(dst + i) = v;
 	}
 	for (; i < n; i++) {
 		*(volatile uint8_t *)(dst + i) = s[i];
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* The reverse of io_copy: read from Device memory into a normal buffer. */
+static void
+io_read(void *dst, vm_offset_t src, uint32_t n)
+{
+	uint8_t *d = dst;
+	uint32_t i = 0;
+
+	while (i < n && ((src + i) & 7) != 0) {
+		d[i] = *(volatile uint8_t *)(src + i);
+		i++;
+	}
+	for (; i + 8 <= n; i += 8) {
+		uint64_t v = *(volatile uint64_t *)(src + i);
+
+		memcpy(d + i, &v, 8);
+	}
+	for (; i < n; i++) {
+		d[i] = *(volatile uint8_t *)(src + i);
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/*
+ * 0709: io_submap is only 8 MiB (osfmk/arm/io_map.c IO_MAP_SIZE), so the
+ * 118 MiB image cannot be mapped in one go: 0708 wedged inside
+ * ml_io_map()/kmem_alloc(KMA_NOFAIL). Copy through 2 MiB windows instead.
+ * The windows use ml_io_map_unmappable(), which allocates in kernel_map,
+ * because that is the map ml_io_unmap() frees. ml_io_map() allocates from
+ * io_submap, whose parent entry is permanent, so ml_io_unmap() cannot
+ * release it. pmap_remove() wants page-aligned bounds: unmap from
+ * trunc_page(va) with round_page(offset + length).
+ *
+ * 0710 keeps that mapping and adds one trace per window and per MiB: the
+ * 0709 v2 boot stopped inside B05 without a line after blob 04.
+ */
+static int
+io_zero_pa(uint32_t pa, uint32_t n)
+{
+	uint32_t off = 0;
+
+	while (off < n) {
+		uint32_t chunk = MIN(n - off, IO_CHUNK);
+		vm_offset_t va;
+
+		printf("SWEET MODEM: zero window %08x+%x\n", pa + off, chunk);
+		va = ml_io_map_unmappable(pa + off, chunk, VM_WIMG_IO);
+		if (va == 0) {
+			return ENOMEM;
+		}
+		printf("SWEET MODEM: zero mapped va %08x\n", (uint32_t)va);
+		io_zero(va, chunk);
+		printf("SWEET MODEM: zero done\n");
+		ml_io_unmap(trunc_page(va),
+		    round_page(va - trunc_page(va) + chunk));
+		off += chunk;
+	}
+	return 0;
 }
 
 static void
@@ -384,7 +487,7 @@ scm_mem_assign(uint32_t pa, uint32_t size, const uint32_t *src_vmids,
 	uint32_t fn = SCM_FN(SCM_SVC_MP, MEM_PROT_ASSIGN_ID);
 	int err;
 
-	if (nsrc < 1 || nsrc > 2 || ndst < 1 || ndst > 2) {
+	if (nsrc < 1 || nsrc > 4 || ndst < 1 || ndst > 4) {
 		return EINVAL;
 	}
 	memset(buf, 0, SCM_BUF_SIZE);
@@ -418,6 +521,14 @@ scm_assign(uint32_t pa, uint32_t size, uint32_t src_vmid, uint32_t dst_vmid,
     uint32_t dst_perm)
 {
 	return scm_mem_assign(pa, size, &src_vmid, 1, &dst_vmid, &dst_perm, 1);
+}
+
+/* WLFW needs the MSA handed to MSS_MSA + WLAN + WLAN_CE in one call. */
+int
+lavender_modem_assign(uint32_t pa, uint32_t size, const uint32_t *src,
+    int nsrc, const uint32_t *dst, const uint32_t *perm, int ndst)
+{
+	return scm_mem_assign(pa, size, src, nsrc, dst, perm, ndst);
 }
 
 /* --- modem FAT16 ---------------------------------------------------------- */
@@ -687,13 +798,452 @@ fat_read_to_buf(const char *name, void *dst, uint32_t max, uint32_t *out)
 	return 0;
 }
 
-/* Stream one segment blob; its directory size must match p_filesz. */
-static int
-fat_read_blob(const char *name, vm_offset_t dst, uint32_t want)
+/*
+ * Firmware files for the AP's tftp host service (0721). The modem's elf
+ * loader asks for /readonly/firmware/image/wlanmdsp.mbn by basename; the
+ * modem FAT's IMAGE/ directory is already cached in fat_image.
+ */
+int
+lavender_modem_fw_size(const char *name, uint32_t *size)
 {
-	uint32_t cluster, size, off = 0;
+	uint32_t cluster;
+
+	return fat_lookup(name, &cluster, size);
+}
+
+int
+lavender_modem_fw_read(const char *name, uint32_t off, void *dst, uint32_t len)
+{
+	uint32_t cluster, size, pos = 0, done = 0;
 	int err;
 
+	err = fat_lookup(name, &cluster, &size);
+	if (err) {
+		return err;
+	}
+	if (off >= size) {
+		return 0;
+	}
+	len = MIN(len, size - off);
+	/*
+	 * Stop on the cluster that contains off: with a blksize smaller than
+	 * the cluster, off can fall in the middle of one. Advancing one more
+	 * made (off + done) - pos underflow and the copy walk off bounce.
+	 */
+	while (pos + fat_cluster_bytes <= off) {
+		cluster = fat_next(cluster);
+		if (cluster < 2 || cluster >= FAT_MAX_CLUSTER) {
+			return EIO;
+		}
+		pos += fat_cluster_bytes;
+	}
+	while (done < len) {
+		uint32_t in = (off + done) - pos;
+		uint32_t n = MIN(len - done, fat_cluster_bytes - in);
+
+		err = emmc_read(MODEM_LBA + fat_cluster_sector(cluster), fat_spc,
+		    bounce);
+		if (err) {
+			return err;
+		}
+		memcpy((uint8_t *)dst + done, (uint8_t *)bounce + in, n);
+		done += n;
+		if (done < len) {
+			cluster = fat_next(cluster);
+			if (cluster < 2 || cluster >= FAT_MAX_CLUSTER) {
+				return EIO;
+			}
+			pos += fat_cluster_bytes;
+		}
+	}
+	return (int)done;
+}
+
+/* --- rmtfs: EFS partitions and shared buffer (0722) ---------------------- */
+
+#define PART_MAX        4
+#define PART_MAX_SIZE   (16u << 20)
+#define PART_CHUNK      (512u << 10)
+#define RMTFS_BUF_SIZE  0x300000u       /* 3 MiB, like qcom,rmtfs_sharedmem */
+
+struct part_copy {
+	boolean_t used;
+	char name[16];
+	uint64_t lba;
+	uint32_t size;
+	uint8_t *buf;
+};
+
+static struct part_copy g_parts[PART_MAX];
+static vm_offset_t g_rmtfs_va;
+static uint32_t g_rmtfs_pa;
+static boolean_t g_rmtfs_ready;
+
+static uint64_t
+le64(const uint8_t *p)
+{
+	return (uint64_t)le32(p) | ((uint64_t)le32(p + 4) << 32);
+}
+
+static int
+gpt_lookup(const char *name, uint64_t *lba, uint64_t *sectors)
+{
+	uint8_t *h = bounce;
+	uint64_t entry_lba;
+	uint32_t nent, esz, blocks;
+	int err;
+
+	err = emmc_read(1, 1, h);
+	if (err) {
+		return err;
+	}
+	if (memcmp(h, "EFI PART", 8) != 0) {
+		printf("SWEET MODEM: eMMC has no GPT\n");
+		return ENXIO;
+	}
+	entry_lba = le64(h + 72);
+	nent = le32(h + 80);
+	esz = le32(h + 84);
+	if (esz != 128 || nent == 0 || nent > FAT_BOUNCE_SIZE / 128) {
+		printf("SWEET MODEM: unsupported GPT (%u x %u)\n", nent, esz);
+		return EINVAL;
+	}
+	blocks = (nent * 128 + SECTOR_SIZE - 1) / SECTOR_SIZE;
+	err = emmc_read(entry_lba, blocks, h);
+	if (err) {
+		return err;
+	}
+	for (uint32_t i = 0; i < nent; i++) {
+		const uint8_t *e = h + (uint64_t)i * 128;
+		char n[37];
+		unsigned c;
+
+		for (c = 0; c < 36; c++) {
+			uint16_t ch = (uint16_t)(e[56 + 2 * c] |
+			    (e[57 + 2 * c] << 8));
+
+			if (ch == 0 || ch > 0x7f) {
+				break;
+			}
+			n[c] = (char)ch;
+		}
+		n[c] = 0;
+		if (c == 0 || strcasecmp(n, name) != 0) {
+			continue;
+		}
+		*lba = le64(e + 32);
+		*sectors = le64(e + 40) - *lba + 1;
+		return 0;
+	}
+	return ENOENT;
+}
+
+/*
+ * Copy one EFS partition to RAM once. The modem writes its EFS through the
+ * host, so the copy absorbs the writes and the eMMC is only read (0722).
+ */
+int
+lavender_modem_part_prepare(const char *name, uint32_t *size)
+{
+	struct part_copy *p = NULL;
+	uint64_t lba, sectors, bytes, off;
+	int err;
+
+	for (unsigned i = 0; i < PART_MAX; i++) {
+		if (g_parts[i].used && strcasecmp(g_parts[i].name, name) == 0) {
+			*size = g_parts[i].size;
+			return 0;
+		}
+		if (!g_parts[i].used && p == NULL) {
+			p = &g_parts[i];
+		}
+	}
+	if (p == NULL) {
+		return ENOSPC;
+	}
+	err = gpt_lookup(name, &lba, &sectors);
+	if (err) {
+		printf("SWEET MODEM: rmtfs partition %s not in the GPT (%d)\n",
+		    name, err);
+		return err;
+	}
+	bytes = sectors * SECTOR_SIZE;
+	if (bytes == 0 || bytes > PART_MAX_SIZE) {
+		printf("SWEET MODEM: rmtfs partition %s has %llu bytes\n", name,
+		    (unsigned long long)bytes);
+		return EFBIG;
+	}
+	/* 1200: only the CPU touches this copy, any wired memory will do. */
+	if (kmem_alloc(kernel_map, (vm_offset_t *)&p->buf,
+	    (vm_size_t)bytes, KMA_DATA | KMA_ZERO,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		printf("SWEET MODEM: rmtfs partition %s: no %llu bytes\n", name,
+		    (unsigned long long)bytes);
+		p->buf = NULL;
+		return ENOMEM;
+	}
+	for (off = 0; off < bytes; off += PART_CHUNK) {
+		uint32_t n = (uint32_t)MIN((uint64_t)PART_CHUNK, bytes - off);
+
+		err = emmc_read(lba + off / SECTOR_SIZE, n / SECTOR_SIZE,
+		    p->buf + off);
+		if (err) {
+			printf("SWEET MODEM: rmtfs %s read failed %d at %llu\n",
+			    name, err, (unsigned long long)off);
+			kmem_free(kernel_map, (vm_offset_t)p->buf,
+			    (vm_size_t)bytes);
+			p->buf = NULL;
+			return err;
+		}
+	}
+	p->used = TRUE;
+	p->lba = lba;
+	p->size = (uint32_t)bytes;
+	memset(p->name, 0, sizeof(p->name));
+	for (unsigned i = 0; i + 1 < sizeof(p->name) && name[i] != 0; i++) {
+		p->name[i] = name[i];
+	}
+	printf("SWEET MODEM: rmtfs %s: %llu sectors at %llx, %u bytes "
+	    "copied to RAM\n", name, (unsigned long long)sectors,
+	    (unsigned long long)lba, p->size);
+	*size = p->size;
+	return 0;
+}
+
+/*
+ * 1200: contiguous memory below 4 GiB for the modem. It gets fragmented once
+ * iOS is up (an 8 MiB request failed at 143 s), so it is reserved at boot.
+ */
+static struct {
+	uint32_t size;
+	vm_offset_t va;
+} g_low[] = {
+	{ RMTFS_BUF_SIZE, 0 },
+	{ 0x200000, 0 },                /* memshare client 0, GPS */
+	{ 0x300000, 0 },                /* memshare client 2 */
+};
+
+static vm_offset_t
+low_new(uint32_t size)
+{
+	vm_offset_t va = 0;
+	uint64_t ctr;
+	unsigned long line;
+
+	if (kmem_alloc_contig(kernel_map, &va, size, PAGE_MASK,
+	    MODEM_MAX_PPNUM, 0, KMA_DATA | KMA_ZERO,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return 0;
+	}
+	/*
+	 * Write the zeroes back now, or they could land on top of the modem's
+	 * data later. By hand: flush_dcache() does nothing in this port and
+	 * flush_dcache64() on such a buffer panicked in 0733.
+	 */
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	line = 4ul << ((ctr >> 16) & 0xf);
+	for (vm_offset_t a = va; a < va + size; a += line) {
+		__asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	return va;
+}
+
+static void
+low_reserve(void)
+{
+	unsigned n = lavender_qmi_on() ? 3 : 1;
+
+	for (unsigned i = 0; i < n; i++) {
+		g_low[i].va = low_new(g_low[i].size);
+		printf("SWEET MODEM: low memory %x bytes %s\n", g_low[i].size,
+		    g_low[i].va != 0 ? "reserved" : "NOT reserved");
+	}
+}
+
+static vm_offset_t
+low_take(uint32_t size)
+{
+	for (unsigned i = 0; i < sizeof(g_low) / sizeof(g_low[0]); i++) {
+		if (g_low[i].va != 0 && g_low[i].size == size) {
+			vm_offset_t va = g_low[i].va;
+
+			g_low[i].va = 0;
+			return va;
+		}
+	}
+	return low_new(size);
+}
+
+static struct part_copy *
+part_find(const char *name)
+{
+	for (unsigned i = 0; i < PART_MAX; i++) {
+		if (g_parts[i].used && strcasecmp(g_parts[i].name, name) == 0) {
+			return &g_parts[i];
+		}
+	}
+	return NULL;
+}
+
+int
+lavender_modem_part_read(const char *name, uint32_t off, void *dst,
+    uint32_t len)
+{
+	struct part_copy *p = part_find(name);
+
+	if (p == NULL) {
+		return ENXIO;
+	}
+	if (off >= p->size) {
+		return 0;
+	}
+	len = MIN(len, p->size - off);
+	memcpy(dst, p->buf + off, len);
+	return (int)len;
+}
+
+int
+lavender_modem_part_write(const char *name, uint32_t off, const void *src,
+    uint32_t len)
+{
+	struct part_copy *p = part_find(name);
+
+	if (p == NULL) {
+		return ENXIO;
+	}
+	if (off >= p->size) {
+		return 0;
+	}
+	len = MIN(len, p->size - off);
+	memcpy(p->buf + off, src, len);
+	return (int)len;
+}
+
+/*
+ * The modem stages rmtfs transfers in this buffer. Like topaz, take it from
+ * the kernel's contiguous pool and hand it to HLOS and the MSS: the modem
+ * needs to read it and the AP has to keep writing it for RW_IOVEC.
+ */
+int
+lavender_modem_rmtfs_buf(uint64_t *pa, uint32_t *size)
+{
+	if (!g_rmtfs_ready) {
+		uint32_t src[1] = { VMID_HLOS };
+		uint32_t dst[2] = { VMID_HLOS, VMID_MSS_MSA };
+		uint32_t perm[2] = { PERM_READ | PERM_WRITE,
+		    PERM_READ | PERM_WRITE };
+		vm_offset_t va = 0;
+		uint32_t pa32;
+		int r;
+
+		va = low_take(RMTFS_BUF_SIZE);
+		if (va == 0) {
+			printf("SWEET MODEM: rmtfs buf alloc failed\n");
+			return ENOMEM;
+		}
+		pa32 = (uint32_t)pmap_find_phys(kernel_pmap,
+		    (addr64_t)va) << PAGE_SHIFT;
+		printf("SWEET MODEM: rmtfs buf va %08x pa %08x alloc ok\n",
+		    (uint32_t)va, pa32);
+		if (pa32 == 0 || pa32 + RMTFS_BUF_SIZE < pa32) {
+			printf("SWEET MODEM: rmtfs buf pa out of range\n");
+			kmem_free(kernel_map, va, RMTFS_BUF_SIZE);
+			return EINVAL;
+		}
+		r = scm_mem_assign(pa32, RMTFS_BUF_SIZE, src, 1, dst, perm, 2);
+		printf("SWEET MODEM: rmtfs buf %08x assign HLOS+MSS ret %d\n",
+		    pa32, r);
+		if (r != 0) {
+			kmem_free(kernel_map, va, RMTFS_BUF_SIZE);
+			return EIO;
+		}
+		g_rmtfs_pa = pa32;
+		/*
+		 * Map the same PA as Device (no cache): the modem reads and
+		 * writes this buffer directly, and flush_dcache64() on these
+		 * pages faults inside FlushPoC_DcacheRegion (0733 panic).
+		 */
+		g_rmtfs_va = ml_io_map_unmappable(pa32, RMTFS_BUF_SIZE,
+		    VM_WIMG_IO);
+		printf("SWEET MODEM: rmtfs buf %08x map %s va %08x\n", pa32,
+		    g_rmtfs_va != 0 ? "ok" : "FAILED", (uint32_t)g_rmtfs_va);
+		if (g_rmtfs_va == 0) {
+			return ENOMEM;
+		}
+		g_rmtfs_ready = TRUE;
+		printf("SWEET MODEM: rmtfs buffer %08x+%x ready\n", pa32,
+		    RMTFS_BUF_SIZE);
+	}
+	*pa = g_rmtfs_pa;
+	*size = RMTFS_BUF_SIZE;
+	return 0;
+}
+
+/*
+ * 1200: memory the modem asks for through memshare (GPS engine). HLOS keeps
+ * access, as Android does, but never touches it again: the zeroed lines are
+ * written back before the modem gets it.
+ */
+int
+lavender_modem_share_alloc(uint32_t size, uint64_t *out)
+{
+	uint32_t src[1] = { VMID_HLOS };
+	uint32_t dst[2] = { VMID_HLOS, VMID_MSS_MSA };
+	uint32_t perm[2] = { PERM_READ | PERM_WRITE, PERM_READ | PERM_WRITE };
+	vm_offset_t va = 0;
+	uint64_t pa;
+
+	va = low_take(size);
+	if (va == 0) {
+		printf("SWEET MODEM: shared memory alloc failed (%x)\n", size);
+		return ENOMEM;
+	}
+	pa = (uint64_t)pmap_find_phys(kernel_pmap, (addr64_t)va) << PAGE_SHIFT;
+	if (pa == 0 || pa + size > 0x100000000ull) {
+		printf("SWEET MODEM: shared memory out of range\n");
+		kmem_free(kernel_map, va, size);
+		return EINVAL;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (scm_mem_assign((uint32_t)pa, size, src, 1, dst, perm, 2) != 0) {
+		/* The owner is unknown now: do not give it back to the VM. */
+		return EIO;
+	}
+	*out = pa;
+	return 0;
+}
+
+int
+lavender_modem_rmtfs_copy(uint32_t off, void *buf, uint32_t len,
+    boolean_t to_buf)
+{
+	if (!g_rmtfs_ready) {
+		return ENXIO;
+	}
+	if (off > RMTFS_BUF_SIZE || len > RMTFS_BUF_SIZE - off) {
+		return EINVAL;
+	}
+	if (to_buf) {
+		io_copy(g_rmtfs_va + off, buf, len);
+	} else {
+		io_read(buf, g_rmtfs_va + off, len);
+	}
+	return (int)len;
+}
+
+/*
+ * Stream one segment blob; its directory size must match p_filesz. The blob
+ * is copied into the modem carve-out through IO_CHUNK windows.
+ */
+static int
+fat_read_blob(const char *name, uint32_t pa, uint32_t want)
+{
+	uint32_t cluster, size, off = 0, win = 0, used = 0;
+	vm_offset_t va = 0;
+	int err;
+
+	printf("SWEET MODEM: %s lookup\n", name);
 	err = fat_lookup(name, &cluster, &size);
 	if (err) {
 		printf("SWEET MODEM: %s not found\n", name);
@@ -705,27 +1255,55 @@ fat_read_blob(const char *name, vm_offset_t dst, uint32_t want)
 		return EINVAL;
 	}
 	while (off < size) {
-		uint32_t n = MIN(size - off, fat_cluster_bytes);
+		uint32_t n;
 
+		if (va == 0 || used == win) {
+			if (va != 0) {
+				ml_io_unmap(trunc_page(va),
+				    round_page(va - trunc_page(va) + win));
+			}
+			win = MIN(size - off, IO_CHUNK);
+			printf("SWEET MODEM: %s window %08x+%x\n", name,
+			    pa + off, win);
+			va = ml_io_map_unmappable(pa + off, win, VM_WIMG_IO);
+			if (va == 0) {
+				printf("SWEET MODEM: %s map failed at %u\n",
+				    name, off);
+				return ENOMEM;
+			}
+			printf("SWEET MODEM: %s mapped va %08x\n", name,
+			    (uint32_t)va);
+			used = 0;
+		}
+		n = MIN(size - off, fat_cluster_bytes);
+		if (used == 0 || (used & 0xfffff) == 0) {
+			printf("SWEET MODEM: %s read %u/%u\n", name, off, size);
+		}
 		err = emmc_read(MODEM_LBA + fat_cluster_sector(cluster),
 		    fat_spc, bounce);
 		if (err) {
 			printf("SWEET MODEM: %s read failed %d at %u\n", name,
 			    err, off);
-			return err;
+			break;
 		}
-		io_copy(dst + off, bounce, n);
+		io_copy(va + used, bounce, n);
+		used += n;
 		off += n;
 		if (off < size) {
 			cluster = fat_next(cluster);
 			if (cluster < 2 || cluster >= FAT_MAX_CLUSTER) {
 				printf("SWEET MODEM: %s chain ends at %u/%u\n",
 				    name, off, size);
-				return EIO;
+				err = EIO;
+				break;
 			}
 		}
 	}
-	return 0;
+	if (va != 0) {
+		ml_io_unmap(trunc_page(va),
+		    round_page(va - trunc_page(va) + win));
+	}
+	return err;
 }
 
 /* --- MBA ------------------------------------------------------------------ */
@@ -969,7 +1547,7 @@ modem_load_segments(void)
 	const uint8_t *ph;
 	uint32_t phoff, phnum, region_start = 0xffffffffu, region_end = 0;
 	uint32_t i, len, paddr, filesz, memsz, status;
-	vm_offset_t fw;
+	uint32_t off, chunk, region_size;
 	int err;
 
 	phoff = le32(mdt + 28);
@@ -1003,13 +1581,10 @@ modem_load_segments(void)
 		    "carve-out\n", region_start, region_end);
 		return EINVAL;
 	}
+	region_size = region_end - region_start;
 	printf("SWEET MODEM: modem image %08x..%08x (%u bytes)\n", region_start,
-	    region_end, region_end - region_start);
-	fw = ml_io_map(region_start, region_end - region_start);
-	if (fw == 0) {
-		printf("SWEET MODEM: modem region map failed\n");
-		return ENOMEM;
-	}
+	    region_end, region_size);
+	/* The image is written through io_zero_pa()/fat_read_blob() windows. */
 
 	{
 		uint32_t src[1] = { VMID_HLOS };
@@ -1017,18 +1592,22 @@ modem_load_segments(void)
 		uint32_t perm[2] = { PERM_READ | PERM_WRITE,
 		    PERM_READ | PERM_WRITE };
 
-		err = scm_mem_assign(region_start, region_end - region_start,
-		    src, 1, dst, perm, 2);
-	}
-	if (err) {
-		return EIO;
+		for (off = 0; off < region_size; off += SCM_CHUNK) {
+			chunk = MIN(SCM_CHUNK, region_size - off);
+			printf("SWEET MODEM: region chunk %08x+%x\n",
+			    region_start + off, chunk);
+			err = scm_mem_assign(region_start + off, chunk, src, 1,
+			    dst, perm, 2);
+			if (err) {
+				return EIO;
+			}
+		}
 	}
 
 	len = 0;
 	mwr(rmb, RMB_PMI_CODE_LENGTH, 0);
 	for (i = 0; i < phnum; i++) {
 		char name[16];
-		vm_offset_t dst;
 
 		ph = mdt + phoff + i * 32;
 		if (le32(ph) != 1 ||
@@ -1043,16 +1622,22 @@ modem_load_segments(void)
 			printf("SWEET MODEM: blob %u is outside the image\n", i);
 			return EINVAL;
 		}
-		dst = fw + (paddr - region_start);
 		if (filesz != 0) {
 			snprintf(name, sizeof(name), "MODEM.B%02u", i);
-			err = fat_read_blob(name, dst, filesz);
+			printf("SWEET MODEM: loading %s at %08x (%u)\n", name,
+			    paddr, filesz);
+			err = fat_read_blob(name, paddr, filesz);
 			if (err) {
 				return err;
 			}
 		}
 		if (memsz > filesz) {
-			io_zero(dst + filesz, memsz - filesz);
+			printf("SWEET MODEM: blob %02u zero %08x+%x\n", i,
+			    paddr + filesz, memsz - filesz);
+			err = io_zero_pa(paddr + filesz, memsz - filesz);
+			if (err) {
+				return err;
+			}
 		}
 		if (len == 0) {
 			mwr(rmb, RMB_PMI_CODE_START, paddr);
@@ -1074,11 +1659,16 @@ modem_load_segments(void)
 		uint32_t dst[1] = { VMID_MSS_MSA };
 		uint32_t perm[1] = { PERM_READ | PERM_WRITE };
 
-		err = scm_mem_assign(region_start, region_end - region_start,
-		    src, 2, dst, perm, 1);
-	}
-	if (err) {
-		return EIO;
+		for (off = 0; off < region_size; off += SCM_CHUNK) {
+			chunk = MIN(SCM_CHUNK, region_size - off);
+			printf("SWEET MODEM: reclaim chunk %08x+%x\n",
+			    region_start + off, chunk);
+			err = scm_mem_assign(region_start + off, chunk, src, 2,
+			    dst, perm, 1);
+			if (err) {
+				return EIO;
+			}
+		}
 	}
 	return 0;
 }
@@ -1159,16 +1749,16 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
 		return;
 	}
 	if (kmem_alloc_contig(kernel_map, (vm_offset_t *)&fat_buf, FAT_DIR_MAX,
-	    PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
+	    PAGE_MASK, MODEM_MAX_PPNUM, 0, KMA_DATA | KMA_ZERO,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("SWEET MODEM: no contiguous memory for the FAT cache\n");
 		return;
 	}
 	if (kmem_alloc_contig(kernel_map, (vm_offset_t *)&bounce,
-	    FAT_BOUNCE_SIZE, PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
+	    FAT_BOUNCE_SIZE, PAGE_MASK, MODEM_MAX_PPNUM, 0, KMA_DATA | KMA_ZERO,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
 	    kmem_alloc_contig(kernel_map, (vm_offset_t *)&scm_buf,
-	    SCM_BUF_SIZE, PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
+	    SCM_BUF_SIZE, PAGE_MASK, MODEM_MAX_PPNUM, 0, KMA_DATA | KMA_ZERO,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("SWEET MODEM: no contiguous bounce/SCM buffer\n");
 		return;
@@ -1195,7 +1785,9 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
 				printf("SWEET MODEM: no memory for the MDT\n");
 			} else if (modem_load_mdt() == 0 &&
 			    modem_load_segments() == 0) {
-				(void)modem_auth();
+				if (modem_auth() == 0) {
+					lavender_wlan_after_modem();
+				}
 			}
 		}
 	}
@@ -1217,6 +1809,7 @@ lavender_modem_probe(void)
 		return 0;
 	}
 	started = 1;
+	low_reserve();
 	if (kernel_thread_start(lavender_modem_thread, NULL, &thread) ==
 	    KERN_SUCCESS) {
 		thread_deallocate(thread);

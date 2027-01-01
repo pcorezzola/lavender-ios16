@@ -1,0 +1,80 @@
+lavender: with lavsim=2, activate the SIM application so the modem can register
+
+--- a/bsd/dev/lavender_qmi.c
++++ b/bsd/dev/lavender_qmi.c
+@@ -74,6 +74,7 @@
+ 
+ #define UIM_REG_EVENTS  0x2e
+ #define UIM_CARD_STATUS 0x2f
++#define UIM_CHANGE_SESSION 0x38
+ #define UIM_CARD_IND    0x32
+ #define DMS_GET_MODE    0x2d
+ #define DMS_SET_MODE    0x2e
+@@ -128,10 +129,12 @@
+ 	uint8_t slots, slot_card[2], slot_error[2], slot_apps[2];
+ 	int mode, reg;
+ 	uint16_t mcc, mnc;
++	uint8_t aid_slot, aid_len, aid[16];     /* first application; not logged */
+ };
+ static struct sim_state g_sim = { .mode = -1, .reg = -1 };
+ 
+ static uint32_t q_gps, q_simlvl;
++static int q_activated;
+ static int q_args;
+ 
+ static LCK_GRP_DECLARE(q_lck_grp, "lavender_qmi");
+@@ -447,6 +450,25 @@
+ 	if (c->step == 0) {
+ 		q_put(c->req, sizeof(c->req), &n, 0x01, &mask, 4);
+ 		c_request(c, UIM_REG_EVENTS, n, now);
++	} else if (q_simlvl >= 2 && !q_activated && g_sim.mode == 0 &&
++	    g_sim.app_state == 1 && (g_sim.app_type == 1 ||
++	    g_sim.app_type == 2) && g_sim.aid_len != 0) {
++		/*
++		 * The application stays "detected" until somebody starts the
++		 * primary provisioning session (Android's RIL does). Once.
++		 */
++		uint8_t session[2] = { 0, 1 }, app[2 + sizeof(g_sim.aid)];
++
++		app[0] = g_sim.aid_slot;
++		app[1] = g_sim.aid_len;
++		memcpy(app + 2, g_sim.aid, g_sim.aid_len);
++		q_put(c->req, sizeof(c->req), &n, 0x01, session, 2);
++		q_put(c->req, sizeof(c->req), &n, 0x10, app,
++		    (uint16_t)(2 + g_sim.aid_len));
++		q_activated = 1;
++		printf("SWEET SIM: activating the application in slot %u\n",
++		    g_sim.aid_slot);
++		c_request(c, UIM_CHANGE_SESSION, n, now);
+ 	} else {
+ 		c_request(c, UIM_CARD_STATUS, n, now);
+ 	}
+@@ -601,6 +623,7 @@
+ 	s->card = 0;
+ 	s->error = s->app_type = s->app_state = s->pin1 = s->pin1_left = 0;
+ 	s->slots = (uint8_t)cards;
++	s->aid_slot = s->aid_len = 0;
+ 	memset(s->slot_card, 0, sizeof(s->slot_card));
+ 	memset(s->slot_error, 0, sizeof(s->slot_error));
+ 	memset(s->slot_apps, 0, sizeof(s->slot_apps));
+@@ -638,6 +661,11 @@
+ 				s->app_state = v[o + 1];
+ 				s->pin1 = v[o + 7 + aid + 1];
+ 				s->pin1_left = v[o + 7 + aid + 2];
++				if (aid != 0 && aid <= sizeof(s->aid)) {
++					s->aid_slot = (uint8_t)(c + 1);
++					s->aid_len = (uint8_t)aid;
++					memcpy(s->aid, v + o + 7, aid);
++				}
+ 			}
+ 			o += 7 + aid + 7;
+ 		}
+@@ -824,6 +852,8 @@
+ 			    msg == LOC_START ? ", session STARTED" : "");
+ 		} else if (c == &q_c[C_UIM] && msg == UIM_CARD_STATUS) {
+ 			sim_status(d, len);
++		} else if (c == &q_c[C_UIM] && msg == UIM_CHANGE_SESSION) {
++			printf("SWEET SIM: activation accepted\n");
+ 		} else if (c == &q_c[C_DMS] && msg == DMS_GET_MODE) {
+ 			sim_mode(d, len);
+ 		} else if (c == &q_c[C_NAS]) {
