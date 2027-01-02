@@ -74,7 +74,9 @@ microphone permission as `deny`. An app that asks for the permission is the test
 
 1. `userland/audio/build.sh` on a Mac, then `userland/audio/install.sh out/LavenderAudio.tar`: the HAL plug-in with the
    microphone replaces the one in `/System/Library/Audio/Plug-Ins/HAL` (keep a copy of the old one first).
-2. `lavrec 10` (built by the same script) records through iOS and prints the levels; it deletes the recording.
+2. `userland/audio/app/build.sh` makes `LavMic.app`, the test as an app does it (permission, level, listen back): unpack
+   `LavMic.tar` on `/`, then `/var/root/appreg /Applications/LavMic.app`. It deletes the recording when it leaves the screen.
+3. `lavrec 10` (built by `userland/audio/build.sh`) records through iOS and prints the levels; it deletes the recording.
 
 ## Do not
 

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.lavender.mic</string>
+<key>CFBundleExecutable</key><string>LavMic</string>
+<key>CFBundleName</key><string>LavMic</string>
+<key>CFBundleDisplayName</key><string>Lav Mic</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>MinimumOSVersion</key><string>16.0</string>
+<key>LSRequiresIPhoneOS</key><true/>
+<key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+<key>UIDeviceFamily</key><array><integer>1</integer></array>
+<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+<key>UIStatusBarStyle</key><string>UIStatusBarStyleDefault</string>
+<key>NSMicrophoneUsageDescription</key><string>Para probar el micrófono: graba unos segundos y te los hace escuchar.</string>
+<key>UILaunchScreen</key><dict/>
+</dict></plist>
