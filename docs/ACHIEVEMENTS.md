@@ -108,3 +108,9 @@ All dates are 2026-11-19 unless noted. This is the lavender-specific delta on to
 - Patch 1300 drives the PM660 ERM motor (`lavvib=1`); the audio plug-in sends what iOS plays on the Actuator to it.
 - Checked on the phone: the motor answers, and the feedbacks of a test app feel the same as on an iPhone X (iOS 16.7.16).
 - Also fixes the hunk context of patch 1133, which the build was skipping (no torch). Details: [HAPTICS.md](HAPTICS.md).
+
+## Microphones (2027-01-01)
+
+- Shim 0588: both microphones heard the speaker's 1 kHz tone (main 6070 against 0 in silence, second 1510 against 0.1), no errors.
+- With the HAL plug-in on the phone, iOS lists "iPhone Microphone" and receives its sound. No app has recorded yet.
+- `lavlow=1` (patches 1230 and 0587) let the worn battery charge during the test: 82 % to 90 %.

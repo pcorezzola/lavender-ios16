@@ -38,7 +38,7 @@ chain and build. Some sections describe an earlier date than the README; the new
 | Camera | **Missing** | Camera button and camera stack are not implemented |
 | Wi-Fi / internet | **Missing** | No Wi-Fi driver or firmware for the WCN3990 radio, so no internet; the only network is USB |
 | Bluetooth | **Missing** | No Bluetooth transport; `bluetoothd` respawns in a loop without hardware |
-| Audio | **Speaker works** | iOS ringtones and alerts play on the speaker (MAX98937 smart amplifier on Primary MI2S): patch `0584` with `lavaud=14` makes `/dev/lavender-audio`, and the HAL plug-in in `userland/audio` connects iOS to it. Ready some minutes after boot. No microphone or headset. See [Audio](#audio). |
+| Audio | **Speaker works** | iOS ringtones and alerts play on the speaker (MAX98937 smart amplifier on Primary MI2S): patch `0584` with `lavaud=14` makes `/dev/lavender-audio`, and the HAL plug-in in `userland/audio` connects iOS to it. Ready some minutes after boot. **Microphones, in progress:** both capture (patch `0585`, `lavmic=1`) and iOS lists the built-in one; recording in an app is not tried yet. No headset. See [Audio](#audio). |
 | Brightness | **Works** | The iOS brightness slider (Settings > Display & Brightness, Control Center, auto-dim) drives the real panel through the PM660L WLED over SPMI. Boot-arg `sweetbl=1`, patches `0376`-`0380`; details in `docs/BRIGHTNESS.md` |
 | Wallpaper gallery previews | **Partial** | The gallery opens and the wallpaper itself shows, but the previews are blank white (a real iPhone shows the picture, `docs/images/wallpaper-editor.jpg`); Astronomy (Metal) aborts on launch. See Wallpapers |
 | Battery / charging UI | **Works** | Real level, voltage, current and charger state from the PM660, read-only (`0800`, on by default; `sweetbattery=0` goes back to a fixed 100 %). Temperature is not measured, and the charger is not controlled |
@@ -123,7 +123,8 @@ iOS (mediaserverd) -> VirtualAudio.plugin -> LavenderAudio.driver (userland/audi
 - Boot-args: `lavaud=14 lavaudforce=1`; add `lavaudchime=1` for a 1 s test tone. The device is ready
   about 140 s after boot.
 - The HAL plug-in is installed once on the phone: [`userland/audio`](../userland/audio/README.md).
-- Missing: microphone, headset, earpiece and amplifier power-down while idle.
+- Microphones: `/dev/lavender-mic` (patch `0585`, `lavmic=1`) feeds the same plug-in; an app recording is not tried yet.
+- Missing: headset, earpiece and amplifier power-down while idle.
 
 ## Hardware
 

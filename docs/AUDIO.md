@@ -19,8 +19,8 @@ silent without it), `lavauddelay=S` (default 25). The whole boot command line is
 
 ## Microphones (0585)
 
-Status 2027-01-01: **both microphones capture** (shim 0588, self-test on the phone). The input inside iOS (the HAL plug-in) is
-not tested yet. Off unless `lavmic` is on the command line;
+Status 2027-01-01: **both microphones capture** (shim 0588, self-test on the phone). iOS lists the input and receives its sound
+through the HAL plug-in; no app has recorded yet. Off unless `lavmic` is on the command line;
 nothing of the speaker's path changes.
 
 | Piece | Value |
@@ -66,6 +66,11 @@ The digital codec answers only while its master clock (AFE clock `0x305`, which 
 without it an access stops the machine.
 
 ### Steps on the phone that are not in the repository
+
+The plug-in, 2027-01-01 (shim 0588, the frozen services woken with `kill -CONT` over ssh): `mediaserverd` loaded it, iOS played a
+sound on the speaker with no frame lost, and the route was "iPhone Microphone" (`MicrophoneBuiltIn`) and "Speaker". In a 9 s
+recording the plug-in received 8.93 s with no frame missing, but the file was silent: `lavrec` is no app and iOS reports its
+microphone permission as `deny`. An app that asks for the permission is the test that is left.
 
 1. `userland/audio/build.sh` on a Mac, then `userland/audio/install.sh out/LavenderAudio.tar`: the HAL plug-in with the
    microphone replaces the one in `/System/Library/Audio/Plug-Ins/HAL` (keep a copy of the old one first).

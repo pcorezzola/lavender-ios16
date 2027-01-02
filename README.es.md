@@ -53,7 +53,8 @@ Es un proyecto de investigación hecho por gusto. **No está listo para usarse c
 | 🚧 | **Cámaras frontal y trasera** | En desarrollo |
 | 🚧 | **Bluetooth** | Experimental: un parlante se conecta y suena, el sonido sale entrecortado. [Cómo activarlo](docs/BLUETOOTH.md) |
 | ❌ | **Tarjeta SIM** | Sin llamadas, mensajes ni datos móviles |
-| ❌ | **Micrófono y auriculares** | Por ahora solo el altavoz |
+| 🚧 | **Micrófono** | Los dos micrófonos captan sonido e iOS reconoce el integrado; falta probar una grabación en una app. Necesita el plug-in de audio en el teléfono ([docs/AUDIO.md](docs/AUDIO.md)) |
+| ❌ | **Auriculares** | Sin hacer |
 | ⚠️ | **Fallas del sistema** | Algunos widgets quedan vacíos y algunas apps o servicios se cierran solos |
 
 ## En qué estamos ahora

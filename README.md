@@ -52,7 +52,8 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | 🚧 | **Front and rear cameras** | In progress |
 | 🚧 | **Bluetooth** | Experimental: a speaker connects and plays, the sound is choppy. [How to set it up](docs/BLUETOOTH.md) |
 | ❌ | **SIM card** | No calls, messages or mobile data |
-| ❌ | **Microphone and headphones** | Only the speaker works |
+| 🚧 | **Microphone** | Both microphones pick up sound and iOS recognises the built-in one; recording in an app is not tried yet. Needs the audio plug-in on the phone ([docs/AUDIO.md](docs/AUDIO.md)) |
+| ❌ | **Headphones** | Not done |
 | ⚠️ | **System glitches** | Some widgets stay empty and some apps or services close by themselves |
 
 ## Where we are now
