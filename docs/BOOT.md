@@ -143,7 +143,7 @@ To get back to TWRP, flash `twrp-3.7.0_9-0-lavender.img` to `recovery` from fast
 - `libignition: failed to lookup preboot: 25` — the preboot volume is missing; the boot continues unsealed. whyred reached its home screen with the same message.
 - `mount: data volume missing, but not required in env: 0` — the port uses the root HFSX for `/private/var`; no separate APFS data volume.
 - `SWEET AKS: securityd sel 10 … -> 0xe00002c7` — `WrapKey` is not implemented in the AKS stub; `kIOReturnUnsupported`.
-- `CRASH driverkitd` — known userspace crash; it does not stop the boot.
+- `CRASH driverkitd` — memory limit; it does not stop the boot. Fix in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 - `CODE SIGNING: cs_validate_page … no hash to validate` — expected with the unsealed root; not fatal.
 
 ## Restarting a running iOS into fastboot

@@ -190,7 +190,9 @@ together with iOS brought it down to 3.2 V.
 
 ## Charging faster from the computer (`sweeticl`, patch 1310)
 
-Status 2027-01-01: not tried on the phone yet. The charger stays with the limit the bootloader leaves, 500 mA from a computer,
+Status 2027-01-01: **works**. On a USB 3 port the limit went from 500 to 900 mA (shim 0592; 775 in shim 0591, where the charger
+settled lower by itself). With iOS running the battery took +144 to +177 mA; with 500 mA it gave about 400. The USB 3.0 option of
+the charger is not enough, the limit register with the override is what works, about 20 s after the driver starts. The charger stays with the limit the bootloader leaves, 500 mA from a computer,
 and iOS can use more than that. `sweeticl=900` asks for 900 mA, what a USB 3 port gives; a charging port (CDP or DCP) can give
 up to 1500 with `sweeticl=1500`. `sweeticl=1` only logs the charger state, and without the argument nothing is read or written.
 The input stays at 5 V; the battery's own charge current and temperature limits are not touched. Log: `SWEET CHARGER`.

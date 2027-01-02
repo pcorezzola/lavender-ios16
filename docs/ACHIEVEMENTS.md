@@ -115,3 +115,7 @@ All dates are 2026-11-19 unless noted. This is the lavender-specific delta on to
 - With the HAL plug-in on the phone, iOS lists "iPhone Microphone" and receives its sound.
 - **An app recorded a voice and played it back** (shim 0590, test app `LavMic`, confirmed by the user).
 - `lavlow=1` (patches 1230 and 0587) let the worn battery charge during the test: 82 % to 90 %.
+
+## USB charging at 900 mA (2027-01-01)
+
+- `sweeticl=900` (patch 1310, shim 0592): with iOS running the worn battery charges at about +150 mA; before, with 500 mA, it lost about 400.

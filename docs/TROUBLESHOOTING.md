@@ -193,7 +193,13 @@ The preboot volume is missing. The boot continues unsealed; whyred reached its h
 
 ## `CRASH driverkitd`
 
-Known userspace crash (`sig 9`, reason namespace 1 code 0x7). It does not stop the boot. Do not chase it before touch/buttons/USB.
+`sig 9`, reason namespace 1 code 0x7: jetsam, the process went over its memory limit while it read a whole file. It does not stop
+the boot, but each app that is registered starts it again, and then it dies every 10 s.
+
+Fix, a change on the phone (2027-01-01, tried with shims 0590 and 0592: alive since boot with 5 MB, and after registering an app
+three times): in `/System/Library/LaunchDaemons/com.apple.jetsamproperties.D22.plist` and `.D221.plist`, add to
+`Version4/Daemon/Override` the key `com.apple.driverkitd` with `ActiveSoftMemoryLimit` 32 and `InactiveHardMemoryLimit` 32, and
+restart. Keep a copy of both files first.
 
 ## `fastboot boot` does nothing / MIUI restores recovery
 
