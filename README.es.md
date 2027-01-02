@@ -55,6 +55,8 @@ Es un proyecto de investigación hecho por gusto. **No está listo para usarse c
 | 🚧 | **Bluetooth** | Experimental: un parlante se conecta y suena, el sonido sale entrecortado. [Cómo activarlo](docs/BLUETOOTH.md) |
 | ❌ | **Tarjeta SIM** | Sin llamadas, mensajes ni datos móviles |
 | ❌ | **Auriculares** | Sin hacer |
+| ❌ | **Lo que necesita iniciar sesión con Apple** | iMessage, FaceTime y App Store **no funcionan**, ni otras cosas que necesiten autenticarse con Apple |
+| ❌ | **Giroscopio** | Todavía no funciona |
 | ⚠️ | **Fallas del sistema** | Algunos widgets quedan vacíos y algunas apps o servicios se cierran solos |
 
 ## En qué estamos ahora
