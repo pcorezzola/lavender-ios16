@@ -72,6 +72,7 @@ sound on the speaker with no frame lost, and the route was "iPhone Microphone" (
 recording the plug-in received 8.93 s with no frame missing, but the file was silent: `lavrec` is no app and iOS reports its
 microphone permission as `deny`. `LavMic`, which asks for the permission, recorded
 7.1 s in shim 0590 with a loudest level of -8 dB and no frame missing, and played them whole.
+Apple's Voice Memos records too (same shim, confirmed by the user).
 
 1. `userland/audio/build.sh` on a Mac, then `userland/audio/install.sh out/LavenderAudio.tar`: the HAL plug-in with the
    microphone replaces the one in `/System/Library/Audio/Plug-Ins/HAL` (keep a copy of the old one first).

@@ -37,7 +37,7 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | ✅ | **Side buttons** | Power and volume |
 | ✅ | **Graphics chip (GPU)** | iOS can already draw with it, but still slowly |
 | ✅ | **Sound** | Ringtones and alerts play on the speaker |
-| ✅ | **Microphone** | An app can record and play it back (checked with a test app). Calls not possible yet. Needs the audio plug-in on the phone ([docs/AUDIO.md](docs/AUDIO.md)) |
+| ✅ | **Microphone** | An app can record and play it back (checked with Voice Memos). Calls not possible yet. Needs the audio plug-in on the phone ([docs/AUDIO.md](docs/AUDIO.md)) |
 | ✅ | **Screen brightness** | With the usual iOS slider |
 | ✅ | **Battery level** | iOS gets the real charge of the battery |
 | ✅ | **Flash / torch LED** | Kernel control verified on the phone (not wired to iOS Control Center yet) |

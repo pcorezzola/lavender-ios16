@@ -180,3 +180,10 @@ The decoder prints the header (`version`, ring size, total bytes, flush count) a
 - [ ] Root image has `/var/mobile/Library/Preferences/com.apple.DataMigration.plist` with `20H392`.
 - [ ] Backups and stock ROM are verified before touching `userdata`.
 - [ ] The phone is charged; a `userdata` flash can take ~8 minutes.
+
+## Basic apps missing from the home screen
+
+Calculator, Voice Memos, Notes, Clock and other apps that iOS installs by itself on a real iPhone are in the root image, in
+`/private/var/staged_system_apps`, but do not show up. `tools/staged-apps.sh`, run on the phone, copies and registers them.
+Checked on 2027-01-01: Voice Memos opens and records. Do it with the battery charged: with a worn one the copy of a few apps
+together with iOS brought it down to 3.2 V.

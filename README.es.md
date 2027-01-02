@@ -38,7 +38,7 @@ Es un proyecto de investigación hecho por gusto. **No está listo para usarse c
 | ✅ | **Botones laterales** | Encendido y volumen |
 | ✅ | **Chip gráfico (GPU)** | iOS ya puede dibujar con él, aunque todavía lento |
 | ✅ | **Sonido** | Los tonos de llamada y los avisos suenan por el altavoz |
-| ✅ | **Micrófono** | Una app puede grabar y reproducir lo grabado (probado con una app de prueba). Llamadas, todavía no. Necesita el plug-in de audio en el teléfono ([docs/AUDIO.md](docs/AUDIO.md)) |
+| ✅ | **Micrófono** | Una app puede grabar y reproducir lo grabado (probado con Notas de Voz). Llamadas, todavía no. Necesita el plug-in de audio en el teléfono ([docs/AUDIO.md](docs/AUDIO.md)) |
 | ✅ | **Brillo de la pantalla** | Con el control de siempre de iOS |
 | ✅ | **Nivel de batería** | iOS recibe la carga real de la batería |
 | ✅ | **Flash / linterna** | Probado y confirmado desde el kernel (todavía sin el botón del Centro de Control) |
