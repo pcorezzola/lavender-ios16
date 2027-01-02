@@ -242,7 +242,7 @@ diff --git a/iokit/Kernel/arm/LavenderCamIn.cpp b/iokit/Kernel/arm/LavenderCamIn
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/LavenderCamIn.cpp
-@@ -0,0 +1,671 @@
+@@ -0,0 +1,721 @@
 +/*
 + * AppleH10CamIn for lavender: answers Apple's unmodified H10ISP capture
 + * component with the Redmi Note 7 cameras behind it.
@@ -268,6 +268,10 @@ new file mode 100644
 +#include "SweetSurface.h"
 +
 +#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++/* 1133: PM660L flash LED in torch mode; the helper caps the current */
++extern "C" int lavender_flash_set_torch(int on, uint8_t itarget);
++static void *camin_torch_client;        /* the user client that lit the LED */
++
 +extern "C" int lavcam_kernel_capture(uint32_t mode, const uint8_t **raw,
 +    uint32_t *width, uint32_t *height, uint32_t *stride, uint32_t *bggr);
 +extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);
@@ -631,12 +635,31 @@ new file mode 100644
 +}
 +#endif /* ARM64_BOARD_CONFIG_LAVENDER */
 +
++static uint32_t camin_other_logs;      /* commands and selectors not handled */
++
++/*
++ * Commands 0x612 (two LEDs: channel, levels 0..127 in bytes 1 and 3), 0x603
++ * (one LED: channel, level 1..255) and 0x602 (off: channel).  The
++ * LED stays lit until told otherwise, so it also goes off with its client.
++ */
++static void
++camin_torch(void *client, uint32_t level)
++{
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	uint32_t itarget = 2u + (level > 255u ? 255u : level) * 6u / 255u;
++
++	camin_torch_client = level != 0 ? client : NULL;
++	(void)lavender_flash_set_torch(level != 0, (uint8_t)itarget);
++	IOLog("SWEET CAMIN: torch level %u\n", level);
++#endif
++}
++
 +/*
 + * Selector 10: a firmware command in client memory, answered in place.
 + * Commands not listed succeed unchanged.
 + */
 +static void
-+camin_command(user_addr_t uaddr, uint32_t size)
++camin_command(void *client, user_addr_t uaddr, uint32_t size)
 +{
 +	uint8_t b[CAMIN_CMD_MAX];
 +	uint16_t cmd;
@@ -675,12 +698,28 @@ new file mode 100644
 +		wr32(c, 0x88, m[1]);
 +	} else if (cmd == 0x10d && size >= 0x64u) {     /* channel information */
 +		wr32(b, 0x20, camin_sensor_id[ch]);
++		/* torch present: without it iOS refuses the torch property */
++		wr32(b, 0x3c, ch < 2u ? 1u : 0u);
 +		wr32(b, 0x60, CAMIN_MODES);
 +		if (size >= 0xfcu) {                    /* crop alignment */
 +			wr32(b, 0xf0, 2u);
 +			wr32(b, 0xf4, 2u);
 +			wr32(b, 0xf8, 2u);
 +		}
++	} else if (cmd == 0x612 && size >= 16u && ch < 2u) {
++		uint32_t v = rd32(b, 12), a = (v >> 8) & 0xffu, c = v >> 24;
++		camin_torch(client, 2u * (a > c ? a : c));
++	} else if (cmd == 0x603 && size >= 16u && ch < 2u) {
++		camin_torch(client, rd32(b, 12));
++	} else if (cmd == 0x602 && ch < 2u) {
++		camin_torch(client, 0);
++	}
++	else if (camin_other_logs < 300u) {
++		camin_other_logs++;
++		IOLog("SWEET CAMIN: command %#x size %u words %08x %08x %08x %08x %08x %08x\n",
++		    cmd, size, size >= 12u ? rd32(b, 8) : 0u, size >= 16u ? rd32(b, 12) : 0u,
++		    size >= 20u ? rd32(b, 16) : 0u, size >= 24u ? rd32(b, 20) : 0u,
++		    size >= 28u ? rd32(b, 24) : 0u, size >= 32u ? rd32(b, 28) : 0u);
 +	}
 +	(void)copyout(b, uaddr, size);
 +}
@@ -699,6 +738,9 @@ new file mode 100644
 +IOReturn
 +AppleH10CamInUserClient::clientClose(void)
 +{
++	if (camin_torch_client == this) {
++		camin_torch(this, 0);
++	}
 +	IOLockLock(camin_lock);
 +	if (camin_owner == this) {
 +		camin_reset_locked();
@@ -790,7 +832,7 @@ new file mode 100644
 +		return sendBuffers(args);
 +	case 10:                /* command in client memory */
 +		if (args->scalarInputCount >= 2u) {
-+			camin_command((user_addr_t)args->scalarInput[0], (uint32_t)args->scalarInput[1]);
++			camin_command(this, (user_addr_t)args->scalarInput[0], (uint32_t)args->scalarInput[1]);
 +		}
 +		break;
 +	case 13:                /* camera time: host time, camera clock, spare */
@@ -847,6 +889,14 @@ new file mode 100644
 +		CAMIN_LOG("stop camera after %u frames\n", camin_frame);
 +		break;
 +	default:
++		if (camin_other_logs < 300u) {
++			camin_other_logs++;
++			IOLog("SWEET CAMIN: selector %u scalars %u first %#llx %#llx struct %u\n",
++			    selector, args->scalarInputCount,
++			    args->scalarInputCount > 0 ? args->scalarInput[0] : 0ULL,
++			    args->scalarInputCount > 1 ? args->scalarInput[1] : 0ULL,
++			    args->structureInputSize);
++		}
 +		break;
 +	}
 +	return kIOReturnSuccess;

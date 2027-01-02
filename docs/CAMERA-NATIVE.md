@@ -147,3 +147,12 @@ Frames (1504x1128) and the rotated preview buffers (1128x1504) hold the real pic
 IOMobileFramebuffer as a separate layer (index 2, 420f), kept across swaps whose mask does not include it; the UI layer is
 opaque black there, so video goes on top. SweetFramebuffer copies it as BGRA (lines, then black). Next: scale and convert
 that layer in the display driver. Details in F:/port_ios/avances/handoffs/camara.md (Mac: ~/port_ios/avances/handoffs/).
+
+## Lock screen camera and flashlight buttons (2027-01-01, confirmed on the phone)
+
+- The buttons need the `/product/camera` properties in the device tree (`tools/mkadt.py`).
+- MobileGestalt caches its answers. After changing those properties, or after booting an image without them that
+  regenerated the cache, rename it on the phone and reboot (manual step, not part of the image):
+  `/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist`
+- Flashlight: H10ISP refuses `TorchLevel` unless channel information (command 0x10d, offset 0x3c) is non-zero.
+  With two LEDs it sends 0x612 (channel, levels 0..127 in bytes 1 and 3), not 0x603; 0x602 turns it off.

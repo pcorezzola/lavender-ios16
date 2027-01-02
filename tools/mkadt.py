@@ -248,30 +248,18 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
         product_children = [node('camera', [ph()] + cam_props)] if cam_props else []
         product = [node('product', [ph()] + product_props, product_children)]
     else:
-        # 1154: fallback /product node when d22ap.adt is absent so MobileGestalt
-        # reports camera + flash capabilities to mediaserverd, SpringBoard, and Camera.app.
-        product = [node('product', [
-            ph(),
-            ('camera-rear', u32(1)),
-            ('camera-front', u32(1)),
-            ('camera-flash', u32(1)),
-            ('rear-facing-camera', u32(1)),
-            ('front-facing-camera', u32(1)),
-            ('still-camera', u32(1)),
-            ('video-camera', u32(1)),
-            ('auto-focus-camera', u32(1)),
-            ('flashlight', u32(1)),
-        ], [
+        # Fallback when d22ap.adt is absent. The property names are the ones of the
+        # real D22AP /product/camera node (MobileGestalt ignores any other), limited
+        # to what this hardware has: no telephoto, portrait or TrueDepth. The whole
+        # real /product hangs mediaserverd (CoreMotion sideband sync).
+        product = [node('product', [ph()], [
             node('camera', [
                 ph(),
-                ('camera-rear', u32(1)),
-                ('camera-front', u32(1)),
-                ('camera-flash', u32(1)),
-                ('rear-facing-camera', u32(1)),
-                ('front-facing-camera', u32(1)),
-                ('still-camera', u32(1)),
-                ('video-camera', u32(1)),
-                ('auto-focus-camera', u32(1)),
+                ('flash', u32(1)),
+                ('front-flash-capability', u32(1)),
+                ('auto-focus', u32(1)),
+                ('video-cap', u32(2)),
+                ('video-stills', u32(1)),
             ]),
         ])]
 
