@@ -41,6 +41,7 @@ Es un proyecto de investigación hecho por gusto. **No está listo para usarse c
 | ✅ | **Brillo de la pantalla** | Con el control de siempre de iOS |
 | ✅ | **Nivel de batería** | iOS recibe la carga real de la batería |
 | ✅ | **Flash / linterna** | Probado y confirmado desde el kernel (todavía sin el botón del Centro de Control) |
+| ✅ | **Vibración** | Los toques hápticos de iOS se sienten como en un iPhone X (probado con una app de prueba) y el teclado vibra; al desbloquear no vibra, igual que el iPhone X. Llamadas y avisos sin probar. Necesita el plug-in de audio en el teléfono ([docs/HAPTICS.md](docs/HAPTICS.md)) |
 | ✅ | **Conexión USB** | Para manejar el teléfono desde una computadora |
 
 ## Qué falta

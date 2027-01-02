@@ -28,7 +28,8 @@
  *               speaker route without a second virtual device of its own (its type 'vhaw', a
  *               mandatory companion of the default one in the iPhone X's routing tables) whose
  *               only port is this input; without it everything stays on the null port.
- *   "Actuator"  one output of one channel: the iPhone's Taptic Engine; what is played there is dropped
+ *   "Actuator"  one output of one channel: the iPhone's Taptic Engine, on which iOS plays its vibrations and
+ *               feedbacks as waveforms; they move the phone's motor through /dev/lavender-haptic (actuator_write())
  *   "Codec"     one input of one channel: the built-in microphone's (from /dev/lavender-mic, see
  *               hear(); silent with a kernel that has none)
  *
@@ -266,7 +267,7 @@ say(const char *format, ...)
 	va_list ap;
 	int n, fd;
 
-	if (atomic_fetch_add(&lines, 1) > 2000) {
+	if (atomic_fetch_add(&lines, 1) > 4000) {
 		return;
 	}
 	n = snprintf(line, 24, "%.3f ", (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9);
@@ -512,6 +513,8 @@ device_of(AudioObjectID object)
 	}
 	return NULL;
 }
+
+static void haptic_tuning(void);        /* the actuator's settings, below */
 
 /* The one format of a stream: 16-bit samples at LAV_AUDIO_RATE, so many channels. */
 static AudioStreamBasicDescription
@@ -1017,6 +1020,9 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 	}
 	pthread_mutex_lock(&lock);
 	if (d->running++ == 0) {
+		if (object == OBJECT_ACTUATOR) {
+			haptic_tuning();
+		}
 		d->anchor = mach_absolute_time();
 		d->periods = 0;
 		if (d->output != 0) {
@@ -1095,6 +1101,106 @@ begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused Audi
 	return 0;
 }
 
+/*
+ * What iOS plays on the actuator (only with /product/haptics in the device tree, boot-arg lavvib=1): the
+ * ringer's vibration, the feedbacks of UIKit and CoreHaptics' patterns, as waveforms made for a Taptic
+ * Engine. Our motor is a spinning weight: it cannot follow a waveform, only run with more or less voltage,
+ * and what tells a light tap from a heavy one is mostly how long it runs (measured on the phone: 15 and
+ * 30 ms pulses are hardly felt, 60 and 120 ms are). So a tap is the buffers that follow each other without
+ * a pause: the loudest of them sets both its length and its voltage, and a quiet tail does not weaken it.
+ * A vibration that goes on keeps the motor running buffer by buffer; the kernel stops it when nothing
+ * more comes. /var/mobile/Library/Preferences/lavhaptic.conf may hold "min_ms max_ms min_mv max_mv
+ * full_peak" to tune it on a running phone (read each time the actuator starts).
+ */
+#define HAPTIC_DEVICE           "/dev/lavender-haptic"
+#define HAPTIC_CONF             "/var/mobile/Library/Preferences/lavhaptic.conf"
+#define HAPTIC_SILENT           256     /* of 32768 */
+#define HAPTIC_PAUSE_MS         40      /* silence this long starts another tap */
+#define LAV_HAPTIC_ON           _IOW('V', 1, struct lav_haptic_on)
+
+struct lav_haptic_on {
+	uint32_t ms, mv;
+};
+
+static int motor = -1;
+static int hap_min_ms = 35, hap_max_ms = 110, hap_min_mv = 2400, hap_max_mv = 3200, hap_full_peak = 16000;
+static UInt64 tap_start, tap_loud;      /* mach_absolute_time() of the tap's first and last loud buffer */
+static int tap_peak;
+static unsigned tap_buffers, hap_said;
+
+static void
+haptic_tuning(void)
+{
+	FILE *f = fopen(HAPTIC_CONF, "r");
+	int a, b, c, d, e;
+
+	if (f == NULL) {
+		return;
+	}
+	if (fscanf(f, "%d %d %d %d %d", &a, &b, &c, &d, &e) == 5 && a >= 10 && b >= a && b <= 500 && c >= 1200 && d >= c &&
+	    d <= 3200 && e > HAPTIC_SILENT) {
+		hap_min_ms = a, hap_max_ms = b, hap_min_mv = c, hap_max_mv = d, hap_full_peak = e;
+	}
+	fclose(f);
+}
+
+/* a line takes 20 ms to write here: on the IO thread it delayed the motor and split one tap into several */
+static void
+tap_log(int peak, unsigned ms, unsigned mv)
+{
+	if (hap_said < 600) {
+		hap_said++;
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			say("tap: peak %d -> %u ms at %u mV\n", peak, ms, mv);
+		});
+	}
+}
+
+static void
+actuator_write(const int16_t *samples, UInt32 frames)
+{
+	Float64 per_ms = ticks_per_frame * (LAV_AUDIO_RATE / 1000);
+	struct lav_haptic_on on;
+	UInt64 now = mach_absolute_time();
+	int peak = 0, level, length, left, ms;
+
+	for (UInt32 i = 0; i < frames; i++) {
+		int v = abs(samples[i]);
+
+		peak = v > peak ? v : peak;
+	}
+	if (peak <= HAPTIC_SILENT) {
+		return;
+	}
+	if (motor < 0) {
+		motor = open(HAPTIC_DEVICE, O_WRONLY);
+	}
+	if (motor < 0) {
+		if (hap_said++ < 3) {
+			say("the actuator plays, but %s does not open: %s\n", HAPTIC_DEVICE, strerror(errno));
+		}
+		return;
+	}
+	if (tap_start == 0 || (Float64)(now - tap_loud) > per_ms * HAPTIC_PAUSE_MS) {
+		tap_start = now;
+		tap_peak = 0;
+		tap_buffers = 0;
+	}
+	tap_loud = now;
+	tap_buffers++;
+	tap_peak = peak > tap_peak ? peak : tap_peak;
+	level = tap_peak > hap_full_peak ? hap_full_peak : tap_peak;
+	length = hap_min_ms + (hap_max_ms - hap_min_ms) * level / hap_full_peak;
+	left = length - (int)((Float64)(now - tap_start) / per_ms);
+	ms = (int)(frames / (LAV_AUDIO_RATE / 1000)) + 15;      /* this buffer, and a margin for the next one to come */
+	on.ms = (uint32_t)(left > ms ? left : ms);
+	on.mv = (uint32_t)(hap_min_mv + (hap_max_mv - hap_min_mv) * level / hap_full_peak);
+	(void)ioctl(motor, LAV_HAPTIC_ON, &on);
+	if (tap_buffers == 1) {
+		tap_log(peak, on.ms, on.mv);
+	}
+}
+
 static OSStatus
 do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, AudioObjectID stream,
     __unused UInt32 client, UInt32 operation, UInt32 frames, __unused const AudioServerPlugInIOCycleInfo *cycle, void *buffer,
@@ -1114,6 +1220,8 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 		}
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_SPEAKER_OUTPUT) {
 		speaker_write(buffer, frames);
+	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
+		actuator_write(buffer, frames);
 	}
 	return 0;
 }

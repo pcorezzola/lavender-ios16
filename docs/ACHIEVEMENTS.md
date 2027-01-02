@@ -102,3 +102,9 @@ All dates are 2026-11-19 unless noted. This is the lavender-specific delta on to
 - Patches `0600`-`0608` (`lavbt=4`) with firmware from the stock ROM, the `bluetoothd` environment and the BlueTool stand-in.
 - iOS paired and connected a Bluetooth speaker; notification sounds played on it, choppy.
 - Tested with a shim without the GPU and speaker-amplifier boot-args. The combination with them is not tested.
+
+## Vibration (2027-01-01)
+
+- Patch 1300 drives the PM660 ERM motor (`lavvib=1`); the audio plug-in sends what iOS plays on the Actuator to it.
+- Checked on the phone: the motor answers, and the feedbacks of a test app feel the same as on an iPhone X (iOS 16.7.16).
+- Also fixes the hunk context of patch 1133, which the build was skipping (no torch). Details: [HAPTICS.md](HAPTICS.md).

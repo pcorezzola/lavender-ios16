@@ -40,6 +40,7 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | ✅ | **Screen brightness** | With the usual iOS slider |
 | ✅ | **Battery level** | iOS gets the real charge of the battery |
 | ✅ | **Flash / torch LED** | Kernel control verified on the phone (not wired to iOS Control Center yet) |
+| ✅ | **Vibration** | iOS feedback vibrations feel like an iPhone X (checked with a test app), keyboard haptics work; unlocking does not vibrate, same as the iPhone X. Calls and alerts not tried. Needs the audio plug-in on the phone ([docs/HAPTICS.md](docs/HAPTICS.md)) |
 | ✅ | **USB connection** | To control the phone from a computer |
 
 ## What is missing

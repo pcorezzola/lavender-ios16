@@ -90,7 +90,7 @@ def node(name, props=(), children=()):
 
 
 def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=None,
-          bluetooth=False):
+          bluetooth=False, haptics=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ."""
     cfg = BOARDS[board]
     fb_w, fb_h, fb_stride = cfg['panel_w'], cfg['panel_h'], cfg['panel_w'] * 4
@@ -236,7 +236,22 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
     product_props = d22ap_product(product_adt) if product_adt is not None else d22ap_product()
     if product_props:
         product_props = [(k, cstr('sRGB') if k == 'artwork-display-gamut' else v) for k, v in product_props]
-    product = [node('product', [ph()] + product_props)] if product_props else []
+    # 1300: the /product/haptics node of the real D22AP tree. MobileGestalt reads it: with it iOS plays its
+    # vibrations and feedbacks as waveforms on the audio device "Actuator"; without it it does not vibrate.
+    # Only with the kernel's motor driver (lavvib=1).
+    extra = [node('haptics', [ph(), ('closed-loop', u32(1)), ('supports-3rd-party-haptics', u32(1))])] if haptics else []
+    # The names are those of the real D22AP /product/camera node (MobileGestalt ignores any other), limited
+    # to what this hardware has. Without them iOS offers no camera or flashlight button. Every image carries
+    # them: one without them that regenerates the MobileGestalt cache takes the buttons away from the others.
+    camera = node('camera', [
+        ph(),
+        ('flash', u32(1)),
+        ('front-flash-capability', u32(1)),
+        ('auto-focus', u32(1)),
+        ('video-cap', u32(2)),
+        ('video-stills', u32(1)),
+    ])
+    product = [node('product', [ph()] + (product_props or []), [camera] + extra)]
 
     return node('device-tree', [
         ph(),
@@ -277,7 +292,7 @@ if __name__ == '__main__':
               file=sys.stderr)
         sys.exit(1)
     root = build(qemu='--qemu' in args, native='--native' in args, board=board, product_adt=product_adt,
-                 bluetooth='--bluetooth' in args)
+                 bluetooth='--bluetooth' in args, haptics='--haptics' in args)
     blob = adt.serialize(root)
     out_path = args[0]
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
