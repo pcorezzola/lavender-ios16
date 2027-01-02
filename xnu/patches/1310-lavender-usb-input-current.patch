@@ -1,0 +1,137 @@
+From: port_ios lavender
+Subject: [PATCH 1310] lavender: USB input current limit of the PM660 charger (sweeticl)
+
+The charger stayed with the limit the bootloader leaves (500 mA from a computer), less than iOS uses,
+so a worn battery went down with the cable in. sweeticl=N asks for N mA: at most 900 on a plain USB port and
+1500 on a charging port. sweeticl=1 only reads. Off by default.
+
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -370,7 +370,11 @@
+ 		    reg == 0x58u || reg == 0x59u || reg == 0x5cu || reg == 0x70u;
+ 	}
+ 
+-	if (lsp_init() != 0 || (!pon_reason && !flash_led && !haptic && (sid != 3 || (addr >> 8) != 0xf0))) {
++	/* 1310: and SID 0, the input current limit of the PM660 charger */
++	bool input_limit = sid == 0 && (addr == 0x1341u || addr == 0x1363u ||
++	    addr == 0x1365u || addr == 0x1366u || addr == 0x1370u);
++
++	if (lsp_init() != 0 || (!pon_reason && !flash_led && !haptic && !input_limit && (sid != 3 || (addr >> 8) != 0xf0))) {
+ 		return -1;
+ 	}
+ 	uint8_t lo = (uint8_t)(addr & 0xffu);
+@@ -379,7 +383,7 @@
+ 	    lo == 0xb2u || lo == 0xb3u || lo == 0xb4u || lo == 0xb5u ||
+ 	    lo == 0xb6u || lo == 0xc0u || lo == 0xc1u || lo == 0xc3u ||
+ 	    addr == 0xf146u;
+-	if (!allowed && !pon_reason && !flash_led && !haptic) {
++	if (!allowed && !pon_reason && !flash_led && !haptic && !input_limit) {
+ 		return -1;
+ 	}
+ 	IOLockLock(lsp_lock);
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -17,6 +17,7 @@
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ #if defined(ARM64_BOARD_CONFIG_LAVENDER)
+ extern "C" int sweet_spmi_lavender_read(unsigned sid, unsigned addr, uint8_t *out);
++extern "C" int sweet_spmi_lavender_write(unsigned sid, unsigned addr, uint8_t val);
+ #endif
+ /* bsd/dev/sweet_i2c1.c: topaz battery bus (QUP0 SE1) */
+ extern "C" int sweet_i2c1_init(void);
+@@ -366,10 +367,95 @@
+ }
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++/*
++ * 1310: input current limit of the PM660 charger (SMB2), from Linux smb-lib.c / smb-reg.h.
++ * sweeticl=0 (default): nothing is read or written. sweeticl=1: only the state goes to the log.
++ * sweeticl=N (500..1500): N mA. A plain USB port (SDP, or one not recognised) never gets more than 900 mA,
++ * what USB 3 allows; only a port that says it is a charging port (CDP, DCP, OCP) gets up to 1500 mA.
++ * The voltage stays at 5 V, and the charge current and the temperature limits of the battery are not touched.
++ * The charger's own AICL still lowers the input if the port cannot hold 5 V.
++ */
++static uint8_t
++chargerRead(unsigned addr)
++{
++	uint8_t v = 0;
++	return sweet_spmi_lavender_read(0, addr, &v) == 0 ? v : 0;
++}
++
++static bool
++chargerMask(unsigned addr, uint8_t mask, uint8_t val)
++{
++	uint8_t v = 0;
++	if (sweet_spmi_lavender_read(0, addr, &v) != 0) {
++		return false;
++	}
++	uint8_t next = (uint8_t)((v & ~mask) | (val & mask));
++	return next == v || sweet_spmi_lavender_write(0, addr, next) == 0;
++}
++
++static void
++pollCharger(void)
++{
++	static int want = -1;
++	static unsigned polls, tries, lastLimit = ~0u, lastApsd = ~0u;
++
++	if (want < 0) {
++		want = 0;
++		(void)PE_parse_boot_argn("sweeticl", &want, sizeof(want));
++	}
++	if (want <= 0) {
++		return;
++	}
++	uint8_t plug = chargerRead(0x1310), apsd = chargerRead(0x1308);
++	unsigned limit = 25u * chargerRead(0x1607);     /* ICL_STATUS, 25 mA steps */
++	if (!(plug & 0x10u)) {
++		tries = 0;                              /* unplugged: start again with the next port */
++	}
++	if (polls++ % 6 == 0 || limit != lastLimit || apsd != lastApsd) {
++		IOLog("SWEET CHARGER: input limit %u mA, port %s (apsd 0x%02x/0x%02x), type-c 0x%02x/0x%02x, "
++		    "options 0x%02x load 0x%02x cfg %u mA, aicl 0x%02x/0x%02x, path 0x%02x, battery %u mA\n",
++		    limit, (apsd & 0x04u) ? "CDP" : (apsd & 0x08u) ? "DCP" : (apsd & 0x02u) ? "OCP" :
++		    (apsd & 0x01u) ? "SDP" : (apsd & 0x10u) ? "float" : "unknown",
++		    chargerRead(0x1307), apsd, chargerRead(0x130b), chargerRead(0x130e),
++		    chargerRead(0x1366), chargerRead(0x1365), 25u * chargerRead(0x1370),
++		    chargerRead(0x160a), chargerRead(0x1380), chargerRead(0x160b), 25u * chargerRead(0x1061));
++		lastLimit = limit;
++		lastApsd = apsd;
++	}
++	if (want < 500 || !(plug & 0x10u) || tries >= 4) {
++		return;
++	}
++	unsigned cap = (apsd & 0x0eu) ? 1500u : 900u;
++	unsigned target = (unsigned)want < cap ? (unsigned)want : cap;
++	if (limit >= target) {
++		return;
++	}
++	bool ok;
++	if (!(apsd & 0x0eu) && target == 900u && tries < 2) {
++		/* as set_sdp_current(): USB 3.0, 900 mA */
++		ok = !(apsd & 0x10u) || chargerMask(0x1363, 0x01u, 0x01u);      /* FORCE_FLOAT_SDP_CFG */
++		ok = ok && chargerMask(0x1366, 0x07u, 0x06u);
++	} else {
++		/* as smblib_set_icl_current() with override: the limit register rules */
++		ok = chargerMask(0x1370, 0xffu, (uint8_t)(target / 25u)) &&
++		    chargerMask(0x1366, 0x01u, 0x01u) &&
++		    chargerMask(0x1365, 0x10u, 0x10u) &&
++		    chargerMask(0x1341, 0x02u, 0x02u);
++	}
++	tries++;
++	IOLog("SWEET CHARGER: asked for %u mA, try %u: %s, the limit was %u mA and is %u mA\n",
++	    target, tries, ok ? "written" : "NOT written", limit, 25u * chargerRead(0x1607));
++}
++#endif
++
+ void
+ SweetBattery::poll(void)
+ {
+ #if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	if (fReal) {
++		pollCharger();
++	}
+ 	if (fReal && pollLavender()) {
+ 		return;
+ 	}
