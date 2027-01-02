@@ -15,7 +15,7 @@ peripheral `0xc000`). Android's device tree (`qcom,haptic@c000`): ERM, direct pl
    has `lavvib=1`) makes iOS believe it has the iPhone X's haptics. Without it iOS does not vibrate at all.
 2. iOS then plays vibrations and feedbacks as audio on the HAL device `Actuator`.
 3. `LavenderAudio.driver` (`userland/audio`) turns each buffer that is not silent into "run the motor at this
-   strength for this long". A spinning weight cannot follow a waveform: short taps are stretched to 40 ms.
+   strength for this long". A spinning weight cannot follow a waveform: a tap lasts 35 to 110 ms by how loud it is.
 4. The kernel (patch `1300`, `bsd/dev/lavender_haptic.c`) drives the PM660 and stops the motor by itself.
 
 ## Steps by hand (not in the repository's build)
@@ -31,8 +31,8 @@ peripheral `0xc000`). Android's device tree (`qcom,haptic@c000`): ERM, direct pl
 - From a shell on the phone, without iOS: `echo 300 > /dev/lavender-haptic` (300 ms), `echo "300 1800" > ...`.
 - `LavVibra` (home screen): straight to the motor with sliders, or the way iOS asks (feedback generators, system
   sounds, CoreHaptics).
-- Tuning without rebuilding: `/var/mobile/Library/Preferences/lavhaptic.conf` with `tap_ms min_mv max_mv full_peak`
-  (default `40 1800 3200 11000`).
+- Tuning without rebuilding: `/var/mobile/Library/Preferences/lavhaptic.conf` with `min_ms max_ms min_mv max_mv full_peak`
+  (default `35 110 2400 3200 16000`).
 - The kernel log says `SWEET HAPTIC: ...`; the plug-in logs to `/var/tmp/lavaudio.log` (`actuator: ...`).
 
 ## Limits and open points
