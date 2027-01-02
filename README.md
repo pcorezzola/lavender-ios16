@@ -37,6 +37,7 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | ✅ | **Side buttons** | Power and volume |
 | ✅ | **Graphics chip (GPU)** | iOS can already draw with it, but still slowly |
 | ✅ | **Sound** | Ringtones and alerts play on the speaker |
+| ✅ | **Microphone** | An app can record and play it back (checked with a test app). Calls not possible yet. Needs the audio plug-in on the phone ([docs/AUDIO.md](docs/AUDIO.md)) |
 | ✅ | **Screen brightness** | With the usual iOS slider |
 | ✅ | **Battery level** | iOS gets the real charge of the battery |
 | ✅ | **Flash / torch LED** | Kernel control verified on the phone (not wired to iOS Control Center yet) |
@@ -52,7 +53,6 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | 🚧 | **Front and rear cameras** | In progress |
 | 🚧 | **Bluetooth** | Experimental: a speaker connects and plays, the sound is choppy. [How to set it up](docs/BLUETOOTH.md) |
 | ❌ | **SIM card** | No calls, messages or mobile data |
-| 🚧 | **Microphone** | Both microphones pick up sound and iOS recognises the built-in one; recording in an app is not tried yet. Needs the audio plug-in on the phone ([docs/AUDIO.md](docs/AUDIO.md)) |
 | ❌ | **Headphones** | Not done |
 | ⚠️ | **System glitches** | Some widgets stay empty and some apps or services close by themselves |
 

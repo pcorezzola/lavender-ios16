@@ -38,6 +38,7 @@ Es un proyecto de investigación hecho por gusto. **No está listo para usarse c
 | ✅ | **Botones laterales** | Encendido y volumen |
 | ✅ | **Chip gráfico (GPU)** | iOS ya puede dibujar con él, aunque todavía lento |
 | ✅ | **Sonido** | Los tonos de llamada y los avisos suenan por el altavoz |
+| ✅ | **Micrófono** | Una app puede grabar y reproducir lo grabado (probado con una app de prueba). Llamadas, todavía no. Necesita el plug-in de audio en el teléfono ([docs/AUDIO.md](docs/AUDIO.md)) |
 | ✅ | **Brillo de la pantalla** | Con el control de siempre de iOS |
 | ✅ | **Nivel de batería** | iOS recibe la carga real de la batería |
 | ✅ | **Flash / linterna** | Probado y confirmado desde el kernel (todavía sin el botón del Centro de Control) |
@@ -53,7 +54,6 @@ Es un proyecto de investigación hecho por gusto. **No está listo para usarse c
 | 🚧 | **Cámaras frontal y trasera** | En desarrollo |
 | 🚧 | **Bluetooth** | Experimental: un parlante se conecta y suena, el sonido sale entrecortado. [Cómo activarlo](docs/BLUETOOTH.md) |
 | ❌ | **Tarjeta SIM** | Sin llamadas, mensajes ni datos móviles |
-| 🚧 | **Micrófono** | Los dos micrófonos captan sonido e iOS reconoce el integrado; falta probar una grabación en una app. Necesita el plug-in de audio en el teléfono ([docs/AUDIO.md](docs/AUDIO.md)) |
 | ❌ | **Auriculares** | Sin hacer |
 | ⚠️ | **Fallas del sistema** | Algunos widgets quedan vacíos y algunas apps o servicios se cierran solos |
 

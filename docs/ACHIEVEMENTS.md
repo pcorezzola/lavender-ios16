@@ -112,5 +112,6 @@ All dates are 2026-11-19 unless noted. This is the lavender-specific delta on to
 ## Microphones (2027-01-01)
 
 - Shim 0588: both microphones heard the speaker's 1 kHz tone (main 6070 against 0 in silence, second 1510 against 0.1), no errors.
-- With the HAL plug-in on the phone, iOS lists "iPhone Microphone" and receives its sound. No app has recorded yet.
+- With the HAL plug-in on the phone, iOS lists "iPhone Microphone" and receives its sound.
+- **An app recorded a voice and played it back** (shim 0590, test app `LavMic`, confirmed by the user).
 - `lavlow=1` (patches 1230 and 0587) let the worn battery charge during the test: 82 % to 90 %.

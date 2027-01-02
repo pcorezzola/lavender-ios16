@@ -28,6 +28,9 @@ peripheral `0xc000`). Android's device tree (`qcom,haptic@c000`): ERM, direct pl
   device-tree node. Reboot afterwards.
 - Build the two tar files on a Mac: `userland/audio/build.sh`, `userland/haptic/build.sh`.
 
+If a shim without `lavvib=1` ever makes that cache again, iOS stops vibrating: it never opens the `Actuator` (nothing in
+`/var/tmp/lavaudio.log`). Seen on 2027-01-01 after a camera shim; the cache was byte for byte the one from before the haptics.
+
 ## Trying it
 
 - From a shell on the phone, without iOS: `echo 300 > /dev/lavender-haptic` (300 ms), `echo "300 1800" > ...`.

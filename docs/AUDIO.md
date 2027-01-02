@@ -19,8 +19,8 @@ silent without it), `lavauddelay=S` (default 25). The whole boot command line is
 
 ## Microphones (0585)
 
-Status 2027-01-01: **both microphones capture** (shim 0588, self-test on the phone). iOS lists the input and receives its sound
-through the HAL plug-in; no app has recorded yet. Off unless `lavmic` is on the command line;
+Status 2027-01-01: **both microphones capture** (shim 0588, self-test on the phone). The microphone works in iOS: an app
+recorded a voice and played it back, heard by the user (shim 0590). iOS uses the main one. Off unless `lavmic` is on the command line;
 nothing of the speaker's path changes.
 
 | Piece | Value |
@@ -70,7 +70,8 @@ without it an access stops the machine.
 The plug-in, 2027-01-01 (shim 0588, the frozen services woken with `kill -CONT` over ssh): `mediaserverd` loaded it, iOS played a
 sound on the speaker with no frame lost, and the route was "iPhone Microphone" (`MicrophoneBuiltIn`) and "Speaker". In a 9 s
 recording the plug-in received 8.93 s with no frame missing, but the file was silent: `lavrec` is no app and iOS reports its
-microphone permission as `deny`. An app that asks for the permission is the test that is left.
+microphone permission as `deny`. `LavMic`, which asks for the permission, recorded
+7.1 s in shim 0590 with a loudest level of -8 dB and no frame missing, and played them whole.
 
 1. `userland/audio/build.sh` on a Mac, then `userland/audio/install.sh out/LavenderAudio.tar`: the HAL plug-in with the
    microphone replaces the one in `/System/Library/Audio/Plug-Ins/HAL` (keep a copy of the old one first).
