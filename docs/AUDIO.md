@@ -19,7 +19,8 @@ silent without it), `lavauddelay=S` (default 25). The whole boot command line is
 
 ## Microphones (0585)
 
-Status 2026-12-31: **written and compiled, not tested on a phone yet.** Off unless `lavmic` is on the command line;
+Status 2027-01-01: **both microphones capture** (shim 0588, self-test on the phone). The input inside iOS (the HAL plug-in) is
+not tested yet. Off unless `lavmic` is on the command line;
 nothing of the speaker's path changes.
 
 | Piece | Value |
@@ -47,6 +48,15 @@ Boot-args, next to `lavaud=14 lavaudforce=1`:
 
 2027-01-01, shim 0586 on the phone: it reset twice, at 64 s and 55 s, with the battery at 3 % and no panic in the log. The
 microphone was never reached, so the test says nothing about it.
+
+Shim 0588 (the same, in low power) finished the self-test, with no error and no empty buffer. Amplitude at 1 kHz:
+
+| | Quiet | With the speaker's tone |
+| --- | --- | --- |
+| Main microphone | 0.0 | 6070 |
+| Second microphone | 0.1 | 1510 |
+
+In silence both read about 10-13 RMS. The battery charged through the whole test (82 % to 85 %, 4.2 V).
 
 With a worn battery add `lavlow=1` (patches 1230 and 0587): the services of iOS are frozen and the screen is off until the next
 boot, and the audio starts only once the battery has held `lavlowmv=` (default 3800) millivolts for a minute, or after 40
