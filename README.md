@@ -40,6 +40,7 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | ✅ | **Screen brightness** | With the usual iOS slider |
 | ✅ | **Battery level** | iOS gets the real charge of the battery |
 | ✅ | **Flash / torch LED** | Kernel control verified on the phone (not wired to iOS Control Center yet) |
+| ✅ | **Vibration** | iOS feedback vibrations feel like an iPhone X (checked with a test app); unlock gesture, keyboard and calls not checked one by one. Needs the audio plug-in on the phone ([docs/HAPTICS.md](docs/HAPTICS.md)) |
 | ✅ | **USB connection** | To control the phone from a computer |
 
 ## What is missing
@@ -52,7 +53,6 @@ It is a hobby and research project. **It is not ready to be your everyday phone.
 | 🚧 | **Bluetooth** | Experimental: a speaker connects and plays, the sound is choppy. [How to set it up](docs/BLUETOOTH.md) |
 | ❌ | **SIM card** | No calls, messages or mobile data |
 | ❌ | **Microphone and headphones** | Only the speaker works |
-| ❌ | **Vibration** | The phone does not vibrate yet (unlock gesture, keyboard, calls and alerts). Being worked on |
 | ⚠️ | **System glitches** | Some widgets stay empty and some apps or services close by themselves |
 
 ## Where we are now

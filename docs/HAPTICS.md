@@ -1,7 +1,8 @@
 # Vibration
 
-**State: the motor vibrates from the kernel (2027-01-01, shim 1300, `echo` to `/dev/lavender-haptic`). The iOS side
-(plug-in, feedbacks, LavVibra) has not been confirmed yet.**
+**State: works (2027-01-01, shim 1300). The motor answers the kernel and, with the audio plug-in installed, the
+feedbacks of the test app LavVibra feel the same as the same app on a real iPhone X with iOS 16.7.16 (compared by the
+user). Not checked one by one: unlock gesture, keyboard, incoming calls and alerts.**
 
 ## Hardware
 
