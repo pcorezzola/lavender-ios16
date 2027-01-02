@@ -1039,6 +1039,18 @@ haptic_tuning(void)
 	fclose(f);
 }
 
+/* a line takes 20 ms to write here: on the IO thread it delayed the motor and split one tap into several */
+static void
+tap_log(int peak, unsigned ms, unsigned mv)
+{
+	if (hap_said < 600) {
+		hap_said++;
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			say("tap: peak %d -> %u ms at %u mV\n", peak, ms, mv);
+		});
+	}
+}
+
 static void
 actuator_write(const int16_t *samples, UInt32 frames)
 {
@@ -1065,10 +1077,6 @@ actuator_write(const int16_t *samples, UInt32 frames)
 		return;
 	}
 	if (tap_start == 0 || (Float64)(now - tap_loud) > per_ms * HAPTIC_PAUSE_MS) {
-		if (tap_start != 0 && hap_said < 600) {
-			hap_said++;
-			say("tap: peak %d, %u buffers over %.0f ms\n", tap_peak, tap_buffers, (Float64)(tap_loud - tap_start) / per_ms);
-		}
 		tap_start = now;
 		tap_peak = 0;
 		tap_buffers = 0;
@@ -1083,9 +1091,8 @@ actuator_write(const int16_t *samples, UInt32 frames)
 	on.ms = (uint32_t)(left > ms ? left : ms);
 	on.mv = (uint32_t)(hap_min_mv + (hap_max_mv - hap_min_mv) * level / hap_full_peak);
 	(void)ioctl(motor, LAV_HAPTIC_ON, &on);
-	if (tap_buffers == 1 && hap_said < 600) {
-		hap_said++;
-		say("tap starts: peak %d -> %u ms at %u mV\n", peak, on.ms, on.mv);
+	if (tap_buffers == 1) {
+		tap_log(peak, on.ms, on.mv);
 	}
 }
 
