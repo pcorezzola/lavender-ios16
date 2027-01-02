@@ -55,6 +55,7 @@ extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern int santoni_emmc_read(uint64_t lba, uint32_t count, void *buf);
 extern void lavender_wlan_after_modem(void);
 extern int lavender_qmi_on(void);
+extern int sweet_wled_set_level(uint32_t level);
 
 int lavender_modem_fw_size(const char *name, uint32_t *size);
 int lavender_modem_fw_read(const char *name, uint32_t off, void *dst,
@@ -1703,7 +1704,7 @@ modem_auth(void)
 static void
 lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
 {
-	uint32_t step = 0, delay_s = 25, clk_mask = 0x3f;
+	uint32_t step = 0, delay_s = 25, clk_mask = 0x3f, low = 0;
 
 	(void)PE_parse_boot_argn("sweetmodem", &step, sizeof(step));
 	(void)PE_parse_boot_argn("sweetmodemdelay", &delay_s, sizeof(delay_s));
@@ -1713,6 +1714,14 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
 	}
 	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x\n", step,
 	    delay_s, clk_mask);
+	(void)PE_parse_boot_argn("lavlow", &low, sizeof(low));
+	if (low != 0 && delay_s >= 15) {
+		/* 1230: the UI is frozen (kern_exec.c), so nobody else sets it */
+		modem_wait(15000);
+		delay_s -= 15;
+		printf("SWEET LOW: backlight off, rc %d\n",
+		    sweet_wled_set_level(0));
+	}
 	modem_wait(delay_s * 1000);
 
 	gcc = ml_io_map(GCC_PA, GCC_SIZE);

@@ -88,6 +88,8 @@
  *     dump confirms them and shows the v1 packed header layout.
  *   - what does the APCS IPC register (0x17911008) show for the ADSP bits?
  *
+ * lavlow=1, lavlowmv=N: screen off, and wait for the battery first (0587).
+ *
  * It READS ONLY at lavaud=1 and lavaud=3. A clock-gated LPASS block is not
  * touched: if the ADSP domain is off, the Q6SS, codec and SMMU sections are
  * skipped instead of risking a bus hang. lavaud=2 clears the LPASS ADSP GDSC's
@@ -5923,6 +5925,44 @@ audio_pm660_s4_probe(void)
 	}
 }
 
+/*
+ * 0587: with lavlow=1 (1230: iOS frozen) turn the backlight off, and start the audio only after the battery has held
+ * lavlowmv (3800 mV) for a minute. This phone's battery is worn: shim 0586 reset twice, at 55 and 64 s, before the
+ * microphone test. Frozen, it charges from the PC. After 40 minutes it goes on anyway.
+ */
+static void
+audio_low_power(void)
+{
+	extern int sweet_wled_set_level(uint32_t level);
+	uint32_t low = 0, want = 3800, t, held = 0;
+
+	(void)PE_parse_boot_argn("lavlow", &low, sizeof(low));
+	if (low == 0) {
+		return;
+	}
+	(void)PE_parse_boot_argn("lavlowmv", &want, sizeof(want));
+	printf("SWEET LOW: backlight off, rc %d; audio waits for %u mV\n", sweet_wled_set_level(0), want);
+	for (t = 0; t < 2400 && held < 60; t += 10) {
+		uint8_t v[2] = { 0, 0 }, i[2] = { 0, 0 }, soc = 0;
+		uint32_t mv = 0;
+
+		if (sweet_spmi_lavender_read(0, 0x41a0, &v[0]) == 0 && sweet_spmi_lavender_read(0, 0x41a1, &v[1]) == 0) {
+			mv = (uint32_t)(((uint64_t)(v[0] | (v[1] << 8)) * 122070u) / 1000000u);
+		}
+		(void)sweet_spmi_lavender_read(0, 0x41a2, &i[0]);
+		(void)sweet_spmi_lavender_read(0, 0x41a3, &i[1]);
+		(void)sweet_spmi_lavender_read(0, 0x4009, &soc);
+		held = mv >= want ? held + 10 : 0;
+		if (t % 30 == 0) {
+			/* the gauge counts discharge as positive; here + is charging */
+			printf("SWEET LOW: battery %u mV %d mA soc %u/255, held %u of 60 s\n", mv,
+			    -(int)(int16_t)(i[0] | (i[1] << 8)) * 488 / 1000, soc, held);
+		}
+		audio_wait(10000);
+	}
+	printf("SWEET LOW: audio starts after %u s, the battery %s\n", t, held >= 60 ? "holds" : "did NOT hold");
+}
+
 static void
 lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -5935,6 +5975,7 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 	printf("SWEET AUDIO: A0/A1 probe (lavaud=%u) in %u s\n", audio_step,
 	    delay_s);
 	audio_wait(delay_s * 1000);
+	audio_low_power();
 
 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
 	if (gcc == 0) {

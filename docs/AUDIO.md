@@ -45,6 +45,13 @@ Boot-args, next to `lavaud=14 lavaudforce=1`:
   at 1 kHz; never samples), with a 1 kHz tone on the speaker from second 8 to 13. It ends with `MIC_TEST_END` and
   whether the microphones heard the speaker, or `MIC_TEST_FAIL`.
 
+2027-01-01, shim 0586 on the phone: it reset twice, at 64 s and 55 s, with the battery at 3 % and no panic in the log. The
+microphone was never reached, so the test says nothing about it.
+
+With a worn battery add `lavlow=1` (patches 1230 and 0587): the services of iOS are frozen and the screen is off until the next
+boot, and the audio starts only once the battery has held `lavlowmv=` (default 3800) millivolts for a minute, or after 40
+minutes. Combine it with `cpus=2`, without `sweetcpul=` and the touch arguments. The `SWEET LOW:` lines show the voltage.
+
 The digital codec answers only while its master clock (AFE clock `0x305`, which the speaker's bring-up turns on) runs;
 without it an access stops the machine.
 

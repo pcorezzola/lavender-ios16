@@ -1,0 +1,126 @@
+From: port_ios lavender
+Subject: [PATCH 1230] lavender: lavlow=1, lowest power for kernel-side tests
+
+The battery of the test phone is worn: shim 1222 fell from 4.02 V to 2.81 V
+in 200 s and reset while iOS was starting. The GPS client runs in the kernel
+and needs none of that. With lavlow=1 the services launchd starts are created
+stopped, except those for the network, ssh and code signing, and the
+backlight is turned off. Off by default.
+
+---
+diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
+--- a/bsd/dev/lavender_modem.c
++++ b/bsd/dev/lavender_modem.c
+@@ -55,6 +55,7 @@
+ extern int santoni_emmc_read(uint64_t lba, uint32_t count, void *buf);
+ extern void lavender_wlan_after_modem(void);
+ extern int lavender_qmi_on(void);
++extern int sweet_wled_set_level(uint32_t level);
+ 
+ int lavender_modem_fw_size(const char *name, uint32_t *size);
+ int lavender_modem_fw_read(const char *name, uint32_t off, void *dst,
+@@ -1703,7 +1704,7 @@
+ static void
+ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
+ {
+-	uint32_t step = 0, delay_s = 25, clk_mask = 0x3f;
++	uint32_t step = 0, delay_s = 25, clk_mask = 0x3f, low = 0;
+ 
+ 	(void)PE_parse_boot_argn("sweetmodem", &step, sizeof(step));
+ 	(void)PE_parse_boot_argn("sweetmodemdelay", &delay_s, sizeof(delay_s));
+@@ -1713,6 +1714,14 @@
+ 	}
+ 	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x\n", step,
+ 	    delay_s, clk_mask);
++	(void)PE_parse_boot_argn("lavlow", &low, sizeof(low));
++	if (low != 0 && delay_s >= 15) {
++		/* 1230: the UI is frozen (kern_exec.c), so nobody else sets it */
++		modem_wait(15000);
++		delay_s -= 15;
++		printf("SWEET LOW: backlight off, rc %d\n",
++		    sweet_wled_set_level(0));
++	}
+ 	modem_wait(delay_s * 1000);
+ 
+ 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1136,6 +1136,60 @@
+     0, 0, rsr_version_sysctl, "I", "");
+ #endif /* XNU_TARGET_OS_OSX */
+ 
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++/*
++ * 1230: lavlow=1 keeps the phone's worn battery alive in tests that run in
++ * the kernel (GPS). Once launchd starts its first daemon through xpcproxy,
++ * every process that launchd launches is created stopped, except what the
++ * network, ssh and code signing need. A stopped process never exits, so
++ * launchd does not restart it. ssh sessions are children of dropbear, not of
++ * launchd, and are left alone. Frozen until the next boot.
++ */
++static boolean_t
++sweet_low_freeze(proc_t p)
++{
++	static const char *const keep[] = {
++		"xpcproxy", "launchd", "dropbear", "sh", "dash", "toybox",
++		"configd", "mDNSResponder", "mDNSResponderHelper", "notifyd",
++		"logd", "syslogd", "opendirectoryd", "cfprefsd", "amfid",
++		"trustd", "securityd", "keybagd", "usermanagerd",
++	};
++	static int state = -1;          /* 0 off, 1 waiting, 2 freezing */
++	static uint32_t count;
++	proc_t cur = current_proc();
++
++	if (state < 0) {
++		uint32_t on = 0;
++
++		(void)PE_parse_boot_argn("lavlow", &on, sizeof(on));
++		state = on != 0 ? 1 : 0;
++	}
++	if (state == 0 || proc_getpid(p) <= 1) {
++		return FALSE;
++	}
++	/* An exec in place keeps its pid; a spawn runs in the parent. */
++	if (proc_getpid(cur) == proc_getpid(p) ? cur->p_ppid != 1 :
++	    proc_getpid(cur) != 1) {
++		return FALSE;
++	}
++	if (state == 1) {
++		if (strncmp(p->p_comm, "xpcproxy", MAXCOMLEN) != 0) {
++			return FALSE;   /* a boot task, launchd waits for it */
++		}
++		state = 2;
++		printf("SWEET LOW: daemons start, freezing what is not needed\n");
++	}
++	for (unsigned i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) {
++		if (strncmp(p->p_comm, keep[i], MAXCOMLEN) == 0) {
++			return FALSE;
++		}
++	}
++	count++;
++	printf("SWEET LOW: frozen %u %s\n", count, p->p_comm);
++	return TRUE;
++}
++#endif /* ARM64_BOARD_CONFIG_LAVENDER */
++
+ /*
+  * exec_mach_imgact
+  *
+@@ -1985,6 +2039,16 @@
+ 	}
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	if (sweet_low_freeze(p)) {
++		/* 1230: as START_SUSPENDED below, but nobody will resume it. */
++		proc_lock(p);
++		p->p_stat = SSTOP;
++		proc_unlock(p);
++		(void) task_suspend_internal(task);
++	}
++#endif
++
+ 	/*
+ 	 * If posix_spawned with the START_SUSPENDED flag, stop the
+ 	 * process before it runs.
