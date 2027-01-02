@@ -187,3 +187,10 @@ Calculator, Voice Memos, Notes, Clock and other apps that iOS installs by itself
 `/private/var/staged_system_apps`, but do not show up. `tools/staged-apps.sh`, run on the phone, copies and registers them.
 Checked on 2027-01-01: Voice Memos opens and records. Do it with the battery charged: with a worn one the copy of a few apps
 together with iOS brought it down to 3.2 V.
+
+## Charging faster from the computer (`sweeticl`, patch 1310)
+
+Status 2027-01-01: not tried on the phone yet. The charger stays with the limit the bootloader leaves, 500 mA from a computer,
+and iOS can use more than that. `sweeticl=900` asks for 900 mA, what a USB 3 port gives; a charging port (CDP or DCP) can give
+up to 1500 with `sweeticl=1500`. `sweeticl=1` only logs the charger state, and without the argument nothing is read or written.
+The input stays at 5 V; the battery's own charge current and temperature limits are not touched. Log: `SWEET CHARGER`.
